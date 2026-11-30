@@ -1,6 +1,22 @@
-import { listTelegramConversations, readTelegramConversation } from '../../services/telegramConversationHistory';
+import { listTelegramConversations, normalizeTelegramChatTitle, readTelegramConversation } from '../../services/telegramConversationHistory';
 import { objectSchema, textSchema } from './registry';
-import type { ToolDefinition, ToolObservation } from './types';
+import type { RuntimeToolCall, ToolDefinition, ToolObservation } from './types';
+
+/** Only actual successful pages consume cursors. Duplicate reads do not add work. */
+export function pendingTelegramPages(observations: readonly ToolObservation[]): RuntimeToolCall[] {
+    const pages = observations.filter(o => ['telegram.listConversations', 'telegram.getHistory'].includes(o.tool) && o.status === 'ok');
+    const key = (tool: string, cursor: unknown) => JSON.stringify([tool, cursor]);
+    const consumed = new Set(pages.map(o => key(o.tool, (o.data as any)?.cursor)));
+    const pending = new Map<string, RuntimeToolCall>();
+    for (const observation of pages) {
+        const data = observation.data as { nextCursor?: string; chatId?: string } | undefined;
+        if (!data?.nextCursor || consumed.has(key(observation.tool, data.nextCursor))) continue;
+        pending.set(key(observation.tool, data.nextCursor), { id: '', tool: observation.tool, args: {
+            cursor: data.nextCursor, ...(observation.tool === 'telegram.getHistory' ? { chatId: data.chatId } : {}),
+        } });
+    }
+    return [...pending.values()];
+}
 
 /** Counts come from unique source message IDs, not an estimate by the model. */
 export function telegramHistoryStatistics(observations: readonly ToolObservation[]) {
@@ -29,8 +45,7 @@ export function telegramHistoryCoverage(observations: readonly ToolObservation[]
     const pages = observations.filter(o => ['telegram.listConversations', 'telegram.getHistory'].includes(o.tool) && o.status === 'ok')
         .map(o => ({ tool: o.tool, data: o.data as { items?: Array<{ chatId?: string; textTruncated?: boolean }>; chatId?: string; cursor?: string; nextCursor?: string; scanLimitReached?: boolean } }));
     if (!pages.length) return undefined;
-    const consumed = new Set(pages.map(p => p.data?.cursor).filter(Boolean));
-    const pending = pages.filter(p => p.data?.nextCursor && !consumed.has(p.data.nextCursor));
+    const pending = pendingTelegramPages(observations);
     const found = new Set(pages.filter(p => p.tool === 'telegram.listConversations').flatMap(p => p.data?.items?.map(item => item.chatId) ?? []));
     const read = new Set(pages.filter(p => p.tool === 'telegram.getHistory').map(p => p.data?.chatId));
     const unread = [...found].filter(id => !read.has(id)).length;
@@ -39,7 +54,7 @@ export function telegramHistoryCoverage(observations: readonly ToolObservation[]
     if (!pending.length && !unread && !truncated && !capped) return undefined;
     return `Обзор частичный: ${[
         unread ? `не прочитано найденных чатов: ${unread}` : '',
-        pending.length ? `остались страницы: ${pending.length}` : '',
+        pending.length ? `есть продолжение чтения (источников: ${pending.length})` : '',
         truncated ? 'длинные сообщения показаны с сокращением' : '',
         capped ? 'достигнут предел поиска чатов' : '',
     ].filter(Boolean).join('; ')}.`;
@@ -60,8 +75,15 @@ export function telegramTools(): ToolDefinition[] {
             inputSchema: objectSchema({ ...page, query: textSchema('Фильтр имени чата или username; роль сначала разреши через people.resolve.', 200),
                 chatType: { type: 'string', enum: ['conversations', 'private', 'group', 'channel', 'all'] } }, []),
             async execute(args, context) {
-                const data = await listTelegramConversations(args, context.signal);
-                return { status: 'ok', summary: `Найдены переписки: ${data.items.length}. ${data.complete ? 'Поиск завершён.' : 'Поиск неполный; продолжи nextCursor.'}`, data };
+                const details = context.classification.details;
+                const target = details.messagesCheckType === 'ANALYZE_CONVERSATION' && !details.saveFactsAboutUser && !details.groupChatQueries?.length
+                    ? (details.groupChatQuery ?? (!details.relationshipRole ? details.contactQuery : undefined))?.trim() : undefined;
+                const query = typeof args.query === 'string' ? args.query : undefined;
+                const namedTarget = !args.cursor && target && (!query || normalizeTelegramChatTitle(query) === normalizeTelegramChatTitle(target)) ? target : undefined;
+                const data = await listTelegramConversations(namedTarget ? { ...args, query: namedTarget } : args, context.signal, namedTarget);
+                const coverage = data.ambiguousTitle ? 'У нескольких чатов это название; уточни выбор у владельца.'
+                    : data.complete ? 'Поиск завершён.' : data.nextCursor ? 'Поиск неполный; продолжи nextCursor.' : 'Достигнут предел поиска.';
+                return { status: 'ok', summary: `Найдены переписки: ${data.items.length}. ${coverage}`, data };
             },
         },
         {
@@ -74,6 +96,10 @@ export function telegramTools(): ToolDefinition[] {
                     : o.tool === 'telegram.getHistory' ? [{ chatId: (o.data as { chatId?: string })?.chatId, title: (o.data as { chatTitle?: string })?.chatTitle, since: (o.data as { since?: string })?.since, until: (o.data as { until?: string })?.until }] : [])
                     .find(item => item.chatId === args.chatId);
                 if (!source) return { status: 'failed', summary: 'Сначала найди точный chatId через telegram.listConversations. Не угадывай ID или имя.' };
+                if (!context.continuationAnswer && context.observations.some(o => {
+                    const data = o.data as { ambiguousTitle?: boolean; items?: Array<{ chatId: string }> } | undefined;
+                    return o.tool === 'telegram.listConversations' && o.status === 'ok' && data?.ambiguousTitle && data.items?.some(item => item.chatId === args.chatId);
+                })) return { status: 'failed', summary: 'У нескольких чатов это название. Сначала уточни, какой чат нужен.' };
                 const inherited = !args.cursor && args.since === undefined && args.until === undefined && source.since && source.until
                     ? { ...args, since: source.since, until: source.until } : args;
                 const data = await readTelegramConversation(inherited, context.signal);

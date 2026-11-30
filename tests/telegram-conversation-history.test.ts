@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as telegram from '../services/telegram';
-import { conversationRange, listTelegramConversations, readTelegramConversation } from '../services/telegramConversationHistory';
+import { conversationRange, estimateTelegramConversation, listTelegramConversations, readTelegramConversation } from '../services/telegramConversationHistory';
 import { createKiraToolRegistry, runKiraRuntime } from '../orchestration/runtime/kernel';
 import type { ToolContext } from '../orchestration/runtime/types';
 import { config } from '../config';
@@ -70,6 +70,33 @@ test('history bounds payloads with a resumable page and reports text/media gaps'
     assert.equal(cursor.messageId, result.items.at(-1)!.messageId);
 });
 
+test('depth estimate is a Telegram counter only, using exact half-open time boundaries', async t => {
+    const invoke = t.mock.fn(async (_request: any) => ({ count: 530, inexact: true }));
+    t.mock.method(telegram, 'initTelegramClient', async () => ({ getInputEntity: async (id: string) => {
+        assert.equal(id, '202');
+        return {};
+    }, invoke }) as any);
+    assert.equal(await estimateTelegramConversation('202', { since: '2026-11-13T00:00:00.001Z', until: '2026-11-14T00:00:00.001Z' }), 530);
+    const request = invoke.mock.calls[0].arguments[0];
+    assert.equal(request.limit, 0);
+    assert.equal(request.minDate, second);
+    assert.equal(request.maxDate, Date.parse(range.until) / 1000 + 1);
+    await assert.rejects(estimateTelegramConversation('202', range, AbortSignal.abort()), /abort/iu);
+});
+
+test('full-depth reads keep the complete message and reject a non-advancing page', async t => {
+    const content = 'я'.repeat(2000) + ' Длинное решение';
+    const init = t.mock.method(telegram, 'initTelegramClient', async () => ({
+        getMessages: async () => [message(12, { message: content }), message(11)],
+    }) as any);
+    const first = await readTelegramConversation({ ...range, chatId: '202', limit: 1 }, undefined, { fullText: true });
+    assert.equal(first.items[0].text, content);
+    assert.equal(first.items[0].textTruncated, undefined);
+    assert.ok(first.nextCursor);
+    init.mock.mockImplementation(async () => ({ getMessages: async () => [message(12)] }) as any);
+    await assert.rejects(readTelegramConversation({ chatId: '202', cursor: first.nextCursor }, undefined, { fullText: true }), /ID/);
+});
+
 test('older pinned chats do not terminate discovery and active pinned conversations remain visible', async t => {
     t.mock.method(telegram, 'initTelegramClient', async () => ({ getDialogs: async () => [
         dialog(201, { pinned: true, message: { id: 1, date: second - 100 } }),
@@ -93,6 +120,47 @@ test('addressed history discovery accepts usernames with or without @ and explic
     assert.deepEqual(channel.items.map(item => item.chatId), ['-100203']);
 });
 
+test('addressed catalogue honors its scan cap and does not invent a resolved chat', async t => {
+    t.mock.method(telegram, 'initTelegramClient', async () => ({ getDialogs: async ({ limit }: { limit: number }) => {
+        assert.equal(limit, 1001);
+        return Array.from({ length: limit }, (_, index) => dialog(5000 + index, {
+            ...(index === 800 ? { title: 'Учебная встреча' } : {}),
+        }));
+    } }) as any);
+    const result = await listTelegramConversations({ ...range, query: 'Учебная встреча' }, undefined, 'Учебная встреча');
+    assert.deepEqual(result.items.map(item => item.chatId), ['5800']);
+    assert.equal(result.resolvedChatId, undefined);
+    assert.equal(result.complete, false);
+    assert.equal(result.scanLimitReached, true);
+    assert.equal(result.nextCursor, undefined);
+});
+
+test('exact normalized titles take precedence and equal titles require clarification before reading', async t => {
+    const similar = dialog(-201, { isUser: false, isGroup: true, title: 'Учебная встреча — архив' });
+    const match1 = dialog(-202, { isUser: false, isGroup: true, title: 'Учебная\u00a0встреча' });
+    const match2 = dialog(-203, { isUser: false, isGroup: true, title: 'Учебная встреча' });
+    const read = t.mock.fn(async () => []);
+    const init = t.mock.method(telegram, 'initTelegramClient', async () => ({ getDialogs: async () => [similar, match1, match2], getMessages: read }) as any);
+    const value = context();
+    value.classification.details.groupChatQuery = 'Учебная встреча';
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    const result = await registry.execute('telegram.listConversations', range, value);
+    assert.equal(result.status, 'ok');
+    const data = result.data as { items: Array<{ chatId: string }>; ambiguousTitle?: boolean; resolvedChatId?: string };
+    assert.deepEqual(data.items.map(item => item.chatId), ['-202', '-203']);
+    assert.equal(data.ambiguousTitle, true);
+    assert.equal(data.resolvedChatId, undefined);
+    value.observations = [{ id: 'find', tool: 'telegram.listConversations', status: 'ok', data, summary: '' }];
+    assert.equal((await registry.execute('telegram.getHistory', { chatId: '-202' }, value)).status, 'failed');
+    assert.equal(read.mock.callCount(), 0);
+    assert.equal((await registry.execute('telegram.getHistory', { chatId: '-203' }, { ...value, continuationAnswer: 'Второй' })).status, 'ok');
+    assert.equal(read.mock.callCount(), 1);
+    init.mock.mockImplementation(async () => ({ getDialogs: async () => [similar, match1] }) as any);
+    const unique = await registry.execute('telegram.listConversations', range, value);
+    assert.deepEqual((unique.data as typeof data).items.map(item => item.chatId), ['-202']);
+    assert.equal((unique.data as typeof data).resolvedChatId, '-202');
+});
+
 test('catalog scan limit is explicitly partial and an upper time boundary is exclusive', async t => {
     const init = t.mock.method(telegram, 'initTelegramClient', async () => ({ getDialogs: async ({ limit }: any) => Array.from({ length: limit }, (_, i) => dialog(2000 + i)) }) as any);
     const cursor = Buffer.from(JSON.stringify({ ...range, kind: 'dialogs', peer: '201', messageId: 50, date: second, offset: 980, query: '', chatType: 'conversations' })).toString('base64url');
@@ -108,7 +176,7 @@ test('coverage follows consumed cursors and distinguishes unvisited chats and ab
     assert.match(telegramHistoryCoverage([catalog])!, /не прочитано найденных чатов: 1/);
     const pages: any[] = [catalog, { ...catalog, id: 'next', data: { items: [], cursor: 'catalog-next' } },
         { id: 'history', tool: 'telegram.getHistory', status: 'ok', data: { chatId: '202', items: [], nextCursor: 'history-next' } }];
-    assert.match(telegramHistoryCoverage(pages)!, /остались страницы: 1/);
+    assert.match(telegramHistoryCoverage(pages)!, /есть продолжение чтения \(источников: 1\)/);
     pages.push({ id: 'history-next', tool: 'telegram.getHistory', status: 'ok', data: { chatId: '202', cursor: 'history-next', items: [] } });
     assert.equal(telegramHistoryCoverage(pages), undefined);
     pages.at(-1).data.items.push({ textTruncated: true });
