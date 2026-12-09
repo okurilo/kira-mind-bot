@@ -120,6 +120,101 @@ test('addressed history discovery accepts usernames with or without @ and explic
     assert.deepEqual(channel.items.map(item => item.chatId), ['-100203']);
 });
 
+test('exact username drives runtime history fallback with the requested dates and rejects title impersonation', async t => {
+    const old = config.allowedUserId; config.allowedUserId = 101; t.after(() => { config.allowedUserId = old; });
+    const target = dialog(202, { entity: { username: 'Synthetic_Miron' } });
+    const others = [dialog(201, { title: '@synthetic_miron' }), dialog(203, { entity: { username: 'synthetic_miron_backup' } })];
+    const getMessages = t.mock.fn(async (id: string, args: { offsetDate: number }) => {
+        assert.equal(id, '202');
+        assert.equal(args.offsetDate, Date.parse(range.until) / 1000);
+        return [message(8)];
+    });
+    const init = t.mock.method(telegram, 'initTelegramClient', async () => ({
+        getDialogs: async () => [...others, target], getInputEntity: async () => ({}), invoke: async () => ({ count: 1 }), getMessages,
+    }) as any);
+    const value = context();
+    value.message = 'Перескажи переписку с @synthetic_miron за указанный период';
+    value.classification.details.contactQuery = '@synthetic_miron';
+    let round = 0;
+    const result = await runKiraRuntime(value, { persist: async () => {}, decide: async () => ++round === 1
+        ? { calls: [{ id: 'list', tool: 'telegram.listConversations', args: { ...range, query: 'synthetic_miron' } }] } : { finish: true },
+        respond: async (_input, evidence) => {
+            assert.match(evidence, /Учебное сообщение 8/u);
+            return { responseText: 'Сводка получена.' };
+        } });
+    assert.equal(result.operationStatus, 'ok');
+    assert.equal(getMessages.mock.callCount(), 1);
+    init.mock.mockImplementation(async () => ({ getDialogs: async () => others }) as any);
+    const missing = await listTelegramConversations({ ...range, query: '@synthetic_miron' });
+    assert.deepEqual(missing.items, []);
+    assert.equal(missing.resolvedChatId, undefined);
+});
+
+test('history planning failure reports which Telegram pages actually arrived', async () => {
+    for (const [tools, expected] of [
+        [[], /Каталог Telegram не получен/u],
+        [['telegram.listConversations'], /Каталог чатов Telegram получен/u],
+        [['telegram.listConversations', 'telegram.getHistory'], /Получены страницы истории Telegram/u],
+    ] as const) {
+        const registry = new ToolRegistry(telegramTools().map(tool => ({ ...tool, execute: async () => ({
+            status: 'ok' as const, summary: 'Страница', data: { ...range, items: [] },
+        }) })), () => true);
+        let round = 0;
+        const result = await runKiraRuntime(context(), { registry, persist: async () => {}, decide: async () => {
+            const tool = tools[round++];
+            if (!tool) throw Error('Synthetic planning failure');
+            return { calls: [{ id: 'read' + round, tool, args: tool === 'telegram.getHistory' ? { chatId: '202' } : {} }] };
+        } });
+        assert.equal(result.operationStatus, 'failed');
+        assert.match(result.responseText, expected);
+    }
+});
+
+test('a named dormant conversation stays discoverable and its history inherits the requested or default dates', async t => {
+    const old = second - 45 * 86400;
+    const chat = dialog(202, { title: 'Мирон Учебный', message: { id: 8, date: old } });
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        getDialogs: async () => [dialog(201), chat],
+        getMessages: async (id: string) => {
+            assert.equal(id, '202');
+            return [message(8, { date: old }), message(7, { date: old - 31 * 86400 })];
+        },
+    }) as any);
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    for (const dates of [{}, range]) {
+        const value = context();
+        value.classification.details.contactQuery = chat.title;
+        const result = await registry.execute('telegram.listConversations', dates, value);
+        assert.equal(result.status, 'ok');
+        const catalogue = result.data as { resolvedChatId: string; until: string };
+        assert.equal(catalogue.resolvedChatId, '202');
+        assert.equal(Date.parse(catalogue.until), 'since' in dates ? Date.parse(range.until) : (old + 1) * 1000);
+        value.observations = [{ id: 'find', tool: 'telegram.listConversations', ...result }];
+        const history = await registry.execute('telegram.getHistory', { chatId: catalogue.resolvedChatId }, value);
+        assert.equal(history.status, 'ok');
+        assert.deepEqual((history.data as { items: { messageId: number }[] }).items.map(item => item.messageId),
+            'since' in dates ? [] : [8]);
+    }
+});
+
+test('choosing between dormant namesakes inherits the selected conversation window', async t => {
+    const title = 'Учебная группа';
+    const old = second - 45 * 86400;
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        getDialogs: async () => [dialog(201, { title }), dialog(202, { title, message: { id: 8, date: old } })],
+        getMessages: async () => [message(8, { date: old })],
+    }) as any);
+    const value = context();
+    value.classification.details.groupChatQuery = title;
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    const found = await registry.execute('telegram.listConversations', {}, value);
+    assert.equal((found.data as { ambiguousTitle: boolean }).ambiguousTitle, true);
+    value.observations = JSON.parse(JSON.stringify([{ id: 'find', tool: 'telegram.listConversations', ...found }]));
+    const history = await registry.execute('telegram.getHistory', { chatId: '202' }, { ...value, continuationAnswer: 'Второй' });
+    assert.equal(history.status, 'ok');
+    assert.deepEqual((history.data as { items: { messageId: number }[] }).items.map(item => item.messageId), [8]);
+});
+
 test('addressed catalogue honors its scan cap and does not invent a resolved chat', async t => {
     t.mock.method(telegram, 'initTelegramClient', async () => ({ getDialogs: async ({ limit }: { limit: number }) => {
         assert.equal(limit, 1001);

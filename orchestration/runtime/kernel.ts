@@ -334,6 +334,7 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
     let exhausted = true;
     let missingHistoryPlans = 0;
     let checkedTelegramSummary = false;
+    let planningHistory = false;
     const attemptedPages = new Set<string>();
     const pageKey = (call: RuntimeToolCall) => JSON.stringify([call.tool, call.args.cursor]);
     try {
@@ -367,7 +368,9 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
                     }
                 }
             }
+            planningHistory = requiresTelegramHistory && !first;
             const selection = first ? { calls: first, finish: false } : await (dependencies.decide ?? decide)({ context, tools: allowed, skills });
+            planningHistory = false;
             const wasFast = Boolean(first); first = undefined;
             // A page cursor is executable work, not a request for user-supplied data.
             // Complete it within the existing turn budget before accepting finish.
@@ -568,7 +571,14 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
         state.status = 'failed';
         const done = mergeRuntimeResults(results);
         done.operationStatus = state.receipts.some(receipt => receipt.status === 'running' || receipt.status === 'unknown') ? 'unknown' : 'failed';
-        const failureReply = accountPolicyReply(error) ?? (isAiContentSafetyError(error) ? AI_CONTENT_SAFETY_REPLY : undefined);
+        const planningReply = planningHistory
+            ? observations.some(o => o.tool === 'telegram.getHistory' && o.status === 'ok')
+                ? 'Получены страницы истории Telegram, но не удалось завершить план разбора.'
+                : observations.some(o => o.tool === 'telegram.listConversations' && o.status === 'ok')
+                    ? 'Каталог чатов Telegram получен. Не удалось завершить план чтения переписки.'
+                    : 'Не удалось составить план чтения переписки. Каталог Telegram не получен.'
+            : undefined;
+        const failureReply = accountPolicyReply(error) ?? (isAiContentSafetyError(error) ? AI_CONTENT_SAFETY_REPLY : planningReply);
         done.responseText = [done.responseText, failureReply, state.receipts.some(receipt => receipt.status === 'running' || receipt.status === 'unknown')
             ? getBotGenderedText('Выполнение остановилось. Результат части действий неизвестен; я не повторяла их автоматически.', 'Выполнение остановилось. Результат части действий неизвестен; я не повторял их автоматически.')
             : failureReply ? undefined : 'Не удалось завершить задачу. Уже выполненные действия сохранены.'].filter(Boolean).join('\n\n');

@@ -7,7 +7,7 @@ import { getZonedDateTimeParts, zonedDateTimeToDate } from '../utils/time';
 import { getGramJsForwardSource } from '../utils/forwardedMessage';
 
 export interface ConversationRange { since: string; until: string }
-type ConversationItem = { chatId: string; title: string; chatType: string; latestAt: string; username?: string };
+type ConversationItem = { chatId: string; title: string; chatType: string; latestAt: string; username?: string; historyRange?: ConversationRange };
 interface ConversationCatalogue extends ConversationRange {
     timeZone: string;
     items: ConversationItem[];
@@ -89,6 +89,7 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
     const exact = new Map<string, ConversationItem>();
     const search = normalizeTelegramChatTitle(query);
     const named = normalizeTelegramChatTitle(namedTarget ?? '');
+    const handle = /^@[a-z0-9_]+$/u.test(search) ? search.slice(1) : undefined;
     const since = Date.parse(range.since);
     let last: any; let reachedStart = false;
     for (const dialog of Array.from(dialogs).slice(offset, end)) {
@@ -96,7 +97,7 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
         last = d;
         if (!d.message?.date || d.id == null) continue;
         const date = d.message.date * 1000;
-        if (date < since) {
+        if (!addressed && date < since) {
             if (d.pinned) continue;
             reachedStart = true; break;
         }
@@ -106,10 +107,19 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
         const title = String(d.title || d.name || d.entity?.title || [d.entity?.firstName, d.entity?.lastName].filter(Boolean).join(' ') || 'Без названия').slice(0, 200);
         const username = d.entity?.username ? String(d.entity.username).slice(0, 100) : undefined;
         const normalizedTitle = normalizeTelegramChatTitle(title);
-        if (search && !`${normalizedTitle} ${username ? '@' + username.toLocaleLowerCase() : ''}`.includes(search)) continue;
-        const item = { chatId: String(d.id), title, chatType: type, latestAt: new Date(date).toISOString(), ...(username ? { username } : {}) };
+        const normalizedUsername = username?.toLowerCase();
+        if (handle !== undefined) {
+            if (handle !== normalizedUsername) continue;
+        } else if (search && !`${normalizedTitle} ${normalizedUsername ?? ''}`.includes(search)) continue;
+        // A quiet chat can still be the requested peer. Only its messages are date-filtered.
+        const endOfHistory = Math.min(date + 1000, Date.parse(range.until));
+        const historyRange = addressed && args.since === undefined ? {
+            since: new Date(endOfHistory - 30 * 86400000).toISOString(),
+            until: new Date(endOfHistory).toISOString(),
+        } : undefined;
+        const item = { ...(historyRange && { historyRange }), chatId: String(d.id), title, chatType: type, latestAt: new Date(date).toISOString(), ...(username ? { username } : {}) };
         items.push(item);
-        if (named && normalizedTitle === named) exact.set(item.chatId, item);
+        if (handle || (named && (normalizedTitle === named || normalizedUsername === named))) exact.set(item.chatId, item);
     }
     const more = !reachedStart && dialogs.length > end;
     const scanLimitReached = more && end >= CATALOG_LIMIT;
@@ -117,7 +127,8 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
         const matches = exact.size ? [...exact.values()] : items;
         const capped = scanLimitReached || matches.length > limit;
         const complete = !capped;
-        return { ...range, timeZone: USER_TIMEZONE, items: matches.slice(0, limit), cursor: null, complete,
+        const resultRange = matches.length === 1 ? matches[0].historyRange ?? range : range;
+        return { ...resultRange, timeZone: USER_TIMEZONE, items: matches.slice(0, limit), cursor: null, complete,
             ...(capped ? { scanLimitReached: true } : {}),
             ...(complete && exact.size === 1 ? { resolvedChatId: matches[0].chatId } : {}),
             ...(exact.size > 1 ? { ambiguousTitle: true } : {}) };
