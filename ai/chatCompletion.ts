@@ -469,7 +469,8 @@ export async function createJsonChatCompletionForTask<T>(
     if (parsed) return parsed;
 
     const invalidJsonError = new Error('AI response contained invalid JSON');
-    if (!allowsCrossProviderFallback(execution.route.presetName, execution.route.modelRef)) {
+    const canFallback = allowsCrossProviderFallback(execution.route.presetName, execution.route.modelRef);
+    if (!canFallback || taskKey === 'runtimePlanning') {
         recordJsonResolutionFailure(
             taskKey,
             execution.route.presetName,
@@ -478,11 +479,12 @@ export async function createJsonChatCompletionForTask<T>(
             execution.attempt,
             execution.stage,
             invalidJsonError,
-            false,
+            execution.stage === 'fallback',
             execution.response.choices[0]?.finish_reason,
         );
-        return null;
     }
+
+    if (!canFallback) return null;
 
     try {
         const fallbackResponse = await createFallbackChatCompletion(
@@ -512,7 +514,8 @@ export async function createJsonChatCompletionForTask<T>(
         );
         return null;
     } catch (error) {
-        console.warn('[AI JSON fallback failed]', { taskKey, error });
+        if (accountPolicyError(error) || isAiContentSafetyError(error) || taskKey === 'runtimePlanning') throw error;
+        console.warn('[AI JSON fallback failed]', { taskKey, ...buildSafeAiErrorLog(error) });
         return null;
     }
 }

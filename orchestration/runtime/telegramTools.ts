@@ -78,10 +78,14 @@ export function telegramTools(): ToolDefinition[] {
                 const details = context.classification.details;
                 const target = details.messagesCheckType === 'ANALYZE_CONVERSATION' && !details.saveFactsAboutUser && !details.groupChatQueries?.length
                     ? (details.groupChatQuery ?? (!details.relationshipRole ? details.contactQuery : undefined))?.trim() : undefined;
-                const query = typeof args.query === 'string' ? args.query : undefined;
-                const namedTarget = !args.cursor && target && (!query || normalizeTelegramChatTitle(query) === normalizeTelegramChatTitle(target) ||
-                    (target.startsWith('@') && normalizeTelegramChatTitle(query) === normalizeTelegramChatTitle(target.slice(1)))) ? target : undefined;
-                const data = await listTelegramConversations(namedTarget ? { ...args, query: namedTarget } : args, context.signal, namedTarget);
+                const normalizedTarget = normalizeTelegramChatTitle(target ?? '');
+                const exactHandle = /^@[a-z0-9_]+$/u.test(normalizedTarget);
+                const query = typeof args.query === 'string' ? normalizeTelegramChatTitle(args.query) : '';
+                const namedTarget = !args.cursor && target && (exactHandle || !query || query === normalizedTarget)
+                    ? target : undefined;
+                // The caller cannot replace an explicit handle, including on a resumed catalogue page.
+                const boundQuery = exactHandle ? normalizedTarget : namedTarget;
+                const data = await listTelegramConversations(boundQuery ? { ...args, query: boundQuery } : args, context.signal, namedTarget);
                 const coverage = data.ambiguousTitle ? 'У нескольких чатов это название; уточни выбор у владельца.'
                     : data.complete ? 'Поиск завершён.' : data.nextCursor ? 'Поиск неполный; продолжи nextCursor.' : 'Достигнут предел поиска.';
                 return { status: 'ok', summary: `Найдены переписки: ${data.items.length}. ${coverage}`, data };

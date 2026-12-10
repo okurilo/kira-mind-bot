@@ -73,7 +73,7 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
     const limit = Number(args.limit ?? 10);
     if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw Error('Недопустимый размер страницы');
     checkSignal(signal);
-    const client = await initTelegramClient();
+    const client = await duringTelegramRead(signal, initTelegramClient);
     if (!client) throw Error('Telegram недоступен');
     checkSignal(signal);
     // GramJS ignorePinned excludes those conversations entirely. Keep them and
@@ -83,7 +83,7 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
     // Read the bounded catalogue once inside the tool, independently of planner rounds.
     const addressed = Boolean(query) && !cursor;
     const end = addressed ? CATALOG_LIMIT : Math.min(CATALOG_LIMIT, offset + limit);
-    const dialogs = await client.getDialogs({ limit: end + 1, ignorePinned: false });
+    const dialogs = await duringTelegramRead(signal, () => client.getDialogs({ limit: end + 1, ignorePinned: false }));
     checkSignal(signal);
     const items: ConversationItem[] = [];
     const exact = new Map<string, ConversationItem>();
@@ -130,7 +130,7 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
         const resultRange = matches.length === 1 ? matches[0].historyRange ?? range : range;
         return { ...resultRange, timeZone: USER_TIMEZONE, items: matches.slice(0, limit), cursor: null, complete,
             ...(capped ? { scanLimitReached: true } : {}),
-            ...(complete && exact.size === 1 ? { resolvedChatId: matches[0].chatId } : {}),
+            ...(complete && exact.size === 1 && (!handle || named === search) ? { resolvedChatId: matches[0].chatId } : {}),
             ...(exact.size > 1 ? { ambiguousTitle: true } : {}) };
     }
     const nextCursor = more && !scanLimitReached && last?.message?.id && last?.message?.date && last.id != null
