@@ -1,3 +1,5 @@
+import { habitCard, sendHabitCard } from '../handlers/habitCards';
+import { HabitStore, habitSchedulePrompt } from './habits';
 import { withBackgroundAiTask, backgroundQuotaError } from '../ai/accountPolicy';
 import { generatedImageInput, generatedImageHistoryText } from "../utils/generatedImage";
 import fs from "fs";
@@ -265,6 +267,22 @@ export async function executeRecurringTask(
     }, LOCK_HEARTBEAT_MS);
     heartbeat.unref?.();
     try {
+        if (task.prompt === habitSchedulePrompt(task.id)) {
+            const completedAt = new Date();
+            const view = task.chatType === 'private' && task.chatId === task.userId && task.userId === config.allowedUserId
+                ? await new HabitStore().snapshot(task.userId, task.id, completedAt) : undefined;
+            if (!view) throw Error('Привычка для рассылки недоступна.');
+            const result = habitCard(view);
+            await RecurringTaskRepository.completeRun(task.id, {
+                scheduledFor, completedAt, nextRunAt: computeFollowingRecurringRun(task.schedule, scheduledFor, completedAt, task.timezone),
+                lastResult: result.responseText, runCount: task.runCount + 1,
+            });
+            // Claim the slot durably before I/O. A crashed worker must never resend an uncertain delivery.
+            await sendHabitCard(bot.api, task.chatId, result).catch(() => {
+                console.warn('[recurring-task] Не удалось подтвердить доставку карточки привычки');
+            });
+            return;
+        }
         await withBackgroundAiTask('recurring-task', `${task.id}:${scheduledFor.toISOString()}`, async () => {
         const ctx = await buildBackgroundContext(bot, task);
         const executionPrompt = normalizeRecurringExecutionPrompt(task.prompt);

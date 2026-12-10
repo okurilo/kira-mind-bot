@@ -66,7 +66,7 @@ dotenv.config({ path: `.env.${process.env.NODE_ENV}` });
 export interface MessageClassification {
     fastReply?: FastReplyDecision;
     intent: "НАПОМИНАНИЕ" | "РАЗГОВОР" | "НЕОПРЕДЕЛЕНО" | "ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ" |
-    "КАРТЫ_ЛОКАЦИИ" | "ПРОВЕРКА_СООБЩЕНИЙ" | "ВЕБ_ПОИСК" | "ОТПРАВКА_СООБЩЕНИЯ" | "ДЕЛЕГИРОВАНИЕ_ЗАДАЧИ" | "ВОЗМОЖНОСТИ_БОТА" | "САМОИЗУЧЕНИЕ" | "БРАУЗЕР_ЗАДАЧА" | "ЗДОРОВЬЕ";
+    "КАРТЫ_ЛОКАЦИИ" | "ПРОВЕРКА_СООБЩЕНИЙ" | "ВЕБ_ПОИСК" | "ОТПРАВКА_СООБЩЕНИЯ" | "ДЕЛЕГИРОВАНИЕ_ЗАДАЧИ" | "ВОЗМОЖНОСТИ_БОТА" | "САМОИЗУЧЕНИЕ" | "БРАУЗЕР_ЗАДАЧА" | "ЗДОРОВЬЕ" | "ПРИВЫЧКИ";
     /**
      * Ранжированные кандидаты интента от классификатора.
      * Используются как "second opinion" перед запуском агента: если лидеры близко,
@@ -109,6 +109,7 @@ export interface MessageClassification {
         memoryNeed?: 'none' | 'light' | 'full';
         relationshipRole?: string | null;
         memoryTask?: 'none' | 'lookup' | 'analysis';
+        habitAction?: import("./orchestration/runtime/habitTools").HabitAction;
         /** Structured workouts/Apple Health source, assessed in the existing classification call. */
         workoutAccess?: 'none' | 'read' | 'write';
         /** Live contact details (phone, username, bio), distinct from remembered facts. */
@@ -279,6 +280,7 @@ const VALID_CLASSIFICATION_INTENTS = new Set<MessageClassification["intent"]>([
     "САМОИЗУЧЕНИЕ",
     "БРАУЗЕР_ЗАДАЧА",
     "ЗДОРОВЬЕ",
+    "ПРИВЫЧКИ",
 ]);
 
 function buildExplicitReminderClassification(message: string): MessageClassification | null {

@@ -564,6 +564,9 @@ export async function handleRecurringTaskText(
     currentSource?: Omit<RecurringTaskSource, "prompt">,
 ): Promise<boolean> {
     if (await handlePendingEdit(ctx, text)) return true;
+    // Habit cards are bound to an existing habit by the semantic route.
+    if (/(?:привычк|сч[её]тчик|сколько\s+(?:дней|суток)|дней\s+подряд)/iu.test(text) &&
+        /(?:присыла|отправля|рассылк)/iu.test(text)) return false;
     if (await handleNaturalManagement(ctx, text)) return true;
     return handleCreation(ctx, text, currentSource);
 }
