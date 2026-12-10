@@ -60,7 +60,7 @@ export function telegramHistoryStatistics(observations: readonly ToolObservation
 export function telegramHistoryCoverage(observations: readonly ToolObservation[]): string | undefined {
     const pages = observations.filter(o => ['telegram.listConversations', 'telegram.getHistory'].includes(o.tool) && o.status === 'ok')
         .map(o => ({ tool: o.tool, data: o.data as { items?: Array<{ chatId?: string; textTruncated?: boolean }>; chatId?: string; cursor?: string; nextCursor?: string; scanLimitReached?: boolean } }));
-    const overview = observations.find(o => o.tool === 'telegram.overviewPrivate' && o.status === 'ok')?.data as TelegramPrivateOverview | undefined;
+    const overview = observations.find(o => o.tool === 'telegram.overviewPrivate' && o.data)?.data as TelegramPrivateOverview | undefined;
     if (overview && !overview.complete) {
         const stage = overview.phase === 'catalogue' ? 'поиск чатов' : 'чтение сообщений';
         const issue = overview.reason === 'source' ? `Telegram прервал ${stage}` : overview.reason === 'timeout' ? `истекло время на ${stage}`
@@ -69,7 +69,8 @@ export function telegramHistoryCoverage(observations: readonly ToolObservation[]
                 : overview.reason === 'history_limit' ? 'достигнут предел чтения' : undefined;
         return `Обзор частичный. Прочитано диалогов: ${overview.started} из ${overview.found} найденных, полностью дочитано: ${overview.completed}. ${[
             overview.catalogueComplete ? 'Поиск диалогов за период завершён' : 'Поиск диалогов за период не завершён',
-            issue, overview.truncated ? 'длинные сообщения показаны с сокращением' : undefined,
+            issue, overview.unavailable ? `недоступно диалогов: ${overview.unavailable}` : undefined,
+            overview.truncated ? 'длинные сообщения показаны с сокращением' : undefined,
         ].filter(Boolean).join('; ')}.`;
     }
     if (!pages.length) return undefined;
@@ -108,10 +109,10 @@ export function telegramTools(): ToolDefinition[] {
                 const data = await readTelegramPrivateOverview(args, context.signal);
                 if (data.reason) console.info('[KIRA telegram overview]', {
                     runId: context.runId, phase: data.phase, reason: data.reason, found: data.found, read: data.started,
-                    completed: data.completed, catalogueComplete: data.catalogueComplete,
+                    completed: data.completed, unavailable: data.unavailable, catalogueComplete: data.catalogueComplete,
                 });
                 const count = data.pages.reduce((total, item) => total + item.items.length, 0);
-                return { status: 'ok', summary: count ? `Прочитано сообщений из личных диалогов: ${count}.`
+                return { status: count || data.complete ? 'ok' : 'failed', summary: count ? `Прочитано сообщений из личных диалогов: ${count}.`
                     : data.complete ? 'Личных сообщений за период не найдено.' : 'Чтение остановлено до получения личных сообщений. Наличие сообщений за период не установлено.', data };
             },
         },

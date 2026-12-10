@@ -137,15 +137,11 @@ test(`${channel}: ${scenario} reads private/group history and delivers one final
                 overviewHistory.push(id);
                 assert.ok(id === '81061' || id === '81062');
                 if (id === '81062' && scenario === 'private-week-failure') throw Error('synthetic_history_failure');
-                if (args.offsetId) {
-                    assert.equal(scenario, 'private-week-fair');
-                    assert.equal(args.offsetId, 2);
-                    return [{ id: 1, date: at, message: 'Сверили место встречи.' }];
-                }
-                assert.equal(args.offsetDate, at + 1);
+                if (!args.offsetId) assert.equal(args.offsetDate, at + 1);
                 const note = { id: 2, date: at, out: id === '81061', message: id === '81061' ? 'Утвердили учебный плакат.' : 'Назначили репетицию на пятницу.' };
-                return scenario === 'private-week-fair' && id === '81061' ?
-                    [...Array.from({ length: 4 }, (_, index) => ({ id: 6 - index, date: at, message: 'Готовим материалы.' })), note, { id: 1, date: at }] : [note];
+                const messages = scenario === 'private-week-fair' && id === '81061'
+                    ? [note, { id: 1, date: at, message: 'Сверили место встречи.' }] : [note];
+                return messages.filter(item => !args.offsetId || item.id < args.offsetId).slice(0, args.limit);
             }
             if (depthScenario) {
                 assert.equal(id, '-10081062');

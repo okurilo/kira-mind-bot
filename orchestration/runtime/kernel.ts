@@ -337,6 +337,7 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
     let exhausted = true;
     let missingHistoryPlans = 0;
     let checkedTelegramSummary = false;
+    let privateOverviewFailure: string | undefined;
     let planningHistory = false;
     const attemptedPages = new Set<string>();
     const pageKey = (call: RuntimeToolCall) => JSON.stringify([call.tool, call.args.cursor]);
@@ -547,9 +548,13 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
                 });
                 if (stopped || state.status === 'waiting') { state.pendingCalls = pending; break; }
             }
-            if (standaloneHistory && calls.length === 1 && calls[0].tool === 'telegram.overviewPrivate' && completed.get(calls[0].id)?.status === 'ok') {
-                exhausted = false;
-                break;
+            if (standaloneHistory && calls.length === 1 && calls[0].tool === 'telegram.overviewPrivate') {
+                const overview = completed.get(calls[0].id);
+                if (overview?.data) {
+                    if (overview.status === 'failed') privateOverviewFailure = overview.summary;
+                    exhausted = false;
+                    break;
+                }
             }
             const continueAfterInspection = wasFast && calls[0]?.tool === 'images.inspect' && (classification.intent !== 'РАЗГОВОР' || classification.subIntents?.length || hasCompoundActionRequest(input.message));
             if (stopped || state.status === 'waiting' || (wasFast && !continuation && !continueAfterInspection)) { exhausted = false; break; }
@@ -582,7 +587,9 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
             ? 'Не удалось получить запрошенные актуальные данные из MCP-сервиса. Зависящие от них действия не подтверждены.'
             : 'Не удалось проверить актуальные сведения в интернете. Зависящие от них действия не подтверждены.' });
         const inspectionAnswered = input.images?.length && results.length && !hasCompoundActionRequest(input.message) && !classification.subIntents?.length && classification.intent === 'РАЗГОВОР';
-        if (!context.signal.aborted && !inspectionAnswered && (!missingRequiredWeb || requiresTelegramHistory && hasTelegramPages) && (!results.length || (state.status !== 'waiting' && !results.some(result => result.keyboard) && (requiresTelegramHistory || ['ВЕБ_ПОИСК', 'РАЗГОВОР'].includes(classification.intent) || hasCompoundActionRequest(input.message) || classification.subIntents?.length)))) {
+        if (privateOverviewFailure && !context.signal.aborted) {
+            results.unshift({ responseText: privateOverviewFailure });
+        } else if (!context.signal.aborted && !inspectionAnswered && (!missingRequiredWeb || requiresTelegramHistory && hasTelegramPages) && (!results.length || (state.status !== 'waiting' && !results.some(result => result.keyboard) && (requiresTelegramHistory || ['ВЕБ_ПОИСК', 'РАЗГОВОР'].includes(classification.intent) || hasCompoundActionRequest(input.message) || classification.subIntents?.length)))) {
             const answer = await respond(input, context.memoryContext.slice(-RUNTIME_LIMITS.contextChars), true);
             if (webText && !requiresTelegramHistory) answer.responseText = selectNewsDigestResponse(input.message, webText, answer.responseText);
             results.unshift(answer);

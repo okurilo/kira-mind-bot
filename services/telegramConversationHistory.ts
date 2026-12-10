@@ -1,6 +1,6 @@
 import { addAbortListener } from 'node:events';
 import { Api } from 'telegram';
-import { FloodWaitError } from 'telegram/errors';
+import { FloodWaitError, RPCError } from 'telegram/errors';
 import bigInt from 'big-integer';
 import { initTelegramClient } from './telegram';
 import { USER_TIMEZONE } from '../constants';
@@ -223,6 +223,7 @@ export async function readTelegramConversation(args: Record<string, unknown>, si
 const PRIVATE_OVERVIEW_PAGES = 12;
 const PRIVATE_OVERVIEW_CHARS = 9_000;
 const PRIVATE_OVERVIEW_MS = 35_000;
+const UNAVAILABLE_DIALOG_ERRORS = new Set(['PEER_ID_INVALID', 'CHANNEL_PRIVATE']);
 
 type OverviewPage = Awaited<ReturnType<typeof readTelegramConversation>> & { chatTitle: string };
 
@@ -235,6 +236,7 @@ export async function readTelegramPrivateOverview(args: Record<string, unknown>,
     const started = new Set<string>();
     const completed = new Set<string>();
     const pending: OverviewPage[] = [];
+    const unavailable = new Set<string>();
     let catalogueComplete = false;
     let phase: 'catalogue' | 'history' = 'catalogue';
     let reason: 'catalogue_limit' | 'history_limit' | 'timeout' | 'source' | 'rate_limit' = 'history_limit';
@@ -245,16 +247,33 @@ export async function readTelegramPrivateOverview(args: Record<string, unknown>,
     async function read(chatId: string, chatTitle: string, cursor?: string) {
         phase = 'history';
         attempts++;
-        const page = { ...await readTelegramConversation({ ...range, chatId, cursor, limit: 5 }, readSignal), chatTitle };
+        let history: Awaited<ReturnType<typeof readTelegramConversation>>;
+        try {
+            history = await readTelegramConversation({ ...range, chatId, cursor, limit: cursor ? 5 : 1 }, readSignal);
+        } catch (error) {
+            if (!(error instanceof RPCError) || !UNAVAILABLE_DIALOG_ERRORS.has(error.errorMessage)) throw error;
+            unavailable.add(chatId);
+            return true;
+        }
+        const page = { ...history, chatTitle };
         if (!page.complete && (!page.nextCursor || page.nextCursor === cursor)) throw Error('telegram_overview_invalid_page');
-        const size = JSON.stringify(page).length + 1;
-        if (chars + size > PRIVATE_OVERVIEW_CHARS) return false;
+        let size = JSON.stringify(page).length + 1;
+        const fits = chars + size <= PRIVATE_OVERVIEW_CHARS;
+        if (!fits) {
+            page.complete = false;
+            delete page.nextCursor;
+            while (page.items.length && chars + size > PRIVATE_OVERVIEW_CHARS) {
+                page.items.pop();
+                size = JSON.stringify(page).length + 1;
+            }
+            if (!page.items.length) return false;
+        }
         chars += size;
         pages.push(page);
         started.add(chatId);
         if (page.complete) completed.add(chatId);
-        else pending.push(page);
-        return true;
+        else if (fits) pending.push(page);
+        return fits;
     }
 
     try {
@@ -300,8 +319,11 @@ export async function readTelegramPrivateOverview(args: Record<string, unknown>,
     }
     const truncated = pages.some(page => page.items.some(item => item.textTruncated));
     const complete = catalogueComplete && completed.size === found.size && !truncated && reason === 'history_limit';
+    const allHistoriesChecked = catalogueComplete && completed.size + unavailable.size === found.size;
+    const stopReason = reason === 'history_limit' && allHistoriesChecked
+        ? unavailable.size ? 'dialog_unavailable' : 'text_limit' : reason;
     return { ...range, pages, catalogueComplete, found: found.size, started: started.size, completed: completed.size,
-        truncated, complete, ...(complete ? {} : { reason: catalogueComplete && completed.size === found.size && truncated ? 'text_limit' as const : reason, phase }) };
+        unavailable: unavailable.size, truncated, complete, ...(complete ? {} : { reason: stopReason, phase }) };
 }
 
 export type TelegramPrivateOverview = Awaited<ReturnType<typeof readTelegramPrivateOverview>>;
