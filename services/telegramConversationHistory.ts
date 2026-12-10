@@ -188,12 +188,14 @@ export async function readTelegramConversation(args: Record<string, unknown>, si
     const limit = Number(args.limit ?? 10);
     const pageLimit = options?.fullText ? TELEGRAM_FULL_HISTORY_PAGE : 20;
     if (!Number.isInteger(limit) || limit < 1 || limit > pageLimit) throw Error('Недопустимый размер страницы');
+    const since = Date.parse(range.since);
+    const until = Date.parse(range.until);
     checkSignal(signal);
     const client = await duringTelegramRead(signal, initTelegramClient);
     if (!client) throw Error('Telegram недоступен');
     checkSignal(signal);
     const messages = await duringTelegramRead(signal, () => client.getMessages(chatId, { limit: limit + 1,
-        ...(cursor ? { offsetId: cursor.messageId } : { offsetDate: Math.ceil(Date.parse(range.until) / 1000) }) }));
+        ...(cursor ? { offsetId: cursor.messageId } : { offsetDate: Math.ceil(until / 1000) }) }));
     checkSignal(signal);
     const items: Array<Record<string, unknown>> = [];
     let last: any; let reachedStart = false; let chars = 0; let consumed = 0;
@@ -201,9 +203,9 @@ export async function readTelegramConversation(args: Record<string, unknown>, si
     for (const message of Array.from(messages).slice(0, limit)) {
         const m = message as any;
         const ms = (m.date || 0) * 1000;
-        if (ms < Date.parse(range.since)) { reachedStart = true; break; }
+        if (ms < since) { reachedStart = true; break; }
         if (!Number.isSafeInteger(m.id) || m.id <= 0 || options?.fullText && m.id >= previousId) throw Error('Некорректный ID сообщения');
-        if (ms >= Date.parse(range.until)) { last = m; consumed++; previousId = m.id; continue; }
+        if (ms >= until) { last = m; consumed++; previousId = m.id; continue; }
         const original = String(m.message ?? '');
         const item = { messageId: m.id, at: new Date(ms).toISOString(), isOwn: Boolean(m.out),
             senderId: m.fromId?.userId != null ? String(m.fromId.userId) : undefined,
@@ -215,7 +217,10 @@ export async function readTelegramConversation(args: Record<string, unknown>, si
         if (!options?.fullText && items.length && chars + size > 7000) break;
         items.push(item); chars += size; last = m; consumed++; previousId = m.id;
     }
-    const more = !reachedStart && (messages.length > consumed);
+    // The first unconsumed message can already establish the lower boundary.
+    const nextDate = messages[consumed]?.date;
+    const nextBeforeStart = typeof nextDate === 'number' && nextDate > 0 && nextDate * 1000 < since;
+    const more = !reachedStart && !nextBeforeStart && messages.length > consumed;
     const nextCursor = more && last ? encode({ ...range, kind: 'history', peer: chatId, messageId: last.id, date: last.date }) : undefined;
     return { ...range, chatId, items, cursor: args.cursor ?? null, complete: !more, ...(nextCursor ? { nextCursor } : {}) };
 }

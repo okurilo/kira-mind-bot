@@ -55,7 +55,7 @@ test('history keeps equal-timestamp messages with offsetId, author/forward metad
     let calls = 0;
     t.mock.method(telegram, 'initTelegramClient', async () => ({ getMessages: async (id: string, args: any) => {
         assert.equal(id, '202');
-        if (++calls === 1) { assert.equal(args.offsetDate, Date.parse(range.until) / 1000); return [message(10, { out: true, fromId: { userId: 101 } }), message(9, { fromId: { userId: 202 }, fwdFrom: { fromName: 'Учебный автор' } }), message(8)]; }
+        if (++calls === 1) { assert.equal(args.offsetDate, Date.parse(range.until) / 1000); return [message(10, { out: true, fromId: { userId: 101 } }), message(9, { fromId: { userId: 202 }, fwdFrom: { fromName: 'Учебный автор' } }), message(8, { date: second })]; }
         assert.equal(args.offsetId, 9); assert.equal(args.offsetDate, undefined);
         return [message(8, { date: second }), message(7, { date: second - 1 })];
     } }) as any);
@@ -523,6 +523,30 @@ test('actual runtime preserves catalog and history through planning, session JSO
     });
     assert.equal(result.operationStatus, 'ok'); assert.match(result.responseText, /Учебная сводка/);
     assert.deepEqual(value.ctx.session.agentRuntime?.toolNames, ['telegram.listConversations', 'telegram.getHistory']);
+});
+
+test('private overview completes seven dialogs without rereading messages before the period', async t => {
+    const ids = Array.from({ length: 7 }, (_, index) => 201 + index);
+    const requested: string[] = [];
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        async *iterDialogs() {
+            for (const id of ids) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }) });
+        },
+        async getMessages(chatId: string, args: { offsetId?: number; limit: number }) {
+            requested.push(chatId);
+            return [message(2, { date: second }), message(1, { date: second - 1 })]
+                .filter(item => !args.offsetId || item.id < args.offsetId).slice(0, args.limit);
+        },
+    }) as any);
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    const result = await registry.execute('telegram.overviewPrivate', range, context());
+    assert.equal(result.status, 'ok');
+    assert.deepEqual(requested, ids.map(String));
+    const data = result.data as Awaited<ReturnType<typeof readTelegramPrivateOverview>>;
+    assert.equal(data.completed, ids.length);
+    assert.equal(data.complete, true);
+    assert.deepEqual(data.pages.flatMap(page => page.items.map(item => item.messageId)), ids.map(() => 2));
+    assert.equal(telegramHistoryCoverage([{ ...result, id: 'overview', tool: 'telegram.overviewPrivate' }]), undefined);
 });
 
 test('private overview gives both dialogs space and retains messages from a page that only partially fits', async t => {
