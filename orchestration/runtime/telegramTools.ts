@@ -1,4 +1,4 @@
-import { listTelegramConversations, normalizeTelegramChatTitle, readTelegramConversation } from '../../services/telegramConversationHistory';
+import { type ConversationRange, listTelegramConversations, normalizeTelegramChatTitle, readTelegramConversation } from '../../services/telegramConversationHistory';
 import { objectSchema, textSchema } from './registry';
 import type { RuntimeToolCall, ToolDefinition, ToolObservation } from './types';
 
@@ -61,7 +61,7 @@ export function telegramHistoryCoverage(observations: readonly ToolObservation[]
 }
 
 const page = {
-    since: textSchema('Начало включительно: ISO 8601 с offset. Без обеих границ — с начала сегодняшнего дня в часовом поясе владельца.', 60),
+    since: textSchema('Начало включительно: ISO 8601 с offset. Передавай даты только для запрошенного периода, включая явно указанное «сегодня».', 60),
     until: textSchema('Конец исключительно: ISO 8601 с offset. Передай обе границы вместе.', 60),
     cursor: textSchema('nextCursor предыдущей страницы без изменений; сохраняет период и фильтр.', 2000),
     limit: { type: 'integer' as const, minimum: 1, maximum: 20 },
@@ -71,16 +71,21 @@ export function telegramTools(): ToolDefinition[] {
     return [
         {
             name: 'telegram.listConversations', skill: 'telegram-reading', effect: 'read', ownerOnly: true, privateOnly: true,
-            description: 'Найти активные Telegram-переписки за период в живом аккаунте, включая прочитанные и исходящие. По умолчанию сегодня, личные и группы, без ботов/каналов. Это каталог: содержание читай через telegram.getHistory. Продолжай nextCursor, даже если items пуст.',
+            description: 'Найти активные Telegram-переписки за период в живом аккаунте, включая прочитанные и исходящие. Общий обзор по умолчанию за сегодня. По имени или username ищи независимо от активности. Без запрошенных дат опусти since/until для чтения последних 30 дней до последнего сообщения чата. Это каталог: содержание читай через telegram.getHistory. Продолжай nextCursor, даже если items пуст.',
             inputSchema: objectSchema({ ...page, query: textSchema('Фильтр имени чата или username; роль сначала разреши через people.resolve.', 200),
                 chatType: { type: 'string', enum: ['conversations', 'private', 'group', 'channel', 'all'] } }, []),
             async execute(args, context) {
                 const details = context.classification.details;
                 const target = details.messagesCheckType === 'ANALYZE_CONVERSATION' && !details.saveFactsAboutUser && !details.groupChatQueries?.length
                     ? (details.groupChatQuery ?? (!details.relationshipRole ? details.contactQuery : undefined))?.trim() : undefined;
-                const query = typeof args.query === 'string' ? args.query : undefined;
-                const namedTarget = !args.cursor && target && (!query || normalizeTelegramChatTitle(query) === normalizeTelegramChatTitle(target)) ? target : undefined;
-                const data = await listTelegramConversations(namedTarget ? { ...args, query: namedTarget } : args, context.signal, namedTarget);
+                const normalizedTarget = normalizeTelegramChatTitle(target ?? '');
+                const exactHandle = /^@[a-z0-9_]+$/u.test(normalizedTarget);
+                const query = typeof args.query === 'string' ? normalizeTelegramChatTitle(args.query) : '';
+                const namedTarget = !args.cursor && target && (exactHandle || !query || query === normalizedTarget)
+                    ? target : undefined;
+                // The caller cannot replace an explicit handle, including on a resumed catalogue page.
+                const boundQuery = exactHandle ? normalizedTarget : namedTarget;
+                const data = await listTelegramConversations(boundQuery ? { ...args, query: boundQuery } : args, context.signal, namedTarget);
                 const coverage = data.ambiguousTitle ? 'У нескольких чатов это название; уточни выбор у владельца.'
                     : data.complete ? 'Поиск завершён.' : data.nextCursor ? 'Поиск неполный; продолжи nextCursor.' : 'Достигнут предел поиска.';
                 return { status: 'ok', summary: `Найдены переписки: ${data.items.length}. ${coverage}`, data };
@@ -88,11 +93,11 @@ export function telegramTools(): ToolDefinition[] {
         },
         {
             name: 'telegram.getHistory', skill: 'telegram-reading', effect: 'read', ownerOnly: true, privateOnly: true,
-            description: 'Прочитать страницу переписки по chatId из telegram.listConversations. Используй тот же since/until. Сохраняет ID, время, направление и пересылку. Не отмечает прочитанным, не сохраняет факты. Продолжай nextCursor для полной выжимки.',
+            description: 'Прочитать страницу переписки по chatId из telegram.listConversations. Без дат наследует период выбранного чата. Сохраняет ID, время, направление и пересылку. Не отмечает прочитанным, не сохраняет факты. Продолжай nextCursor для полной выжимки.',
             inputSchema: objectSchema({ ...page, chatId: textSchema('Точный chatId из результата каталога переписок.', 20) }, ['chatId']),
             async execute(args, context) {
                 const source = context.observations.filter(o => o.status === 'ok').flatMap<{ chatId?: string; title?: string; since?: string; until?: string }>(o => o.tool === 'telegram.listConversations'
-                    ? ((o.data as { items?: Array<{ chatId: string; title?: string }> })?.items ?? []).map(item => ({ ...item, since: (o.data as { since?: string }).since, until: (o.data as { until?: string }).until }))
+                    ? ((o.data as { items?: Array<{ chatId: string; title?: string; historyRange?: ConversationRange }> })?.items ?? []).map(item => ({ ...item, since: (o.data as { since?: string }).since, until: (o.data as { until?: string }).until, ...item.historyRange }))
                     : o.tool === 'telegram.getHistory' ? [{ chatId: (o.data as { chatId?: string })?.chatId, title: (o.data as { chatTitle?: string })?.chatTitle, since: (o.data as { since?: string })?.since, until: (o.data as { until?: string })?.until }] : [])
                     .find(item => item.chatId === args.chatId);
                 if (!source) return { status: 'failed', summary: 'Сначала найди точный chatId через telegram.listConversations. Не угадывай ID или имя.' };
