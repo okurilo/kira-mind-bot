@@ -99,8 +99,11 @@ function recordJsonResolutionFailure(
     stage: AiExecutionStage,
     error: Error,
     fallbackUsed: boolean,
+    finishReason?: string | null,
 ): void {
     const diagnostics = classifyAiErrorForProvider(error, getErrorIdentityParser(modelRef));
+    const reason = finishReason === 'length' || finishReason === 'stop' || finishReason === 'tool_calls'
+        ? finishReason : 'unknown';
     recordAiUsage({
         taskKey,
         provider: modelRef.provider,
@@ -112,7 +115,7 @@ function recordJsonResolutionFailure(
         stage,
         success: false,
         fallbackUsed,
-        errorMessage: errorToMessage(error),
+        errorMessage: taskKey === 'runtimePlanning' ? `${errorToMessage(error)} (finish_reason=${reason})` : errorToMessage(error),
         errorStatus: diagnostics.errorStatus,
         errorCode: diagnostics.errorCode,
         errorType: diagnostics.errorType,
@@ -229,7 +232,7 @@ async function createChatCompletionForTaskWithTrace(
             if (requireJson && !parseLLMJson(response.choices[0]?.message?.content || '')) {
                 const error = new AiInvalidResponseError();
                 recordJsonResolutionFailure(taskKey, route.presetName, model, traceId, attempt,
-                    attempt === 1 ? 'primary' : 'fallback', error, attempt > 1);
+                    attempt === 1 ? 'primary' : 'fallback', error, attempt > 1, response.choices[0]?.finish_reason);
                 throw error;
             }
             return response;
@@ -476,6 +479,7 @@ export async function createJsonChatCompletionForTask<T>(
             execution.stage,
             invalidJsonError,
             false,
+            execution.response.choices[0]?.finish_reason,
         );
         return null;
     }
@@ -504,6 +508,7 @@ export async function createJsonChatCompletionForTask<T>(
             'fallback',
             invalidJsonError,
             true,
+            fallbackResponse.choices[0]?.finish_reason,
         );
         return null;
     } catch (error) {

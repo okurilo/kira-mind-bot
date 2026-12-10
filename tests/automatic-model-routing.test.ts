@@ -125,6 +125,21 @@ test('technical failures and invalid JSON switch only inside the pool, retain ca
     assert.deepEqual(await runWithModelPolicy(plan, () => createJsonChatCompletionForTask('intentClassification', { messages, max_tokens: 100 })), { ok: true });
 });
 
+test('truncated JSON in runtime planning records the finish reason without the response body', async t => {
+    const log = isolated(t);
+    const plan = buildModelPlan({ quality: 'high', providers: ['openai'] }, resources());
+    t.mock.method(openaiProviderAdapter, 'createChatCompletion', async () => {
+        const response = completion('{"calls":[{"id":"synthetic-private-marker"');
+        response.choices[0].finish_reason = 'length';
+        return response;
+    });
+    assert.equal(await runWithModelPolicy(plan, () => createJsonChatCompletionForTask('runtimePlanning', { messages })), null);
+    const failure = log.mock.calls.map(call => call.arguments[0]).find(event => event?.success === false);
+    assert.equal(failure?.errorCategory, 'invalid_response');
+    assert.match(failure?.errorMessage ?? '', /finish_reason=length/u);
+    assert.doesNotMatch(failure?.errorMessage ?? '', /synthetic-private-marker/u);
+});
+
 test('concurrent requests prefer a free candidate and release reservations after completion', async t => {
     isolated(t);
     const plan = buildModelPlan({ quality: 'high', providers: ['openai', 'zai'] }, resources());

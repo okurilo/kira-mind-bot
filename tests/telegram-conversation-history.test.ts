@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import * as completion from '../ai/chatCompletion';
 import * as telegram from '../services/telegram';
 import { conversationRange, estimateTelegramConversation, listTelegramConversations, readTelegramConversation } from '../services/telegramConversationHistory';
 import { createKiraToolRegistry, runKiraRuntime } from '../orchestration/runtime/kernel';
@@ -340,6 +341,45 @@ test('a serialized legacy analysis continuation keeps its already confirmed read
     const result = await runKiraRuntime(value, { continuation: previous, persist: async () => {}, decide: async () => ({ finish: true }),
         respond: async (_input, evidence) => { assert.match(evidence, /Подтверждённая сводка/); return { responseText: 'Сводка готова.' }; } });
     assert.equal(result.operationStatus, 'ok');
+});
+
+test('invalid planner JSON preserves full and partial Telegram summaries but requires a successful history page', async t => {
+    const old = config.allowedUserId; config.allowedUserId = 101; t.after(() => { config.allowedUserId = old; });
+    let count = 0;
+    let cancelled: AbortController | undefined;
+    t.mock.method(completion, 'createJsonChatCompletionForTask', async (task: string) => {
+        assert.equal(task, 'runtimePlanning');
+        if (++count === 1) return { calls: [{ id: 'list', tool: 'telegram.listConversations', args: range }] };
+        if (count === 2) return { calls: [{ id: 'history', tool: 'telegram.getHistory', args: { chatId: '202', limit: 1 } }] };
+        cancelled?.abort();
+        return null;
+    });
+    let scenario = '';
+    const read = t.mock.fn(async () => {
+        if (scenario === 'failed') throw Error('Synthetic Telegram failure');
+        if (scenario === 'empty') return [];
+        return scenario === 'partial' ? [message(8), message(7)] : [message(8)];
+    });
+    t.mock.method(telegram, 'initTelegramClient', async () => ({ getDialogs: async () => [dialog(202)], getMessages: read }) as any);
+    for (scenario of ['full', 'partial', 'empty', 'failed', 'abort', 'compound']) {
+        count = 0;
+        cancelled = scenario === 'abort' ? new AbortController() : undefined;
+        const value = context();
+        if (scenario === 'compound') value.message += ' и создай напоминание';
+        let synthesized = false;
+        const result = await runKiraRuntime(value, { persist: async () => {}, signal: cancelled?.signal, respond: async (_input, evidence) => {
+            synthesized = true;
+            if (scenario !== 'empty') assert.match(evidence, /Учебное сообщение 8/u);
+            return { responseText: scenario === 'empty' ? 'За период сообщений нет.' : 'Сводка по полученной истории.' };
+        } });
+        const canSummarize = !['failed', 'abort'].includes(scenario);
+        assert.equal(synthesized, canSummarize, scenario);
+        assert.equal(result.operationStatus, canSummarize && scenario !== 'compound' ? 'ok' : 'failed', scenario);
+        assert.equal(/Обзор частичный/u.test(result.responseText), scenario === 'partial', scenario);
+        if (scenario === 'compound') assert.match(result.responseText, /остались невыполненными/u);
+        if (scenario === 'full') assert.equal(result.responseText, 'Сводка по полученной истории.');
+    }
+    assert.equal(read.mock.callCount(), 6);
 });
 
 test('runtime labels a catalogue-only result partial even if the model finishes early', async t => {
