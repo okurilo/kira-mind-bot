@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Api } from 'telegram';
+import { RPCMessageToError } from 'telegram/errors';
+import bigInt from 'big-integer';
 import * as completion from '../ai/chatCompletion';
 import { ApiError } from '../api/contracts';
 import { openaiProviderAdapter } from '../ai/providers/openai';
 import { runWithChannelPreset } from '../services/aiRuntimeConfigService';
 import * as telegram from '../services/telegram';
-import { conversationRange, estimateTelegramConversation, listTelegramConversations, readTelegramConversation } from '../services/telegramConversationHistory';
+import { conversationRange, estimateTelegramConversation, listTelegramConversations, readTelegramConversation, readTelegramPrivateOverview } from '../services/telegramConversationHistory';
 import { createKiraToolRegistry, runKiraRuntime } from '../orchestration/runtime/kernel';
 import type { ToolContext } from '../orchestration/runtime/types';
 import { config } from '../config';
@@ -52,7 +55,7 @@ test('history keeps equal-timestamp messages with offsetId, author/forward metad
     let calls = 0;
     t.mock.method(telegram, 'initTelegramClient', async () => ({ getMessages: async (id: string, args: any) => {
         assert.equal(id, '202');
-        if (++calls === 1) { assert.equal(args.offsetDate, Date.parse(range.until) / 1000); return [message(10, { out: true, fromId: { userId: 101 } }), message(9, { fromId: { userId: 202 }, fwdFrom: { fromName: 'Учебный автор' } }), message(8)]; }
+        if (++calls === 1) { assert.equal(args.offsetDate, Date.parse(range.until) / 1000); return [message(10, { out: true, fromId: { userId: 101 } }), message(9, { fromId: { userId: 202 }, fwdFrom: { fromName: 'Учебный автор' } }), message(8, { date: second })]; }
         assert.equal(args.offsetId, 9); assert.equal(args.offsetDate, undefined);
         return [message(8, { date: second }), message(7, { date: second - 1 })];
     } }) as any);
@@ -520,4 +523,100 @@ test('actual runtime preserves catalog and history through planning, session JSO
     });
     assert.equal(result.operationStatus, 'ok'); assert.match(result.responseText, /Учебная сводка/);
     assert.deepEqual(value.ctx.session.agentRuntime?.toolNames, ['telegram.listConversations', 'telegram.getHistory']);
+});
+
+test('private overview completes seven dialogs without rereading messages before the period', async t => {
+    const ids = Array.from({ length: 7 }, (_, index) => 201 + index);
+    const requested: string[] = [];
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        async *iterDialogs() {
+            for (const id of ids) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }) });
+        },
+        async getMessages(chatId: string, args: { offsetId?: number; limit: number }) {
+            requested.push(chatId);
+            return [message(2, { date: second }), message(1, { date: second - 1 })]
+                .filter(item => !args.offsetId || item.id < args.offsetId).slice(0, args.limit);
+        },
+    }) as any);
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    const result = await registry.execute('telegram.overviewPrivate', range, context());
+    assert.equal(result.status, 'ok');
+    assert.deepEqual(requested, ids.map(String));
+    const data = result.data as Awaited<ReturnType<typeof readTelegramPrivateOverview>>;
+    assert.equal(data.completed, ids.length);
+    assert.equal(data.complete, true);
+    assert.deepEqual(data.pages.flatMap(page => page.items.map(item => item.messageId)), ids.map(() => 2));
+    assert.equal(telegramHistoryCoverage([{ ...result, id: 'overview', tool: 'telegram.overviewPrivate' }]), undefined);
+});
+
+test('private overview gives both dialogs space and retains messages from a page that only partially fits', async t => {
+    const calls: string[] = [];
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        async *iterDialogs() {
+            for (const id of [201, 202]) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }) });
+        },
+        async getMessages(chatId: string, args: { offsetId?: number; limit: number }) {
+            calls.push(chatId);
+            return Array.from({ length: 5 }, (_, i) => message(5 - i, { message: 'я'.repeat(900) }))
+                .filter(item => !args.offsetId || item.id < args.offsetId).slice(0, args.limit);
+        },
+    }) as any);
+    const result = await readTelegramPrivateOverview(range, new AbortController().signal);
+    assert.deepEqual(calls, ['201', '202', '201', '202']);
+    assert.equal(result.started, 2);
+    assert.equal(result.catalogueComplete, true);
+    assert.equal(result.reason, 'history_limit');
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.pages.filter(page => page.chatId === '202').flatMap(page => page.items.map(item => item.messageId)), [5, 4]);
+    assert.ok(JSON.stringify(result.pages).length <= 9_002);
+});
+
+test('private overview skips a Telegram peer error and continues reading other dialogs', async t => {
+    const requested: string[] = [];
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        async *iterDialogs() {
+            for (const id of [201, 202, 203]) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }) });
+        },
+        async getMessages(chatId: string) {
+            requested.push(chatId);
+            if (chatId === '202') throw RPCMessageToError(new Api.RpcError({ errorCode: 400, errorMessage: 'PEER_ID_INVALID' }),
+                new Api.messages.GetHistory({ peer: new Api.InputPeerSelf(), offsetId: 0, offsetDate: 0, addOffset: 0, limit: 1, maxId: 0, minId: 0, hash: bigInt.zero }));
+            return [message(5)];
+        },
+    }) as any);
+    const value = context();
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    const result = await registry.execute('telegram.overviewPrivate', range, value);
+    assert.deepEqual(requested, ['201', '202', '203']);
+    assert.equal(result.status, 'ok');
+    const data = result.data as Awaited<ReturnType<typeof readTelegramPrivateOverview>>;
+    assert.deepEqual(data.pages.map(page => page.chatId), ['201', '203']);
+    assert.equal(data.catalogueComplete, true);
+    assert.equal(data.complete, false);
+    assert.match(telegramHistoryCoverage([{ ...result, id: 'overview', tool: 'telegram.overviewPrivate' }]) ?? '', /2 из 3.*недоступно диалогов: 1/u);
+});
+
+test('a recurring private overview distinguishes an unavailable source from a confirmed empty period', async t => {
+    let sourceFailed = true;
+    t.mock.method(telegram, 'initTelegramClient', async () => {
+        if (sourceFailed) throw Error('synthetic_telegram_offline');
+        return { async *iterDialogs() {} } as any;
+    });
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    for (const unavailable of [true, false]) {
+        sourceFailed = unavailable;
+        const value = context();
+        const decide = t.mock.fn(async () => ({ calls: [{ id: 'overview', tool: 'telegram.overviewPrivate', args: range }] }));
+        const respond = t.mock.fn(async (_input: unknown, evidence: string) => {
+            assert.match(evidence, /Личных сообщений за период не найдено/u);
+            return { responseText: 'За период личных сообщений нет.' };
+        });
+        const result = await runKiraRuntime({ ...value, recurringTaskRun: true }, { registry, forceLoop: true, persist: async () => {}, decide, respond });
+        assert.equal(decide.mock.callCount(), 1);
+        assert.equal(respond.mock.callCount(), unavailable ? 0 : 1);
+        assert.equal(result.operationStatus, unavailable ? 'failed' : 'ok');
+        assert.equal(value.ctx.session.agentRuntime?.status, unavailable ? 'failed' : 'completed');
+        if (unavailable) assert.match(result.responseText, /до получения личных сообщений[\s\S]*Telegram прервал поиск чатов/u);
+        else assert.doesNotMatch(result.responseText, /Обзор частичный/u);
+    }
 });
