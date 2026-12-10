@@ -1,3 +1,5 @@
+import { Api } from 'telegram';
+import bigInt from 'big-integer';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Bot } from 'grammy';
@@ -38,7 +40,7 @@ const namedHistoryRequests = {
     'mixed-web-unplanned': 'Что нового за неделю в учебной группе? Ещё найди расписание городских выставок в интернете.',
 };
 
-for (const channel of ['app', 'telegram'] as const) for (const scenario of ['topics', 'frequency', 'continuation', 'partial', 'named-news', 'named-prices', 'mixed-web', 'mixed-web-success', 'mixed-web-unplanned', 'depth-full', 'depth-recent', 'depth-detailed', 'depth-unknown', 'depth-interrupted', 'depth-rate-limit', 'depth-cancel'] as const)
+for (const channel of ['app', 'telegram'] as const) for (const scenario of ['topics', 'frequency', 'continuation', 'partial', 'named-news', 'named-prices', 'mixed-web', 'mixed-web-success', 'mixed-web-unplanned', 'depth-full', 'depth-recent', 'depth-detailed', 'depth-unknown', 'depth-interrupted', 'depth-rate-limit', 'depth-cancel', 'private-week', 'private-week-fair', 'private-week-failure', 'private-week-catalogue-failure'] as const)
 test(`${channel}: ${scenario} reads private/group history and delivers one final answer`, async t => {
     const previous = { owner: config.allowedUserId, mode: process.env.KIRA_ORCHESTRATION_MODE, decisions: process.env.KIRA_DECISIONS_ENABLED };
     config.allowedUserId = 730061; process.env.KIRA_ORCHESTRATION_MODE = 'skills'; delete process.env.KIRA_DECISIONS_ENABLED;
@@ -49,6 +51,8 @@ test(`${channel}: ${scenario} reads private/group history and delivers one final
     const sessions = new Map<string, SessionData>();
     const key = channel === 'app' ? 'api:730061' : '730061';
     const originalQuestion = 'Какие сегодня были важные темы в чатах?';
+    const overview = scenario.startsWith('private-week');
+    const overviewQuestion = channel === 'app' ? 'Какие договорённости в личных переписках за последние семь дней?' : 'Прочитай мои личные чаты за неделю и собери сводку';
     const namedRequest = namedHistoryRequests[scenario as keyof typeof namedHistoryRequests];
     const depthScenario = scenario.startsWith('depth-');
     const mixedWeb = scenario.startsWith('mixed-web');
@@ -90,7 +94,25 @@ test(`${channel}: ${scenario} reads private/group history and delivers one final
     const fullHistoryCalls: Array<{ offsetId?: number; offsetDate?: number; limit: number }> = [];
     const submittedIds: number[] = [];
     let mergeCalls = 0, finalCalls = 0;
+    const overviewHistory: string[] = [];
+    let scanned = 0, iterators = 0;
     const init = t.mock.method(telegram, 'initTelegramClient', async () => ({
+        iterDialogs: async function* (args: { limit: number; ignorePinned: boolean }) {
+            assert.equal(overview, true);
+            assert.equal(args.ignorePinned, false);
+            iterators++;
+            const dialog = (id: number, title: string, entity = new Api.User({ id: bigInt.one })) =>
+                ({ id, title, isUser: true, entity, message: { date: at } });
+            yield dialog(81063, 'Избранное', new Api.User({ id: bigInt.one, self: true }));
+            yield dialog(81064, 'Учебный бот', new Api.User({ id: bigInt.one, bot: true }));
+            yield { ...dialog(81061, 'Мирон Учебный'), pinned: true };
+            for (let index = 0; index < 100; index++) {
+                scanned++;
+                if (scenario === 'private-week-catalogue-failure' && index === 99) throw Error('synthetic_catalogue_failure');
+                yield { id: -10090000 - index, isGroup: true, message: { date: at } };
+            }
+            yield dialog(81062, 'Лада Учебная');
+        },
         getDialogs: async ({ limit }: { limit: number }) => {
             const regular = [{ id: 81061, title: 'Мирон Учебный', isUser: true, entity: {}, message: { id: 5, date: at } }];
             const group = { id: -10081062, title: 'Учебная\u00a0группа', isGroup: true, entity: {}, message: { id: 4, date: at } };
@@ -111,6 +133,20 @@ test(`${channel}: ${scenario} reads private/group history and delivers one final
             return { count: depthScenario ? 511 : 11, inexact: true };
         },
         getMessages: async (id: string, args: any) => {
+            if (overview) {
+                overviewHistory.push(id);
+                assert.ok(id === '81061' || id === '81062');
+                if (id === '81062' && scenario === 'private-week-failure') throw Error('synthetic_history_failure');
+                if (args.offsetId) {
+                    assert.equal(scenario, 'private-week-fair');
+                    assert.equal(args.offsetId, 2);
+                    return [{ id: 1, date: at, message: 'Сверили место встречи.' }];
+                }
+                assert.equal(args.offsetDate, at + 1);
+                const note = { id: 2, date: at, out: id === '81061', message: id === '81061' ? 'Утвердили учебный плакат.' : 'Назначили репетицию на пятницу.' };
+                return scenario === 'private-week-fair' && id === '81061' ?
+                    [...Array.from({ length: 4 }, (_, index) => ({ id: 6 - index, date: at, message: 'Готовим материалы.' })), note, { id: 1, date: at }] : [note];
+            }
             if (depthScenario) {
                 assert.equal(id, '-10081062');
                 fullHistoryCalls.push(args);
@@ -169,6 +205,16 @@ test(`${channel}: ${scenario} reads private/group history and delivers one final
         }
         const input = JSON.parse(request.messages.at(-1).content);
         assert.ok(!request.messages[0].content.includes('"name":"telegram.readMessages"'));
+        if (overview) {
+            assert.equal(input.request, overviewQuestion);
+            assert.match(request.messages[0].content, /Для общего обзора только личных переписок/);
+            assert.equal(++round, 1, 'Нужен один план на весь обзор');
+            const previousPlanner = channel === 'telegram' && scenario === 'private-week';
+            return { calls: [{ id: 'overview', tool: previousPlanner ? 'telegram.listConversations' : 'telegram.overviewPrivate', args: {
+                ...(previousPlanner ? { chatType: 'private', limit: 10 } : {}),
+                since: new Date((at - 7 * 86400) * 1000).toISOString(), until: new Date((at + 1) * 1000).toISOString(),
+            } }] } as any;
+        }
         if (namedRequest) {
             assert.equal(request.messages[0].content.includes('"name":"web.search"'), mixedWeb);
             if (++round === 1) return { calls: [{ id: 'catalog', tool: 'telegram.listConversations', args: {
@@ -196,6 +242,17 @@ test(`${channel}: ${scenario} reads private/group history and delivers one final
         return { finish: true } as any;
     });
     const synthesis = t.mock.method(conversation, 'conversationAgent', async (...args: any[]) => {
+        if (overview) {
+            const context = args[6].context;
+            assert.match(context, /Утвердили учебный плакат/);
+            if (scenario === 'private-week' || scenario === 'private-week-fair') {
+                assert.match(context, /Назначили репетицию на пятницу/);
+                if (scenario === 'private-week-fair') assert.match(context, /Сверили место встречи/);
+                return { responseText: 'Утвердили учебный плакат. Назначили репетицию на пятницу.', skipOptionalFollowups: true };
+            }
+            assert.doesNotMatch(context, /Назначили репетицию|synthetic_(catalogue|history)_failure/);
+            return { responseText: 'Утвердили учебный плакат.', skipOptionalFollowups: true };
+        }
         if (namedRequest) {
             assert.match(args[6].context, /Тестовый релиз готов/);
             assert.match(args[6].context, /Макет утвердили в среду/);
@@ -234,8 +291,26 @@ test(`${channel}: ${scenario} reads private/group history and delivers one final
         assert.equal(delivered.length - start, 1); return delivered.at(-1)!;
     };
     if (scenario === 'frequency') await send(originalQuestion);
-    const result = await send(namedRequest ?? (scenario === 'continuation' ? 'Все за сегодня' : scenario === 'frequency' ? 'С кем чаще всего сегодня общался?' : originalQuestion));
+    const result = await send((overview ? overviewQuestion : namedRequest) ?? (scenario === 'continuation' ? 'Все за сегодня' : scenario === 'frequency' ? 'С кем чаще всего сегодня общался?' : originalQuestion));
     assert.equal(webSearch.mock.callCount(), executesWeb ? 1 : 0);
+    if (overview) {
+        assert.match(result, /Утвердили учебный плакат/);
+        assert.equal(iterators, 1);
+        assert.equal(scanned, 100);
+        assert.equal(round, 1);
+        assert.equal(synthesis.mock.callCount(), 1);
+        assert.deepEqual(overviewHistory, scenario === 'private-week-catalogue-failure' ? ['81061'] : scenario === 'private-week-fair' ? ['81061', '81062', '81061'] : ['81061', '81062']);
+        if (scenario === 'private-week' || scenario === 'private-week-fair') {
+            assert.match(result, /Назначили репетицию на пятницу/);
+            assert.doesNotMatch(result, /Обзор частичный/);
+        } else {
+            assert.match(result, /Обзор частичный/);
+            assert.doesNotMatch(result, /Назначили репетицию/);
+            if (scenario === 'private-week-failure') assert.match(result, /1 из 2 найденных.*чтение сообщений/u);
+            else assert.match(result, /Поиск диалогов за период не завершён.*поиск чатов/u);
+        }
+        return;
+    }
     if (depthScenario) {
         assert.match(result, scenario === 'depth-unknown' ? /не вернул оценку/ : /примерно 511 сообщений/);
         assert.match(result, /50 сообщений[\s\S]*150 сообщений[\s\S]*вся переписка/);

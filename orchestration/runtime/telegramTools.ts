@@ -1,6 +1,19 @@
-import { type ConversationRange, listTelegramConversations, normalizeTelegramChatTitle, readTelegramConversation } from '../../services/telegramConversationHistory';
+import { type ConversationRange, listTelegramConversations, normalizeTelegramChatTitle, readTelegramConversation, readTelegramPrivateOverview, type TelegramPrivateOverview } from '../../services/telegramConversationHistory';
+import { hasTelegramHistoryRequest } from '../../utils/knowledgeSource';
 import { objectSchema, textSchema } from './registry';
-import type { RuntimeToolCall, ToolDefinition, ToolObservation } from './types';
+import type { RuntimeToolCall, ToolContext, ToolDefinition, ToolObservation } from './types';
+
+export function canOverviewPrivateTelegram(classification: ToolContext['classification']): boolean {
+    const details = classification.details;
+    return hasTelegramHistoryRequest(classification) && classification.intent === 'ПРОВЕРКА_СООБЩЕНИЙ' &&
+        !details.contactQuery && !details.groupChatQuery && !details.groupChatQueries?.length && !details.relationshipRole;
+}
+
+export function isTelegramHistoryObservation(o: ToolObservation): boolean {
+    if (o.status !== 'ok') return false;
+    return o.tool === 'telegram.getHistory' ||
+        o.tool === 'telegram.overviewPrivate' && Boolean((o.data as TelegramPrivateOverview | undefined)?.pages?.length);
+}
 
 /** Only actual successful pages consume cursors. Duplicate reads do not add work. */
 export function pendingTelegramPages(observations: readonly ToolObservation[]): RuntimeToolCall[] {
@@ -22,7 +35,10 @@ export function pendingTelegramPages(observations: readonly ToolObservation[]): 
 export function telegramHistoryStatistics(observations: readonly ToolObservation[]) {
     const chats = new Map<string, { chatId: string; title?: string; since: string; until: string; incoming: number; outgoing: number; total: number }>();
     const seen = new Set<string>();
-    for (const observation of observations) {
+    const history = observations.flatMap(o => o.tool === 'telegram.overviewPrivate' && o.status === 'ok'
+        ? ((o.data as TelegramPrivateOverview | undefined)?.pages ?? []).map(data => ({ ...o, tool: 'telegram.getHistory', data }))
+        : [o]);
+    for (const observation of history) {
         if (observation.tool !== 'telegram.getHistory' || observation.status !== 'ok') continue;
         const data = observation.data as { chatId: string; chatTitle?: string; since: string; until: string; items?: Array<{ messageId: number; isOwn: boolean }> };
         if (!data?.chatId) continue;
@@ -44,6 +60,18 @@ export function telegramHistoryStatistics(observations: readonly ToolObservation
 export function telegramHistoryCoverage(observations: readonly ToolObservation[]): string | undefined {
     const pages = observations.filter(o => ['telegram.listConversations', 'telegram.getHistory'].includes(o.tool) && o.status === 'ok')
         .map(o => ({ tool: o.tool, data: o.data as { items?: Array<{ chatId?: string; textTruncated?: boolean }>; chatId?: string; cursor?: string; nextCursor?: string; scanLimitReached?: boolean } }));
+    const overview = observations.find(o => o.tool === 'telegram.overviewPrivate' && o.status === 'ok')?.data as TelegramPrivateOverview | undefined;
+    if (overview && !overview.complete) {
+        const stage = overview.phase === 'catalogue' ? 'поиск чатов' : 'чтение сообщений';
+        const issue = overview.reason === 'source' ? `Telegram прервал ${stage}` : overview.reason === 'timeout' ? `истекло время на ${stage}`
+            : overview.reason === 'rate_limit' ? `Telegram временно ограничил ${stage}`
+                : overview.reason === 'catalogue_limit' ? 'достигнут предел поиска чатов'
+                : overview.reason === 'history_limit' ? 'достигнут предел чтения' : undefined;
+        return `Обзор частичный. Прочитано диалогов: ${overview.started} из ${overview.found} найденных, полностью дочитано: ${overview.completed}. ${[
+            overview.catalogueComplete ? 'Поиск диалогов за период завершён' : 'Поиск диалогов за период не завершён',
+            issue, overview.truncated ? 'длинные сообщения показаны с сокращением' : undefined,
+        ].filter(Boolean).join('; ')}.`;
+    }
     if (!pages.length) return undefined;
     const pending = pendingTelegramPages(observations);
     const found = new Set(pages.filter(p => p.tool === 'telegram.listConversations').flatMap(p => p.data?.items?.map(item => item.chatId) ?? []));
@@ -69,6 +97,24 @@ const page = {
 
 export function telegramTools(): ToolDefinition[] {
     return [
+        {
+            name: 'telegram.overviewPrivate', skill: 'telegram-reading', effect: 'read', ownerOnly: true, privateOnly: true,
+            description: 'Одним вызовом прочитать личные Telegram-переписки за период для общей сводки. Только диалоги с людьми. Используй для общего обзора именно личных чатов без выбранного собеседника. Передай обе границы явно запрошенного периода. Результат уже содержит историю и её охват.',
+            inputSchema: objectSchema({ since: page.since, until: page.until }, []),
+            async execute(args, context) {
+                if (!canOverviewPrivateTelegram(context.classification)) {
+                    return { status: 'failed', summary: 'Этот инструмент предназначен для общего обзора личных переписок.' };
+                }
+                const data = await readTelegramPrivateOverview(args, context.signal);
+                if (data.reason) console.info('[KIRA telegram overview]', {
+                    runId: context.runId, phase: data.phase, reason: data.reason, found: data.found, read: data.started,
+                    completed: data.completed, catalogueComplete: data.catalogueComplete,
+                });
+                const count = data.pages.reduce((total, item) => total + item.items.length, 0);
+                return { status: 'ok', summary: count ? `Прочитано сообщений из личных диалогов: ${count}.`
+                    : data.complete ? 'Личных сообщений за период не найдено.' : 'Чтение остановлено до получения личных сообщений. Наличие сообщений за период не установлено.', data };
+            },
+        },
         {
             name: 'telegram.listConversations', skill: 'telegram-reading', effect: 'read', ownerOnly: true, privateOnly: true,
             description: 'Найти активные Telegram-переписки за период в живом аккаунте, включая прочитанные и исходящие. Общий обзор по умолчанию за сегодня. По имени или username ищи независимо от активности. Без запрошенных дат опусти since/until для чтения последних 30 дней до последнего сообщения чата. Это каталог: содержание читай через telegram.getHistory. Продолжай nextCursor, даже если items пуст.',

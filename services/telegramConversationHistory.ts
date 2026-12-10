@@ -1,5 +1,6 @@
 import { addAbortListener } from 'node:events';
 import { Api } from 'telegram';
+import { FloodWaitError } from 'telegram/errors';
 import bigInt from 'big-integer';
 import { initTelegramClient } from './telegram';
 import { USER_TIMEZONE } from '../constants';
@@ -218,3 +219,89 @@ export async function readTelegramConversation(args: Record<string, unknown>, si
     const nextCursor = more && last ? encode({ ...range, kind: 'history', peer: chatId, messageId: last.id, date: last.date }) : undefined;
     return { ...range, chatId, items, cursor: args.cursor ?? null, complete: !more, ...(nextCursor ? { nextCursor } : {}) };
 }
+
+const PRIVATE_OVERVIEW_PAGES = 12;
+const PRIVATE_OVERVIEW_CHARS = 9_000;
+const PRIVATE_OVERVIEW_MS = 35_000;
+
+type OverviewPage = Awaited<ReturnType<typeof readTelegramConversation>> & { chatTitle: string };
+
+export async function readTelegramPrivateOverview(args: Record<string, unknown>, signal: AbortSignal) {
+    const range = conversationRange(args);
+    const deadline = AbortSignal.timeout(PRIVATE_OVERVIEW_MS);
+    const readSignal = AbortSignal.any([signal, deadline]);
+    const pages: OverviewPage[] = [];
+    const found = new Set<string>();
+    const started = new Set<string>();
+    const completed = new Set<string>();
+    const pending: OverviewPage[] = [];
+    let catalogueComplete = false;
+    let phase: 'catalogue' | 'history' = 'catalogue';
+    let reason: 'catalogue_limit' | 'history_limit' | 'timeout' | 'source' | 'rate_limit' = 'history_limit';
+    let chars = 0;
+    let attempts = 0;
+    const since = Date.parse(range.since);
+
+    async function read(chatId: string, chatTitle: string, cursor?: string) {
+        phase = 'history';
+        attempts++;
+        const page = { ...await readTelegramConversation({ ...range, chatId, cursor, limit: 5 }, readSignal), chatTitle };
+        if (!page.complete && (!page.nextCursor || page.nextCursor === cursor)) throw Error('telegram_overview_invalid_page');
+        const size = JSON.stringify(page).length + 1;
+        if (chars + size > PRIVATE_OVERVIEW_CHARS) return false;
+        chars += size;
+        pages.push(page);
+        started.add(chatId);
+        if (page.complete) completed.add(chatId);
+        else pending.push(page);
+        return true;
+    }
+
+    try {
+        const client = await duringTelegramRead(readSignal, initTelegramClient);
+        if (!client) throw Error('Telegram недоступен');
+        const dialogs = client.iterDialogs({ limit: CATALOG_LIMIT + 1, ignorePinned: false })[Symbol.asyncIterator]();
+        let scanned = 0;
+        // Read the first page as soon as a suitable dialog is found. If the
+        // next catalog RPC fails, earlier messages are already available.
+        while (attempts < PRIVATE_OVERVIEW_PAGES) {
+            phase = 'catalogue';
+            const next = await duringTelegramRead(readSignal, () => dialogs.next());
+            if (next.done) {
+                catalogueComplete = true;
+                break;
+            }
+            const dialog = next.value;
+            const latest = dialog.message?.date;
+            if (latest && latest * 1000 < since) {
+                if (!dialog.pinned) {
+                    catalogueComplete = true;
+                    break;
+                }
+            }
+            if (++scanned > CATALOG_LIMIT) { reason = 'catalogue_limit'; break; }
+            if (latest && latest * 1000 < since) continue;
+            const entity = dialog.entity;
+            if (!dialog.isUser || !(entity instanceof Api.User) || entity.bot || entity.self || dialog.id == null) continue;
+            const chatId = String(dialog.id);
+            if (found.has(chatId)) continue;
+            found.add(chatId);
+            if (!await read(chatId, String(dialog.title || 'Без названия').slice(0, 200))) break;
+        }
+        // Give every discovered dialog a first page before taking a second
+        // one. Each continuation is queued at the tail.
+        while (catalogueComplete && pending.length && attempts < PRIVATE_OVERVIEW_PAGES) {
+            const page = pending.shift()!;
+            if (!await read(page.chatId, page.chatTitle, page.nextCursor)) break;
+        }
+    } catch (error) {
+        signal.throwIfAborted();
+        reason = deadline.aborted ? 'timeout' : error instanceof FloodWaitError ? 'rate_limit' : 'source';
+    }
+    const truncated = pages.some(page => page.items.some(item => item.textTruncated));
+    const complete = catalogueComplete && completed.size === found.size && !truncated && reason === 'history_limit';
+    return { ...range, pages, catalogueComplete, found: found.size, started: started.size, completed: completed.size,
+        truncated, complete, ...(complete ? {} : { reason: catalogueComplete && completed.size === found.size && truncated ? 'text_limit' as const : reason, phase }) };
+}
+
+export type TelegramPrivateOverview = Awaited<ReturnType<typeof readTelegramPrivateOverview>>;
