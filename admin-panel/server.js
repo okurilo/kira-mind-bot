@@ -730,6 +730,9 @@ app.patch('/api/recurring-tasks/:id', requireAuth, async (req, res) => {
       : task.status;
     const title = typeof req.body.title === 'string' ? req.body.title.trim().slice(0, 200) : task.title;
     const prompt = typeof req.body.prompt === 'string' ? req.body.prompt.trim().slice(0, 20000) : task.prompt;
+    if (task.prompt === `habits:show:${task.id}` && prompt !== task.prompt) {
+      return res.status(409).json({ error: 'Запрос карточки привязан к привычке. Можно изменить расписание.' });
+    }
     const contextHistory = prompt !== task.prompt ? [] : task.contextHistory;
     if (!title || !prompt) return res.status(400).json({ error: 'Название и запрос не могут быть пустыми' });
     const scheduleChanged = Boolean(req.body.schedule || req.body.timezone);
@@ -741,7 +744,7 @@ app.patch('/api/recurring-tasks/:id', requireAuth, async (req, res) => {
     const updated = await pool.query(
       `UPDATE recurring_tasks
        SET title = $1, prompt = $2, schedule = $3::jsonb, timezone = $4,
-           status = $5, "nextRunAt" = $6, "contextHistory" = $7::jsonb, "updatedAt" = NOW()
+           status = $5, "nextRunAt" = $6, "lockedAt" = NULL, "contextHistory" = $7::jsonb, "updatedAt" = NOW()
        WHERE id = $8 AND profile = $9
          AND ("lockedAt" IS NULL OR "lockedAt" <= NOW() - INTERVAL '30 minutes')
        RETURNING *`,

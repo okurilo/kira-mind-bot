@@ -137,6 +137,10 @@ test('real admin entrypoint isolates two tenants across databases, files, memory
             assert.equal((await json('/api/chats',b.id))[0].publicMode,false);
             assert.equal((await request(`/api/recurring-tasks/${taskId}`,b.id,'PATCH',{title:'Synthetic B changed'},await headers())).status,200);
             assert.equal((await json('/api/recurring-tasks',a.id))[0].title,'Synthetic task 0');
+            await connections[1].query('UPDATE recurring_tasks SET prompt=$1 WHERE id=$2',[`habits:show:${taskId}`,taskId]);
+            assert.equal((await request(`/api/recurring-tasks/${taskId}`,b.id,'PATCH',{prompt:'Replace card'},await headers())).status,409);
+            assert.equal((await request(`/api/recurring-tasks/${taskId}`,b.id,'PATCH',{status:'paused'},await headers())).status,200);
+            assert.equal((await json('/api/recurring-tasks',b.id))[0].prompt,`habits:show:${taskId}`);
             assert.equal((await request('/api/budget-mode',b.id,'POST',{mode:'maximum'},await headers())).status,200);
             assert.equal((await json('/api/budget-mode',a.id)).mode,'normal');
             assert.equal((await request('/api/model-preferences',b.id,'PUT',{quality:'standard',provider:'openai'},await headers())).status,200);

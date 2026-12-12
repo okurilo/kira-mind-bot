@@ -102,10 +102,11 @@ export function registerVoiceMessageHandler(bot: Bot<BotContext>): void {
                         );
 
                         try {
-                            if ((orchestrationMode() === 'legacy' || !hasCompoundActionRequest(transcribedText) || ctx.session.pendingRecurringTaskEdit) && await handleRecurringTaskText(ctx, transcribedText, {
+                            const recurring = (orchestrationMode() === 'legacy' || !hasCompoundActionRequest(transcribedText) || ctx.session.pendingRecurringTaskEdit) && await handleRecurringTaskText(ctx, transcribedText, {
                                 messageId: ctx.message.message_id,
                                 contextHistory: recurringContextHistory,
-                            })) {
+                            });
+                            if (recurring === true) {
                                 await ctx.api.editMessageText(
                                     ctx.chat.id,
                                     processingMsg.message_id,
@@ -129,7 +130,7 @@ export function registerVoiceMessageHandler(bot: Bot<BotContext>): void {
                                 "",
                                 ctx.session.messageHistory.slice().reverse(),
                                 undefined,
-                                { voiceReplyRequested: voiceReplyRequested }
+                                { habitRoute: recurring || undefined, voiceReplyRequested }
                             );
 
                             await saveRemindersFromResult(ctx, result);

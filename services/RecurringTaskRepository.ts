@@ -11,6 +11,15 @@ function repo() {
     return AppDataSource.getRepository(RecurringTaskEntity);
 }
 
+// A worker can only renew or finish its own live claim. A stale claim may already have been replaced.
+function claimedUpdate(id: string, lockedAt: Date | null) {
+    return repo().createQueryBuilder().update(RecurringTaskEntity)
+        .where({ id, profile: getActiveBotProfile(), status: 'active' })
+        .andWhere('"lockedAt" = :claim AND "lockedAt" > :staleBefore', {
+            claim: lockedAt, staleBefore: new Date(Date.now() - RECURRING_TASK_STALE_LOCK_MS),
+        });
+}
+
 function normalize(entity: RecurringTaskEntity): RecurringTask {
     return {
         ...entity,
@@ -58,16 +67,14 @@ export const RecurringTaskRepository = {
             "consecutiveFailures" | "runCount"
         >>,
         chatId?: number,
+        claim?: Date | null,
     ): Promise<RecurringTask | undefined> {
         const staleBefore = new Date(Date.now() - RECURRING_TASK_STALE_LOCK_MS);
-        const builder = repo().createQueryBuilder()
+        const builder = claim !== undefined ? claimedUpdate(id, claim) : repo().createQueryBuilder()
             .update(RecurringTaskEntity)
-            .set(patch)
-            .where('"id" = :id AND "profile" = :profile', {
-                id,
-                profile: getActiveBotProfile(),
-            })
+            .where({ id, profile: getActiveBotProfile() })
             .andWhere('("lockedAt" IS NULL OR "lockedAt" <= :staleBefore)', { staleBefore });
+        builder.set({ ...patch, lockedAt: null as never });
         if (chatId != null) {
             builder.andWhere('"chatId" = :chatId', { chatId });
         }
@@ -75,15 +82,24 @@ export const RecurringTaskRepository = {
         return result.affected ? this.findById(id, chatId) : undefined;
     },
 
+    // Keep the worker lock until completion, but consume the slot before contacting Telegram.
+    async advanceSlot(id: string, scheduledFor: Date, nextRunAt: Date, claim: Date | null): Promise<boolean> {
+        const result = await claimedUpdate(id, claim)
+            .set({ nextRunAt, lastRunAt: scheduledFor })
+            // PostgreSQL NOW() from "run now" can have sub-millisecond precision.
+            .andWhere(`date_trunc('milliseconds', "nextRunAt") = :scheduledFor`, { scheduledFor }).execute();
+        return result.affected === 1;
+    },
+
     async completeRun(id: string, values: {
+        claim: Date | null;
         scheduledFor: Date;
         completedAt: Date;
         nextRunAt: Date;
         lastResult: string;
         runCount: number;
-    }): Promise<void> {
-        await repo().createQueryBuilder()
-            .update(RecurringTaskEntity)
+    }): Promise<boolean> {
+        const result = await claimedUpdate(id, values.claim)
             .set({
                 lastRunAt: values.scheduledFor,
                 lastCompletedAt: values.completedAt,
@@ -94,19 +110,19 @@ export const RecurringTaskRepository = {
                 runCount: values.runCount,
                 lockedAt: null as any,
             })
-            .where("id = :id AND profile = :profile", { id, profile: getActiveBotProfile() })
             .execute();
+        return result.affected === 1;
     },
 
     async failRun(id: string, values: {
+        claim: Date | null;
         scheduledFor: Date;
         nextRunAt: Date;
         error: string;
         consecutiveFailures: number;
         pauseAfterFailure: boolean;
     }): Promise<RecurringTask | undefined> {
-        await repo().createQueryBuilder()
-            .update(RecurringTaskEntity)
+        const result = await claimedUpdate(id, values.claim)
             .set({
                 lastRunAt: values.scheduledFor,
                 nextRunAt: values.nextRunAt,
@@ -115,20 +131,13 @@ export const RecurringTaskRepository = {
                 ...(values.pauseAfterFailure ? { status: "paused" as RecurringTaskStatus } : {}),
                 lockedAt: null as any,
             })
-            .where("id = :id AND profile = :profile", { id, profile: getActiveBotProfile() })
             .execute();
-        return this.findById(id);
+        return result.affected ? this.findById(id) : undefined;
     },
 
-    async refreshLock(id: string, lockedAt = new Date()): Promise<void> {
-        await repo().createQueryBuilder()
-            .update(RecurringTaskEntity)
-            .set({ lockedAt })
-            .where('"id" = :id AND "profile" = :profile AND "lockedAt" IS NOT NULL', {
-                id,
-                profile: getActiveBotProfile(),
-            })
-            .execute();
+    async refreshLock(id: string, claim: Date, now = new Date()): Promise<Date | null> {
+        const result = await claimedUpdate(id, claim).set({ lockedAt: now }).execute();
+        return result.affected ? now : null;
     },
 
     async setStatus(id: string, status: RecurringTaskStatus, chatId?: number): Promise<RecurringTask | undefined> {

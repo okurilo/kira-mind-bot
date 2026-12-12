@@ -246,7 +246,7 @@ interface IntentDedupCheckResult {
 
 const INTENT_DEDUP_WINDOW_MS = 3 * 60 * 1000;
 const INTENT_DEDUP_MIN_CONFIDENCE = 0.8;
-const NON_DEDUP_INTENTS = new Set(["РАЗГОВОР", "ОТПРАВКА_СООБЩЕНИЯ", "ДЕЛЕГИРОВАНИЕ_ЗАДАЧИ", "ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ", "ПРОВЕРКА_СООБЩЕНИЙ", "ВЕБ_ПОИСК", "САМОИЗУЧЕНИЕ", "БРАУЗЕР_ЗАДАЧА", "ЗДОРОВЬЕ"]);
+const NON_DEDUP_INTENTS = new Set(["ПРИВЫЧКИ", "РАЗГОВОР", "ОТПРАВКА_СООБЩЕНИЯ", "ДЕЛЕГИРОВАНИЕ_ЗАДАЧИ", "ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ", "ПРОВЕРКА_СООБЩЕНИЙ", "ВЕБ_ПОИСК", "САМОИЗУЧЕНИЕ", "БРАУЗЕР_ЗАДАЧА", "ЗДОРОВЬЕ"]);
 const BROWSER_CONTINUATION_RE = /^Продолжи задачу в браузере через Playwright\.|browserSessionId:/i;
 const CYRILLIC_PHRASE_START = String.raw`(?:^|[\s,.!?;:])`;
 const CYRILLIC_PHRASE_END = String.raw`(?=$|[\s,.!?;:])`;
@@ -662,6 +662,7 @@ async function processMessageInternal(
     messageHistory: MessageHistory[] = [],
     lastLocation?: { latitude: number; longitude: number; address?: string; },
     options: {
+        habitRoute?: MessageClassification;
         voiceReplyRequested?: boolean;
         turn?: ConversationTurn;
         /** Отдельный текст только для выбора источника знаний; не считается словами пользователя. */
@@ -888,7 +889,8 @@ async function processMessageInternal(
             details: { responseComplexity: 'routine', memoryNeed: 'none', relationshipRole: null },
         } : null;
         const behaviorContext = await getBehaviorMemoryContext(ctx);
-        let classification = deterministicReminderClassification
+        let classification = options.habitRoute
+            ?? deterministicReminderClassification
             ?? deterministicSelfPhotoClassification
             ?? deterministicRelocationClassification
             ?? deterministicContextualClassification

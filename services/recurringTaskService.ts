@@ -1,3 +1,5 @@
+import { HabitStore, habitSchedulePrompt } from './habits';
+import type { MessageClassification } from '../orchestrator';
 import { randomUUID } from "crypto";
 import type { BotContext } from "../types";
 import type { RecurringTask } from "../types/recurringTaskTypes";
@@ -49,7 +51,7 @@ const INLINE_SCHEDULE_FRAGMENT = [
     "раз\\s+в\\s+(?:полчаса|(?:(?:\\d+|один|одну|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|одиннадцать|двенадцать)\\s+)?(?:минут(?:у|ы)?|час(?:а|ов)?|д(?:ень|ня|ней)|недел(?:ю|и|ь)|месяц(?:а|ев)?))",
     "на\\s+повтор",
 ].map((item) => `(?:${item})`).join("|");
-const INLINE_CLOCK_FRAGMENT = "(?:в|к)\\s*(?:полдень|полночь|(?:[01]?\\d|2[0-3])(?:[:.](?:[0-5]\\d))?(?:\\s*(?:утра|дня|вечера|ночи))?(?:\\s+час(?:а|ов)?)?)";
+const INLINE_CLOCK_FRAGMENT = "(?:в|к)\\s*(?:полдень|полночь|(?:2[0-3]|[01]?\\d)(?:[:.](?:[0-5]\\d))?(?:\\s*(?:утра|дня|вечера|ночи))?(?:\\s+час(?:а|ов)?)?)";
 const INLINE_SCHEDULE_DIRECTIVE_RE = new RegExp(
     `(?:${INLINE_CLOCK_FRAGMENT}\\s+)?(?:${INLINE_SCHEDULE_FRAGMENT})(?:\\s+${INLINE_CLOCK_FRAGMENT})?`,
     "giu",
@@ -206,14 +208,8 @@ export function parseRecurringTaskEdit(
     };
 }
 
-function taskMatchesQuery(task: RecurringTask, query: string): number {
-    const normalized = normalizeText(query).toLocaleLowerCase("ru-RU");
-    if (!normalized) return 0;
-    const haystack = `${task.title} ${task.prompt} ${formatRecurringSchedule(task.schedule)}`
-        .toLocaleLowerCase("ru-RU");
-    if (haystack.includes(normalized)) return 100 + normalized.length;
-
-    const tokenStems = (value: string): string[] => value
+function tokenStems(value: string): string[] {
+    return value
         .replace(/[^\p{L}\p{N}]+/gu, " ")
         .split(/\s+/)
         .filter(Boolean)
@@ -222,6 +218,15 @@ function taskMatchesQuery(task: RecurringTask, query: string): number {
             "",
         ))
         .filter((token) => token.length >= 3);
+}
+
+function taskMatchesQuery(task: RecurringTask, query: string): number {
+    const normalized = normalizeText(query).toLocaleLowerCase("ru-RU");
+    if (!normalized) return 0;
+    const haystack = `${task.title} ${task.prompt} ${formatRecurringSchedule(task.schedule)}`
+        .toLocaleLowerCase("ru-RU");
+    if (haystack.includes(normalized)) return 100 + normalized.length;
+
     const queryStems = tokenStems(normalized);
     const taskStems = tokenStems(haystack);
     return queryStems.reduce((score, queryStem) => (
@@ -358,6 +363,10 @@ async function handlePendingEdit(ctx: BotContext, text: string): Promise<boolean
         task.timezone,
     );
 
+    if (prompt && task.prompt === habitSchedulePrompt(task.id)) {
+        await ctx.reply("Запрос карточки привязан к привычке. Пришли только новое расписание или «отмена».");
+        return true;
+    }
     if (scheduleError) {
         await ctx.reply(scheduleError);
         return true;
@@ -440,6 +449,7 @@ async function handleNaturalManagement(ctx: BotContext, text: string): Promise<b
     }
 
     const task = match.task;
+    if (!management.explicitScope && task.prompt === habitSchedulePrompt(task.id)) return false;
     if (management.action === "delete") {
         const deleted = await RecurringTaskRepository.delete(task.id, ctx.chat!.id);
         await ctx.reply(deleted
@@ -558,15 +568,42 @@ async function handleCreation(
     return true;
 }
 
+// These are candidates for the semantic route, never permission to write a habit.
+async function mayReferToHabit(ctx: BotContext, text: string): Promise<boolean> {
+    if (isRecurringTaskCreationFollowUp(text)) {
+        if (ctx.session.lastIntentDedup?.intent === 'ПРИВЫЧКИ') return true;
+        text = ctx.session.lastSchedulableRequest?.text ?? '';
+    }
+    if (/(?:привычк|сч[её]тчик|отметк|дней\s+подряд|(?:дней|суток)\s+с\s+последне)/iu.test(text)) return true;
+    if (!text || !ctx.from) return false;
+    const normalized = normalizeText(text).toLowerCase().replace(/ё/g, 'е');
+    const words = new Set(tokenStems(normalized));
+    const habits = await new HabitStore().list(ctx.from.id);
+    return habits.some(({ title }) => {
+        const label = normalizeText(title).toLowerCase().replace(/ё/g, 'е');
+        const name = tokenStems(label);
+        return name.length ? name.every(word => words.has(word)) : normalized.split(/[^\p{L}\p{N}]+/u).includes(label);
+    });
+}
+
 export async function handleRecurringTaskText(
     ctx: BotContext,
     text: string,
     currentSource?: Omit<RecurringTaskSource, "prompt">,
-): Promise<boolean> {
+): Promise<boolean | MessageClassification> {
     if (await handlePendingEdit(ctx, text)) return true;
-    // Habit cards are bound to an existing habit by the semantic route.
-    if (/(?:привычк|сч[её]тчик|сколько\s+(?:дней|суток)|дней\s+подряд)/iu.test(text) &&
-        /(?:присыла|отправля|рассылк)/iu.test(text)) return false;
+    // Resolve competing routes before either one writes a task. Reuse this decision in the runtime.
+    const management = parseRecurringTaskManagement(text);
+    // A check-in is not a task, even if a different task happens to contain the same words.
+    if (management && /(?:отметк|отметок)/iu.test(text) && !/(?:задач|рассылк|расписани)/iu.test(text)) return false;
+    const creation = hasRecurringScheduleSignal(text) && (isRecurringTaskCreationFollowUp(text) || parseInlineRecurringTaskCreation(text, USER_TIMEZONE));
+    if (ctx.chat?.type === 'private' && process.env.KIRA_ORCHESTRATION_MODE?.trim().toLowerCase() !== 'legacy' &&
+        (creation || management && !management.explicitScope) && await mayReferToHabit(ctx, text)) {
+        if (management && !management.strongIntent) return false;
+        const { classifyMessage } = await import('../orchestrator');
+        const route = await classifyMessage(text, false, '', ctx.session.messageHistory.slice().reverse());
+        if (route.intent === 'ПРИВЫЧКИ') return route;
+    }
     if (await handleNaturalManagement(ctx, text)) return true;
     return handleCreation(ctx, text, currentSource);
 }
@@ -647,6 +684,10 @@ export async function handleRecurringTaskCallback(ctx: BotContext, data: string)
         }
         beginRecurringTaskEdit(ctx, task.id);
         await ctx.answerCallbackQuery({ text: "Жду правку" });
+        if (task.prompt === habitSchedulePrompt(task.id)) {
+            await ctx.reply("Пришли новое расписание карточки, например «расписание: каждый день в 21:30».");
+            return true;
+        }
         await ctx.reply(
             "✏️ Напиши, что изменить в регулярной задаче.\n\n" +
             "Примеры:\n" +

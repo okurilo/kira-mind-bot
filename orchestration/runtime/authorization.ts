@@ -45,6 +45,8 @@ export function authorizedStateSkills(context: Pick<ToolContext, 'classification
         ['browser-workflows', /(?:отмени|останови|заверши|продолжи|отмена)[\s\S]{0,35}(?:агент|исследован|браузер|переговор)/iu],
     ];
     for (const [skill, pattern] of explicit) if (pattern.test(text)) skills.add(skill);
+    // A card subscription has its own owner-bound operation, even when its wording matches a generic schedule.
+    if (classified.every(item => item.intent === 'ПРИВЫЧКИ')) skills.delete('recurring-tasks');
     return skills;
 }
 

@@ -1,3 +1,4 @@
+import { isApiOnlyRuntime } from '../utils/runtimeIdentity';
 import { habitCard, sendHabitCard } from '../handlers/habitCards';
 import { HabitStore, habitSchedulePrompt } from './habits';
 import { withBackgroundAiTask, backgroundQuotaError } from '../ai/accountPolicy';
@@ -260,27 +261,51 @@ export async function executeRecurringTask(
 ): Promise<void> {
     const scheduledFor = new Date(task.nextRunAt);
     const startedAt = Date.now();
+    let claim = task.lockedAt ?? null;
+    let renewing: Promise<void> | undefined;
     const heartbeat = setInterval(() => {
-        void RecurringTaskRepository.refreshLock(task.id).catch((error) => {
-            console.error(`[recurring-task] lock heartbeat failed id=${task.id}:`, error);
-        });
+        if (!claim || renewing) return;
+        renewing = RecurringTaskRepository.refreshLock(task.id, claim)
+            .then(next => { claim = next; })
+            .catch(error => console.error(`[recurring-task] lock heartbeat failed id=${task.id}:`, error))
+            .finally(() => { renewing = undefined; });
     }, LOCK_HEARTBEAT_MS);
     heartbeat.unref?.();
+    const finalClaim = async () => {
+        clearInterval(heartbeat);
+        await renewing;
+        return claim;
+    };
     try {
         if (task.prompt === habitSchedulePrompt(task.id)) {
-            const completedAt = new Date();
+            const now = new Date();
             const view = task.chatType === 'private' && task.chatId === task.userId && task.userId === config.allowedUserId
-                ? await new HabitStore().snapshot(task.userId, task.id, completedAt) : undefined;
+                ? await new HabitStore().snapshot(task.userId, task.id, now) : undefined;
             if (!view) throw Error('Привычка для рассылки недоступна.');
             const result = habitCard(view);
-            await RecurringTaskRepository.completeRun(task.id, {
-                scheduledFor, completedAt, nextRunAt: computeFollowingRecurringRun(task.schedule, scheduledFor, completedAt, task.timezone),
-                lastResult: result.responseText, runCount: task.runCount + 1,
-            });
-            // Claim the slot durably before I/O. A crashed worker must never resend an uncertain delivery.
-            await sendHabitCard(bot.api, task.chatId, result).catch(() => {
-                console.warn('[recurring-task] Не удалось подтвердить доставку карточки привычки');
-            });
+            const nextRunAt = computeFollowingRecurringRun(task.schedule, scheduledFor, now, task.timezone);
+            if (!await RecurringTaskRepository.advanceSlot(task.id, scheduledFor, nextRunAt, await finalClaim())) return;
+            let sent;
+            try {
+                sent = isApiOnlyRuntime()
+                    ? await bot.api.sendMessage(task.chatId, result.responseText)
+                    : await sendHabitCard(bot.api, task.chatId, result);
+            } catch {
+                // A timeout may mean the card arrived. Never send another message for this slot.
+                const consecutiveFailures = task.consecutiveFailures + 1;
+                await RecurringTaskRepository.failRun(task.id, {
+                    claim, scheduledFor, nextRunAt, consecutiveFailures, pauseAfterFailure: consecutiveFailures >= FAILURE_PAUSE_THRESHOLD,
+                    error: 'Не удалось подтвердить доставку карточки привычки',
+                }).catch(() => console.error(`[recurring-task] event=failure_record_failed id=${task.id}`));
+                console.warn(`[recurring-task] event=delivery_unconfirmed id=${task.id} failures=${consecutiveFailures}`);
+                return;
+            }
+            const recorded = await RecurringTaskRepository.completeRun(task.id, {
+                claim, scheduledFor, completedAt: new Date(), nextRunAt, lastResult: result.responseText, runCount: task.runCount + 1,
+            }).catch(() => false);
+            if (!recorded) console.error(`[recurring-task] event=completion_unconfirmed id=${task.id}`);
+            await (await import('./productAnalytics')).recordBackgroundDelivery('recurring', 'action', task.userId,
+                `${task.id}:${sent.message_id}`, Date.now()).catch(() => console.warn('[recurring-task] delivery metric unavailable'));
             return;
         }
         await withBackgroundAiTask('recurring-task', `${task.id}:${scheduledFor.toISOString()}`, async () => {
@@ -326,20 +351,20 @@ export async function executeRecurringTask(
 
         const completedAt = new Date();
         const nextRunAt = computeFollowingRecurringRun(task.schedule, scheduledFor, completedAt, task.timezone);
-        await RecurringTaskRepository.completeRun(task.id, {
-            scheduledFor,
+        const completed = await RecurringTaskRepository.completeRun(task.id, {
+            claim: await finalClaim(), scheduledFor,
             completedAt,
             nextRunAt,
             lastResult: (result.responseText || "").slice(0, MAX_STORED_RESULT_LENGTH),
             runCount: task.runCount + 1,
         });
-        console.info(`[recurring-task] event=completed id=${task.id} next=${nextRunAt.toISOString()}`);
+        if (completed) console.info(`[recurring-task] event=completed id=${task.id} next=${nextRunAt.toISOString()}`);
         });
     } catch (cause) {
         if (backgroundQuotaError(cause)) {
             const now = new Date();
             await RecurringTaskRepository.update(task.id, { lockedAt: null as any,
-                nextRunAt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)) }, task.chatId);
+                nextRunAt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)) }, task.chatId, await finalClaim());
             return;
         }
         const runtimeFailure = cause instanceof RuntimeExecutionFailure ? cause.result : undefined;
@@ -355,12 +380,13 @@ export async function executeRecurringTask(
             console.error(`[recurring-task] invalid schedule fallback id=${task.id}:`, scheduleError);
         }
         const failedTask = await RecurringTaskRepository.failRun(task.id, {
-            scheduledFor,
+            claim: await finalClaim(), scheduledFor,
             nextRunAt,
             error: error.slice(0, MAX_STORED_ERROR_LENGTH),
             consecutiveFailures,
             pauseAfterFailure: autoPaused,
         });
+        if (!failedTask && task.lockedAt) return;
         const paused = autoPaused || failedTask?.status === "paused";
         await sendRecurringFailure(bot, task, error.slice(0, 1800), paused, autoPaused, immediatePause, runtimeFailure?.keyboard).catch((notifyError) => {
             console.error("[recurring-task] failure notification failed:", notifyError);
