@@ -12,6 +12,8 @@ import { NegotiationStore } from "./stores/NegotiationStore";
 import { getVectorService } from "./services/VectorServiceFactory";
 import { devLog } from "./utils";
 import { AppDataSource } from "./data-source";
+import { ensureHabitSchema } from './services/habits';
+import { registerHabitCallbacks } from './handlers/habitCards';
 import { ensureWorkoutSchema } from './services/workouts/store';
 import { ReminderRepository } from "./services/ReminderRepository";
 import { getTelegramMenuCommands } from "./capabilities";
@@ -52,6 +54,7 @@ if (process.env.KIRA_RUNTIME_HEALTH_DISABLED !== 'true') startRuntimeHealthServe
 // Регистрация всех обработчиков
 registerDialogueLifecycle(bot);
 registerForwardedTextGuard(bot);
+registerHabitCallbacks(bot);
 registerCommandHandlers(bot);
 console.log('⚙️ Обработчики команд зарегистрированы');
 
@@ -107,7 +110,10 @@ async function startBot() {
 
         console.log("🗄️  Инициализация базы данных...");
         await AppDataSource.initialize();
-        if (!process.env.KIRA_TENANT_ID && process.env.KIRA_DATABASE_SYNC !== 'false') await AppDataSource.transaction(ensureWorkoutSchema);
+        if (!process.env.KIRA_TENANT_ID && process.env.KIRA_DATABASE_SYNC !== 'false') await AppDataSource.transaction(async manager => {
+            await ensureWorkoutSchema(manager);
+            await ensureHabitSchema(manager);
+        });
         await (await import('./services/productAnalytics')).initializeProductAnalytics();
         console.log("✅ База данных подключена");
 

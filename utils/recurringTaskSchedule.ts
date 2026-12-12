@@ -74,8 +74,8 @@ function clampIntervalMinutes(value: number | undefined, fallback = 60): number 
 function parseClock(text: string): { hour: number; minute: number } | undefined {
     if (/(?:^|\s)(?:в\s*)?полдень(?=$|[\s,.!?])/iu.test(text)) return { hour: 12, minute: 0 };
     if (/(?:^|\s)(?:в\s*)?полночь(?=$|[\s,.!?])/iu.test(text)) return { hour: 0, minute: 0 };
-    const explicit = text.match(/(?:^|\s)(?:в|к)\s*([01]?\d|2[0-3])(?:[:.]([0-5]\d))?(?:\s*(утра|дня|вечера|ночи))?/iu)
-        ?? text.match(/(?:^|\s)([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*(утра|дня|вечера|ночи))?/iu);
+    const explicit = text.match(/(?:^|\s)(?:в|к)\s*(2[0-3]|[01]?\d)(?:[:.]([0-5]\d))?(?:\s*(утра|дня|вечера|ночи))?/iu)
+        ?? text.match(/(?:^|\s)(2[0-3]|[01]?\d)[:.]([0-5]\d)(?:\s*(утра|дня|вечера|ночи))?/iu);
     if (explicit) {
         let hour = Number(explicit[1]);
         const minute = Number(explicit[2] ?? 0);

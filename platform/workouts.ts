@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import { ensureHabitSchema } from '../services/habits';
 import { tenantName } from './store';
 import { ensureWorkoutSchema, WORKOUT_TABLES } from '../services/workouts/store';
 
@@ -11,7 +12,8 @@ export async function provisionTenantWorkouts(admin: DataSource, accountId: stri
     try {
         await db.transaction(async manager => {
             await ensureWorkoutSchema(manager);
-            await manager.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ' + WORKOUT_TABLES.join(',') + ' TO "' + role + '"');
+            await ensureHabitSchema(manager);
+            await manager.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ' + [...WORKOUT_TABLES, 'habits', 'habit_marks'].join(',') + ' TO "' + role + '"');
         });
     } finally { await db.destroy(); }
 }

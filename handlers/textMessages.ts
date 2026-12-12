@@ -518,11 +518,12 @@ export function registerTextMessageHandler(bot: Bot<BotContext>, options: { imme
 
                     // An active website workflow needs the shared semantic pass:
                     // "stop this browser task" is not recurring-task management.
-                    if ((orchestrationMode() === 'legacy' || ctx.session.pendingRecurringTaskEdit ||
+                    const recurring = (orchestrationMode() === 'legacy' || ctx.session.pendingRecurringTaskEdit ||
                         !ctx.session.pendingBrowserTask && !ctx.session.activeBrowserTask && !hasCompoundActionRequest(message)) && await handleRecurringTaskText(ctx, message, {
                         messageId: ctx.message.message_id,
                         contextHistory: recurringContextHistory,
-                    })) {
+                    });
+                    if (recurring === true) {
                         return;
                     }
 
@@ -578,7 +579,7 @@ export function registerTextMessageHandler(bot: Bot<BotContext>, options: { imme
                         "",
                         ctx.session.messageHistory.slice().reverse(),
                         undefined,
-                        { voiceReplyRequested: voiceReplyRequested, turn, fastDialogue: true }
+                        { habitRoute: recurring || undefined, voiceReplyRequested, turn, fastDialogue: true }
                     );
 
                     await saveRemindersFromResult(ctx, result);

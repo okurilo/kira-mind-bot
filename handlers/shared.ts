@@ -24,6 +24,7 @@ import {
 } from '../utils/reminderConfirmation';
 import { esc, paragraph } from '../utils/richMessage';
 import { RUNTIME_DATA_DIR } from '../utils/runtimeData';
+import { isHabitCard, sendHabitCard } from './habitCards';
 import { deliverTelegramResultWidget, canSendPrimaryTelegramWidget, sendPrimaryTelegramWidget } from '../generative-ui/telegram';
 
 // ── Константы ──────────────────────────────────────────────
@@ -413,8 +414,15 @@ export async function sendResultToUser(
     result: ProcessingResult,
     voiceRequested = false,
 ): Promise<{ message_id: number }> {
+    const habit = isHabitCard(result) && ctx.chat?.type === 'private' && ctx.chat.id === ctx.from?.id && !result.artifacts?.length;
     const primary = canSendPrimaryTelegramWidget(ctx, result, voiceRequested);
     const sent = await recordResultDelivery(ctx, result, async () => {
+        if (habit) {
+            const sent = await sendHabitCard(ctx.api, ctx.chat!.id, result, ctx.msg && 'message_thread_id' in ctx.msg ? ctx.msg.message_thread_id : undefined);
+            storeSentMessageText(ctx, sent.message_id, result.responseText);
+            storeSentMessageContext(ctx, sent.message_id, result.responseText);
+            return sent;
+        }
         if (primary) {
             const widget = await sendPrimaryTelegramWidget(ctx, result);
             if (widget) {
@@ -425,7 +433,7 @@ export async function sendResultToUser(
         }
         return sendResultPayload(ctx, result, voiceRequested);
     });
-    if (!primary) await deliverTelegramResultWidget(ctx, result, sent.message_id);
+    if (!habit && !primary) await deliverTelegramResultWidget(ctx, result, sent.message_id);
     return sent;
 }
 

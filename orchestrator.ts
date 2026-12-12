@@ -66,7 +66,7 @@ dotenv.config({ path: `.env.${process.env.NODE_ENV}` });
 export interface MessageClassification {
     fastReply?: FastReplyDecision;
     intent: "НАПОМИНАНИЕ" | "РАЗГОВОР" | "НЕОПРЕДЕЛЕНО" | "ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ" |
-    "КАРТЫ_ЛОКАЦИИ" | "ПРОВЕРКА_СООБЩЕНИЙ" | "ВЕБ_ПОИСК" | "ОТПРАВКА_СООБЩЕНИЯ" | "ДЕЛЕГИРОВАНИЕ_ЗАДАЧИ" | "ВОЗМОЖНОСТИ_БОТА" | "САМОИЗУЧЕНИЕ" | "БРАУЗЕР_ЗАДАЧА" | "ЗДОРОВЬЕ";
+    "КАРТЫ_ЛОКАЦИИ" | "ПРОВЕРКА_СООБЩЕНИЙ" | "ВЕБ_ПОИСК" | "ОТПРАВКА_СООБЩЕНИЯ" | "ДЕЛЕГИРОВАНИЕ_ЗАДАЧИ" | "ВОЗМОЖНОСТИ_БОТА" | "САМОИЗУЧЕНИЕ" | "БРАУЗЕР_ЗАДАЧА" | "ЗДОРОВЬЕ" | "ПРИВЫЧКИ";
     /**
      * Ранжированные кандидаты интента от классификатора.
      * Используются как "second opinion" перед запуском агента: если лидеры близко,
@@ -109,6 +109,7 @@ export interface MessageClassification {
         memoryNeed?: 'none' | 'light' | 'full';
         relationshipRole?: string | null;
         memoryTask?: 'none' | 'lookup' | 'analysis';
+        habitAction?: import("./orchestration/runtime/habitTools").HabitAction;
         /** Structured workouts/Apple Health source, assessed in the existing classification call. */
         workoutAccess?: 'none' | 'read' | 'write';
         /** Live contact details (phone, username, bio), distinct from remembered facts. */
@@ -245,7 +246,7 @@ interface IntentDedupCheckResult {
 
 const INTENT_DEDUP_WINDOW_MS = 3 * 60 * 1000;
 const INTENT_DEDUP_MIN_CONFIDENCE = 0.8;
-const NON_DEDUP_INTENTS = new Set(["РАЗГОВОР", "ОТПРАВКА_СООБЩЕНИЯ", "ДЕЛЕГИРОВАНИЕ_ЗАДАЧИ", "ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ", "ПРОВЕРКА_СООБЩЕНИЙ", "ВЕБ_ПОИСК", "САМОИЗУЧЕНИЕ", "БРАУЗЕР_ЗАДАЧА", "ЗДОРОВЬЕ"]);
+const NON_DEDUP_INTENTS = new Set(["ПРИВЫЧКИ", "РАЗГОВОР", "ОТПРАВКА_СООБЩЕНИЯ", "ДЕЛЕГИРОВАНИЕ_ЗАДАЧИ", "ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ", "ПРОВЕРКА_СООБЩЕНИЙ", "ВЕБ_ПОИСК", "САМОИЗУЧЕНИЕ", "БРАУЗЕР_ЗАДАЧА", "ЗДОРОВЬЕ"]);
 const BROWSER_CONTINUATION_RE = /^Продолжи задачу в браузере через Playwright\.|browserSessionId:/i;
 const CYRILLIC_PHRASE_START = String.raw`(?:^|[\s,.!?;:])`;
 const CYRILLIC_PHRASE_END = String.raw`(?=$|[\s,.!?;:])`;
@@ -279,6 +280,7 @@ const VALID_CLASSIFICATION_INTENTS = new Set<MessageClassification["intent"]>([
     "САМОИЗУЧЕНИЕ",
     "БРАУЗЕР_ЗАДАЧА",
     "ЗДОРОВЬЕ",
+    "ПРИВЫЧКИ",
 ]);
 
 function buildExplicitReminderClassification(message: string): MessageClassification | null {
@@ -660,6 +662,7 @@ async function processMessageInternal(
     messageHistory: MessageHistory[] = [],
     lastLocation?: { latitude: number; longitude: number; address?: string; },
     options: {
+        habitRoute?: MessageClassification;
         voiceReplyRequested?: boolean;
         turn?: ConversationTurn;
         /** Отдельный текст только для выбора источника знаний; не считается словами пользователя. */
@@ -886,7 +889,8 @@ async function processMessageInternal(
             details: { responseComplexity: 'routine', memoryNeed: 'none', relationshipRole: null },
         } : null;
         const behaviorContext = await getBehaviorMemoryContext(ctx);
-        let classification = deterministicReminderClassification
+        let classification = options.habitRoute
+            ?? deterministicReminderClassification
             ?? deterministicSelfPhotoClassification
             ?? deterministicRelocationClassification
             ?? deterministicContextualClassification
