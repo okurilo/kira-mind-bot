@@ -157,6 +157,11 @@ function isTelegramClientConnected(client: TelegramClient | null): boolean {
     return Boolean(client?.connected);
 }
 
+/** Local check only. Polling a healthy subscription must not trigger an authorization RPC. */
+export function isCurrentTelegramClient(client: TelegramClient): boolean {
+    return telegramClient === client && isTelegramClientConnected(client);
+}
+
 function buildTelegramClientDiagnostics(client: TelegramClient | null): {
     connected: boolean;
     reconnecting: boolean;

@@ -14,7 +14,9 @@ import { isValidRuntimeOwnerId } from '../utils/runtimeIdentity';
 import { getZonedDateKey } from '../utils/time';
 import { USER_TIMEZONE } from '../constants';
 import { MessageStore } from '../stores/MessageStore';
-import { heading, paragraph, esc, sendStructured, editStructured } from '../utils/richMessage';
+import { reserveDaytimeObservation } from "./inboxGuardianScheduler";
+import { proposalBlocks, secretaryBlocks, formatProposalTime } from "../utils/telegramSecretaryCard";
+import { paragraph, esc, sendStructured, editStructured } from '../utils/richMessage';
 import type { TelegramReminderCandidate, TelegramReminderReview } from '../ai/telegramReminderReview';
 
 type Status = 'delivering' | 'pending' | 'accepted' | 'rejected' | 'superseded' | 'expired' | 'creating' | 'delivery_unknown';
@@ -72,15 +74,8 @@ export class BotSettingsTelegramReminderStore implements TelegramReminderProposa
         });
     }
 }
-function when(iso: string): string {
-    return new Date(iso).toLocaleString('ru-RU', { timeZone: USER_TIMEZONE, day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit', hour12: false });
-}
-function blocks(p: TelegramReminderProposal) {
-    return [heading('⏰ Предложение напоминания', 3), paragraph(`В переписке с <b>${esc(p.chatTitle)}</b> есть повод напомнить:`),
-        paragraph(`<b>${esc(p.text)}</b>`), paragraph(`${p.timing === 'suggested' ? 'Предлагаю напомнить' : 'Напомнить'}: <b>${esc(when(p.remindAt))}</b> (${esc(USER_TIMEZONE)}).`),
-        paragraph('Создать это напоминание?')];
-}
 export interface TelegramReminderProposalDependencies {
+    reserveOpinion: typeof reserveDaytimeObservation;
     now(): number;
     enabled(): Promise<boolean>;
     newerMessages(chatId: string, throughId: number): boolean;
@@ -89,6 +84,7 @@ export interface TelegramReminderProposalDependencies {
     find(id: string): Promise<Reminder | undefined>;
 }
 const defaults: TelegramReminderProposalDependencies = {
+    reserveOpinion: reserveDaytimeObservation,
     now: Date.now,
     enabled: () => isBackgroundFeatureEnabled('reflection'),
     newerMessages: (chat, id) => MessageStore.getInstance().getMessages(chat).some(m => !m.isBot && m.id > id),
@@ -118,10 +114,10 @@ export class TelegramReminderProposals {
             .map(({ anchorMessageId, text, remindAt, status }) => ({ anchorMessageId, text, remindAt, status }));
     }
     /** Called with grounded output of the existing reflection prescreen, never a per-message model call. */
-    async applyReview(bot: Bot<BotContext>, chatId: string, chatTitle: string, reviewedThroughId: number, review: TelegramReminderReview): Promise<void> {
-        if (!await this.deps.enabled() || !isValidRuntimeOwnerId(config.allowedUserId)) return;
+    async applyReview(bot: Bot<BotContext>, chatId: string, chatTitle: string, reviewedThroughId: number, review: TelegramReminderReview): Promise<boolean> {
+        if (!await this.deps.enabled() || !isValidRuntimeOwnerId(config.allowedUserId)) return false;
         const now = this.deps.now();
-        const deliver = await this.store.update(state => {
+        const { deliver, opinion } = await this.store.update(state => {
             state.proposals = state.proposals.filter(p => now - p.createdAt < 95 * 86400_000);
             state.sentAt = state.sentAt.filter(at => now - at < 86400_000);
             for (const p of state.proposals) {
@@ -152,14 +148,26 @@ export class TelegramReminderProposals {
                     createdAt: now, expiresAt, status: 'delivering' };
                 state.proposals.push(p); state.sentAt.push(now); fresh.push({ ...p });
             }
-            return fresh;
+            const advice = review.opinion;
+            const blocked = advice && state.proposals.some(p => p.chatId === chatId
+                && ['rejected', 'accepted', 'creating'].includes(p.status)
+                && advice.evidence.some(e => e.messageId === p.anchorMessageId));
+            return { deliver: fresh, opinion: blocked ? undefined : advice };
         });
+        // A suppressed or declined proposal must not reappear as unsolicited advice.
+        const matching = deliver.find(p => p.anchorMessageId === opinion?.anchorMessageId);
+        const includeOpinion = opinion && (!review.candidates.length || matching)
+            && !this.deps.newerMessages(chatId, reviewedThroughId)
+            && await this.deps.reserveOpinion(chatId, opinion.evidence.map(e => e.messageId), new Date(now)).catch(() => false);
+        if (includeOpinion && !deliver.length && await this.deps.enabled() && !this.deps.newerMessages(chatId, reviewedThroughId)) {
+            await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, opinion.text));
+        }
         for (const p of deliver) {
             try {
                 if (!await this.deps.enabled() || this.deps.newerMessages(chatId, reviewedThroughId)) {
                     await this.mark(p.id, 'superseded'); continue;
                 }
-                const sent = await sendStructured(bot.api as any, p.ownerId, blocks(p), { replyMarkup: new InlineKeyboard()
+                const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, includeOpinion && p === matching ? opinion.text : undefined), { replyMarkup: new InlineKeyboard()
                     .text('⏰ Да, создать', `tgrem:y:${p.id}`).text('Не нужно', `tgrem:n:${p.id}`) }) as any;
                 if (!Number.isSafeInteger(sent?.message_id)) throw Error('Missing proposal delivery receipt');
                 await this.store.update(state => {
@@ -171,6 +179,7 @@ export class TelegramReminderProposals {
                 await this.mark(p.id, 'delivery_unknown').catch(() => {});
             }
         }
+        return deliver.length > 0 || Boolean(includeOpinion);
     }
     private async mark(id: string, status: Status) {
         await this.store.update(state => { const p = state.proposals.find(item => item.id === id); if (p) p.status = status; });
@@ -230,7 +239,7 @@ export async function handleTelegramReminderProposalCallback(ctx: BotContext, da
     const p = result.proposal;
     const text = result.status === 'expired' ? 'Предложение устарело. Напоминание по этой кнопке не создаётся.'
         : result.status === 'rejected' ? 'Хорошо, напоминание не создаю.'
-        : `✅ Напоминание ${result.status === 'already_created' ? 'уже создано' : 'создано'}: <b>${esc(p!.text)}</b><br/>${esc(when(p!.remindAt))} (${esc(USER_TIMEZONE)}).`;
+        : `✅ Напоминание ${result.status === 'already_created' ? 'уже создано' : 'создано'}: <b>${esc(p!.text)}</b><br/>${esc(formatProposalTime(p!.remindAt))} (${esc(USER_TIMEZONE)}).`;
     await editStructured(ctx.api as any, ctx.chat.id, ctx.callbackQuery!.message!.message_id, [paragraph(text)], { replyMarkup: new InlineKeyboard() }).catch(() => {});
     return true;
 }

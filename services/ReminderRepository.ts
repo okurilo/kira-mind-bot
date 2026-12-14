@@ -1,6 +1,7 @@
 import { AppDataSource } from '../data-source';
 import { ReminderEntity } from '../entity/ReminderEntity';
-import { Reminder, ReminderStatus } from '../reminder';
+import type { Reminder } from '../reminder';
+import { ReminderStatus } from '../types/reminderTypes';
 import { getActiveBotProfile } from '../utils/botIdentity';
 
 function toEntity(r: Reminder): ReminderEntity {

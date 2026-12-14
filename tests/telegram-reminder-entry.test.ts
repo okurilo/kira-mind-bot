@@ -6,7 +6,7 @@ import { config } from '../config';
 import type { BotContext } from '../types';
 import type { Reminder } from '../reminder';
 import { registerCallback } from '../callbacks';
-import { queueMessage, processBuffers, getBufferStats } from '../services/reflectionModeService';
+import { queueMessage, processBuffers, getBufferStats, getReflectionStats } from '../services/reflectionModeService';
 import { MessageStore } from '../stores/MessageStore';
 import { ReminderService } from '../services/ReminderService';
 import { BotSettingEntity } from '../entity/BotSettingEntity';
@@ -72,9 +72,12 @@ for (const outcome of ['accept', 'decline', 'cancelled', 'changed_source'] as co
         messageStore.addMessage(chat, { id, text, date, isOwn, senderId: isOwn ? owner : Number(chat), senderName: isOwn ? 'Я' : 'Контакт Альфа', isRead: false, isBot: false });
         await queueMessage(chat, 'Контакт Альфа', text, date, isOwn, id);
     }
+    const before = getReflectionStats().totalAnalyses;
     await append('Захвати завтра утром', 1, false); await append('Что именно?', 2, true); await append('Учебный макет', 3, false);
     await append('08:00', 4, false); await append('Да', 5, true);
     await processBuffers(bot);
+    assert.equal(getReflectionStats().totalAnalyses, before + 1);
+    assert.ok(getReflectionStats().lastActivityAt);
     assert.equal(ai.mock.callCount(), 1, 'The existing prescreen evaluates the whole series once');
     assert.equal(replies.length, 1); assert.equal(saved.length, 0); assert.equal(timers.length, 0);
     const original = store.state.proposals[0];
@@ -156,4 +159,33 @@ test('a short settled series is analyzed without waiting 30 minutes, and empty p
     assert.equal(call.mock.callCount(), 6 - start);
     await processBuffers({} as any);
     assert.equal(call.mock.callCount(), 6 - start, 'A not-useful result still consumes the bounded analysis slot');
+});
+
+test('/reflection shows the private subscription and independent switches only to the owner', async t => {
+    const { registerCommandHandlers } = await import('../handlers/commands');
+    const reading = await import('../agents/readMessagesAgent');
+    const budget = await import('../services/budgetModeService');
+    const previous = config.allowedUserId; config.allowedUserId = owner;
+    t.after(() => { config.allowedUserId = previous; });
+    t.mock.method(features, 'getBackgroundFeaturePreference', async () => true);
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async (key: string) => key !== 'dmReport');
+    t.mock.method(budget, 'isMaximumSavingsEnabled', async () => false);
+    let active = true;
+    t.mock.method(reading, 'hasActivePersonalSubscription', () => active);
+    const commands = new Map<string, Function>();
+    const bot = new Bot<BotContext>('1234567890:abcdefghijklmnopqrstuvwxyzABCDE');
+    t.mock.method(bot, 'command', (name: string, handler: Function) => { commands.set(name, handler); return bot; });
+    registerCommandHandlers(bot);
+    const reply = t.mock.fn(async (_text: string) => {});
+    const invoke = (type: string, id = owner) => commands.get('reflection')!({ chat: { type, id }, from: { id }, reply });
+    await invoke('group'); await invoke('private', owner + 1);
+    assert.equal(reply.mock.callCount(), 0);
+    await invoke('private');
+    const text = reply.mock.calls[0].arguments[0];
+    assert.match(text, /Подписка на личные сообщения — активна/);
+    assert.match(text, /Уведомления о непрочитанных — выключены/);
+    assert.match(text, /Дневные советы — включены/);
+    active = false;
+    await invoke('private');
+    assert.match(reply.mock.calls[1].arguments[0], /жду подключения Telegram/);
 });

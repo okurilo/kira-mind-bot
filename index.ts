@@ -1,3 +1,5 @@
+import { queueUiNotification } from "./services/uiNotifications";
+import { startOverdueReminderScheduler } from "./services/overdueReminders";
 import { restoreReminderAfterRestart, setBotRef } from "./reminder";
 import { setBotApi } from "./services/telegram";
 import { createBot } from "./bot";
@@ -137,6 +139,7 @@ async function startBot() {
         await initReflectionMode();
         startReflectionModeScheduler(bot);
         startMorningDigestScheduler(bot);
+        startOverdueReminderScheduler(bot, queueUiNotification);
         startInboxGuardianScheduler(bot);
         startRecurringTaskScheduler(bot);
         startDialogueJobScheduler(bot);

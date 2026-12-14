@@ -78,8 +78,6 @@ const MIN_TEXT_LENGTH = 1;
 const CONTEXT_MAX_MESSAGES = 15;
 const REFLECTION_EPISODE_NAMESPACE = 'b0a1661e-f470-41f6-a7f8-65741db7f9c7';
 const REFLECTION_EPISODE_TAG = 'reflection-episode';
-/** Пауза между сообщениями, после которой считаем сессию завершённой */
-const SESSION_GAP_MS = 2 * 60 * 60 * 1000; // 2 часа
 /** Fix 6: EMA alpha для yield rate */
 const YIELD_ALPHA = 0.4;
 const DEFAULT_YIELD = 2.0;
@@ -89,6 +87,7 @@ const TRIAGE_COOLDOWN_MS = 2 * 60 * 1000; // 2 минуты
 // ── Типы ─────────────────────────────────────────────────────────────────────
 
 interface BufferedMessage {
+    prescreenRetried?: boolean;
     messageId?: number;
     /** Имя отправителя или "Я" для исходящих */
     senderName: string;
@@ -248,7 +247,7 @@ export async function queueMessage(
 
     if (!chatBuffers.has(chatId)) {
         chatBuffers.set(chatId, {
-            chatTitle: isOwn ? senderName : senderName, // будет перезаписан входящим
+            chatTitle: senderName,
             messages: [],
             lastAnalyzedAt: null,
             lastAnalyzedMessageAt: null,
@@ -262,7 +261,7 @@ export async function queueMessage(
     if (!buf.messages.length) buf.accountAiTaskId = backgroundAiTaskId('reflection', `${chatId}:${messageId ?? date.getTime()}`);
     // Имя чата берём от собеседника, не от себя
     if (!isOwn) buf.chatTitle = senderName;
-    buf.lastMessageAt = date;
+    if (messageId !== undefined && buf.messages.some(m => m.messageId === messageId)) return;
     buf.messages.push({
         senderName: isOwn ? (config.ownerName || 'Я') : senderName,
         text: trimmed,
@@ -272,6 +271,10 @@ export async function queueMessage(
         isForwarded: options.isForwarded,
         forwardSource: options.forwardSource,
     });
+
+    // GramJS resolves the two peers independently. Preserve conversational order even within one second.
+    buf.messages.sort((a, b) => a.date.getTime() - b.date.getTime() || (a.messageId ?? 0) - (b.messageId ?? 0));
+    buf.lastMessageAt = buf.messages[buf.messages.length - 1].date;
 
     // Асинхронный LLM-triage жизненных событий (fire-and-forget, дебаунс 2 мин)
     if (!isOwn && !options.isForwarded && date.getTime() >= Date.now() - BATCH_MAX_AGE_MS) scheduleAsyncTriage(chatId, senderName, trimmed);
@@ -389,13 +392,14 @@ export async function processBuffers(bot: Bot<BotContext>): Promise<void> {
         }
 
         try {
-            await withAccountAiTask({ id: buf.accountAiTaskId!, background: true }, async () => {
+            const taskId = buf.accountAiTaskId!;
+            await withAccountAiTask({ id: taskId, background: true }, async () => {
                 // Reserve before draining: an exhausted background pool leaves
                 // the source batch and its receipt intact for the next poll.
                 const batch = [...buf.messages], criticalSignal = buf.highPriority;
                 buf.messages = []; buf.accountAiTaskId = undefined;
                 buf.lastAnalyzedAt = new Date(); buf.enqueuedAt = new Date(); buf.highPriority = false;
-                await analyzeBatch(bot, chatId, buf, batch, criticalSignal);
+                await analyzeBatch(bot, chatId, buf, batch, criticalSignal, taskId);
             });
         } catch (error) {
             if (accountPolicyError(error)) break;
@@ -422,12 +426,8 @@ function isBufferReady(buf: ChatBuffer): boolean {
     // Fix 3: Немедленный анализ при жизненно важном событии
     if (buf.highPriority) return true;
 
-    // Let a short multi-turn agreement settle before evaluating it. The global
-    // hourly batch budget also covers prescreens that find no durable facts.
-    if (buf.messages.length >= 2 && buf.lastMessageAt && now - buf.lastMessageAt.getTime() >= AGREEMENT_QUIET_MS) return true;
-
-    // Fix 2: Конец разговорной сессии — пауза > 2 часов после последнего сообщения
-    if (buf.lastMessageAt && now - buf.lastMessageAt.getTime() >= SESSION_GAP_MS) return true;
+    // A single request or promise may be time-sensitive. Keep the same hourly budget.
+    if (buf.lastMessageAt && now - buf.lastMessageAt.getTime() >= AGREEMENT_QUIET_MS) return true;
 
     const hasEnoughMessages = buf.messages.length >= BATCH_MIN_MESSAGES;
     const refTime = buf.lastAnalyzedAt?.getTime() ?? buf.enqueuedAt.getTime();
@@ -473,10 +473,10 @@ interface PrescreenResult {
     reminderReview?: TelegramReminderReview;
 }
 
-async function prescreen(chatId: string, chatTitle: string, messages: BufferedMessage[], context: BufferedMessage[]): Promise<PrescreenResult> {
+async function prescreen(chatId: string, chatTitle: string, messages: BufferedMessage[], context: BufferedMessage[]): Promise<PrescreenResult | null> {
     try {
         const pending = await telegramReminderProposals.context(chatId).catch(() => []);
-        if (!await isBackgroundFeatureEnabled('reflection')) return { useful: false, emotion: 'neutral' };
+        if (!await isBackgroundFeatureEnabled('reflection')) return null;
         const resp = await createChatCompletionForTask('lightweightText', {
             messages: reflectionPrescreenMessages({ now: new Date(), timeZone: USER_TIMEZONE, messages, context, pending }, chatTitle, config.ownerName || 'владелец'),
             temperature: 0,
@@ -484,11 +484,12 @@ async function prescreen(chatId: string, chatTitle: string, messages: BufferedMe
         });
         const text = resp.choices[0]?.message?.content?.trim() || '';
         const data = parseLLMJson<{ useful?: boolean; emotion?: string; reminderReview?: unknown }>(text);
+        if (typeof data?.useful !== 'boolean') return null;
         const emotion = (data?.emotion as EmotionTag) || 'neutral';
         return { useful: data?.useful === true, emotion, reminderReview: normalizeReminderReview(data?.reminderReview,
             [...context.slice(-15), ...messages.slice(-PRESCREEN_MAX_MESSAGES)], new Set(messages.slice(-PRESCREEN_MAX_MESSAGES).map(m => m.messageId!)), Date.now()) };
     } catch {
-        return { useful: false, emotion: 'neutral' };
+        return null;
     }
 }
 
@@ -793,6 +794,7 @@ async function analyzeBatch(
     buf: ChatBuffer,
     allMessages: BufferedMessage[],
     criticalSignal: boolean,
+    taskId: string,
 ): Promise<void> {
     try {
         // ── Шаг 1: Фильтрация уже проанализированных ────────────────────────
@@ -831,11 +833,33 @@ async function analyzeBatch(
         analysesThisHour++;
         chatAnalysesThisHour.set(chatId, (chatAnalysesThisHour.get(chatId) ?? 0) + 1);
         const contextMessages = getContextMessages(chatId, sessionToAnalyze[0].date);
-        const { useful, emotion, reminderReview } = await prescreen(chatId, buf.chatTitle, sessionToAnalyze, contextMessages);
+        const result = await prescreen(chatId, buf.chatTitle, sessionToAnalyze, contextMessages);
+        if (!result) {
+            // Retry only before any delivery or memory effects. New messages (including
+            // cancellations) arriving during inference must join the next review.
+            const retry = sessionToAnalyze.filter(m => !m.prescreenRetried);
+            if (retry.length) {
+                for (const message of retry) message.prescreenRetried = true;
+                buf.messages = [...retry, ...buf.messages].slice(-MAX_BUFFER_SIZE);
+                buf.accountAiTaskId ??= taskId;
+                buf.highPriority ||= criticalSignal;
+            }
+            return;
+        }
+        const { useful, emotion, reminderReview } = result;
+        // Успешный разбор виден в /reflection даже без записи в память.
+        totalAnalyses++;
+        lastActivityAt = new Date();
+        await Promise.all([
+            setSetting(STATS_TOTAL_ANALYSES_KEY, String(totalAnalyses)),
+            setSetting(STATS_LAST_ACTIVITY_KEY, String(lastActivityAt.getTime())),
+        ]).catch(() => { /* ignore */ });
+
+        let reserved = false;
         if (reminderReview) {
-            await telegramReminderProposals.applyReview(bot, chatId, buf.chatTitle,
+            reserved = await telegramReminderProposals.applyReview(bot, chatId, buf.chatTitle,
                 Math.max(...sessionToAnalyze.map(m => m.messageId ?? 0)), reminderReview)
-                .catch(() => console.warn('[telegram-reminders] Proposal review unavailable'));
+                .catch(() => { console.warn('[telegram-reminders] Proposal review unavailable'); return false; });
         }
         if (!useful) {
             devLog(`[reflection] Pre-screen: not useful — "${buf.chatTitle}"`);
@@ -844,7 +868,7 @@ async function analyzeBatch(
             await saveLastAnalyzedMessageAt(chatId, lastMsgDate);
             buf.lastAnalyzedMessageAt = lastMsgDate;
             await updateYieldRate(chatId, 0);
-            if (criticalSignal) await emitDaytimeReflection();
+            if (criticalSignal && !reserved) await emitDaytimeReflection();
             return;
         }
 
@@ -925,15 +949,7 @@ async function analyzeBatch(
         const lastMsgDate = newMessages[newMessages.length - 1].date;
         await saveLastAnalyzedMessageAt(chatId, lastMsgDate);
         buf.lastAnalyzedMessageAt = lastMsgDate;
-        if (criticalSignal) await emitDaytimeReflection();
-
-        // Fix 5: Обновляем кумулятивную статистику
-        totalAnalyses++;
-        lastActivityAt = new Date();
-        await Promise.all([
-            setSetting(STATS_TOTAL_ANALYSES_KEY, String(totalAnalyses)),
-            setSetting(STATS_LAST_ACTIVITY_KEY, String(lastActivityAt.getTime())),
-        ]).catch(() => { /* ignore */ });
+        if (criticalSignal && !reserved) await emitDaytimeReflection();
 
         // Сам эпизод — нейтральная evidence-цепочка чата и сохраняется даже,
         // когда ни один атомарный факт нельзя безопасно приписать человеку.

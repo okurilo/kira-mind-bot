@@ -7,8 +7,10 @@ import { getBotGenderedText, getBotPersona, getCommunicationStyle } from "../per
 import { MessageStore, StoredMessage } from "../stores/MessageStore";
 import { BotContext } from "../types";
 import { parseLLMJson } from "../utils";
-import { getProactiveChatId } from "../utils/allowedUserChatStore";
-import { getActiveBotProfile } from "../utils/botIdentity";
+import { AppDataSource } from "../data-source";
+import { BotSettingEntity } from "../entity/BotSettingEntity";
+import { isValidRuntimeOwnerId } from "../utils/runtimeIdentity";
+import { getActiveBotProfile, scopedBotKey } from "../utils/botIdentity";
 import { getSetting, setSetting } from "./botSettingsService";
 import { isBackgroundFeatureEnabled } from "./backgroundFeatureService";
 import { esc, heading, paragraph, footer, RichBlock, sendStructured, checklist } from "../utils/richMessage";
@@ -372,26 +374,38 @@ export function filterDaytimeSourcesFromThreads(
     });
 }
 
-async function loadDaytimeReflectionState(now = new Date()): Promise<DaytimeReflectionState> {
+function parseDaytimeState(raw: string | undefined, now: Date): DaytimeReflectionState {
     const dateKey = todayDateKey(now);
-    try {
-        const raw = await getSetting(DAYTIME_STATE_SETTING_KEY, "");
-        const parsed = raw ? JSON.parse(raw) as Partial<DaytimeReflectionState> : {};
-        if (parsed.dateKey !== dateKey || !Array.isArray(parsed.sentSourceKeys)) {
-            return { dateKey, sentCount: 0, sentSourceKeys: [] };
-        }
-        return {
-            dateKey,
-            sentCount: typeof parsed.sentCount === "number" ? parsed.sentCount : 0,
-            sentSourceKeys: parsed.sentSourceKeys.filter((value): value is string => typeof value === "string"),
-        };
-    } catch {
-        return { dateKey, sentCount: 0, sentSourceKeys: [] };
-    }
+    const state = raw === undefined ? undefined : JSON.parse(raw);
+    if (!state || state.dateKey !== dateKey) return { dateKey, sentCount: 0, sentSourceKeys: [] };
+    if (!Number.isSafeInteger(state.sentCount) || state.sentCount < 0 || !Array.isArray(state.sentSourceKeys)
+        || state.sentSourceKeys.some((key: unknown) => typeof key !== "string")) throw Error("Invalid daytime reflection state");
+    return state;
 }
 
-async function saveDaytimeReflectionState(state: DaytimeReflectionState): Promise<void> {
-    await setSetting(DAYTIME_STATE_SETTING_KEY, JSON.stringify(state));
+async function loadDaytimeReflectionState(): Promise<DaytimeReflectionState> {
+    const key = scopedBotKey(DAYTIME_STATE_SETTING_KEY);
+    const row = await AppDataSource.getRepository(BotSettingEntity).findOneBy({ key });
+    return parseDaytimeState(row?.value, new Date());
+}
+
+// Both forms of daytime advice share the same daily budget and evening exclusions.
+// Claim before transport so an ambiguous send cannot be replayed after a restart.
+export async function reserveDaytimeObservation(chatId: string, ids: number[], now = new Date()): Promise<boolean> {
+    if (!ids.length || !isValidRuntimeOwnerId(config.allowedUserId) || inProactiveQuietHours(now)
+        || !await isBackgroundFeatureEnabled('daytimeReflection')) return false;
+    const key = scopedBotKey(DAYTIME_STATE_SETTING_KEY);
+    return AppDataSource.transaction(async manager => {
+        await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
+        const settings = manager.getRepository(BotSettingEntity);
+        const state = parseDaytimeState((await settings.findOneBy({ key }))?.value, now);
+        if (!shouldRunDaytimeReflection(true, state.sentCount)
+            || hasDaytimeSourceOverlap({ chatId, sourceMessageIds: ids }, new Set(state.sentSourceKeys))) return false;
+        state.sentCount++;
+        state.sentSourceKeys.push(...new Set(ids.map(id => sourceKey(chatId, id))));
+        await settings.upsert({ key, value: JSON.stringify(state) }, ['key']);
+        return true;
+    });
 }
 
 async function daytimeSourceKeys(): Promise<Set<string>> {
@@ -464,17 +478,12 @@ export async function sendDaytimeReflection(
     if (!item) return false;
 
     const username = item.senderUsername ? ` (@${esc(item.senderUsername)})` : "";
-    const nextState = await loadDaytimeReflectionState();
-    if (!shouldRunDaytimeReflection(true, nextState.sentCount)) return false;
-    const newSourceKeys = item.sourceMessageIds.map(id => sourceKey(input.chatId, id));
-    nextState.sentCount += 1;
-    nextState.sentSourceKeys = [...new Set([...nextState.sentSourceKeys, ...newSourceKeys])];
-    await sendStructured(bot.api as any, await getProactiveChatId(), [
+    if (!await reserveDaytimeObservation(input.chatId, item.sourceMessageIds)) return false;
+    await sendStructured(bot.api as any, config.allowedUserId, [
         heading(getBotGenderedText("💭 Что я заметила", "💭 Что я заметил"), 3),
         paragraph(`<b>${esc(item.senderName)}${username}</b><br/><i>Что произошло:</i> ${esc(item.observation)}`),
         paragraph(`<i>Почему это важно:</i> ${esc(item.whyImportant)}<br/><i>Моё мнение:</i> ${esc(item.kiraView)}<br/><i>Следующий шаг:</i> ${esc(item.suggestedAction)}`),
     ]);
-    await saveDaytimeReflectionState(nextState);
     console.info(`[daytime-reflection] sent grounded observation for chat ${input.chatId}`);
     return true;
 }
@@ -526,7 +535,8 @@ async function runGuardian(bot: Bot<BotContext>): Promise<void> {
         const items = await withBackgroundAiTask('inbox-guardian', dateKey, () => analyzeThreads(eligibleThreads));
 
         if (items.length > 0) {
-            const chatId = await getProactiveChatId();
+            if (!isValidRuntimeOwnerId(config.allowedUserId) || !await isBackgroundFeatureEnabled('inboxGuardian')) return;
+            const chatId = config.allowedUserId;
             const blocks = buildGuardianReportBlocks(items);
             await sendStructured(bot.api as any, chatId, blocks);
             console.info(`[inbox-guardian] sent ${items.length} unresolved item(s)`);

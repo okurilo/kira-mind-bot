@@ -152,3 +152,60 @@ test('grounding rejects invented IDs/quotes, forwarded-only, past, uncertain and
     assert.deepEqual(normalize({ ...good, anchorMessageId: -1, evidence: [{ messageId: -1, quote: 'учебный макет' }] },
         [{ ...messages[0], messageId: -1 }], new Set([-1])), []);
 });
+
+test('private advice shares the daytime budget, survives restart and never creates a reminder', async t => {
+    const f = fixture(t);
+    const { AppDataSource } = await import('../data-source');
+    const features = await import('../services/backgroundFeatureService');
+    const previous = config.kiraLifeProactiveQuietHoursEnabled;
+    t.after(() => { config.kiraLifeProactiveQuietHoursEnabled = previous; });
+    config.kiraLifeProactiveQuietHoursEnabled = false;
+    let active = true;
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async (feature: string) => feature === 'daytimeReflection' && active);
+    let row: { value: string } | undefined;
+    t.mock.method(AppDataSource, 'transaction', async (work: any) => work({
+        query: async () => {},
+        getRepository: () => ({ findOneBy: async () => row, upsert: async (value: any) => { row = value; } }),
+    }));
+    const opinion = (anchor: number) => ({ anchorMessageId: anchor, text: 'Уточни, где забрать документы.', confidence: .98,
+        evidence: [{ messageId: anchor, quote: 'Заберу документы' }] });
+    const advise = (anchor: number) => f.service.applyReview(f.bot, '601', 'Контакт', anchor, {
+        candidates: [], invalidated: [], opinion: opinion(anchor),
+    });
+    active = false; await advise(1); active = true;
+    f.newer(true); await advise(1); f.newer(false);
+    assert.equal(f.messages.length, 0);
+    await advise(1); f.restart(); await advise(1);
+    assert.equal(f.messages.length, 1);
+    assert.match(f.messages[0].body.html, /Уточни/);
+    assert.equal(f.messages[0].extra?.reply_markup, undefined);
+    await f.service.applyReview(f.bot, '601', 'Контакт', 4, {
+        candidates: [f.candidate(3)], invalidated: [], opinion: opinion(3),
+    });
+    assert.equal(f.messages.length, 2);
+    assert.match(f.messages[1].body.html, /Уточни/);
+    assert.match(f.messages[1].body.html, /Создать/);
+    await advise(5);
+    assert.equal(f.messages.length, 2);
+    assert.equal(f.saved.size, 0);
+    f.time(86400_000); await advise(6);
+    assert.equal(f.messages.length, 3);
+});
+
+test('declined or unrelated advice cannot be attached to a different consent button', async t => {
+    const f = fixture(t);
+    const reserve = t.mock.fn(async () => true);
+    const service = new TelegramReminderProposals(f.store, { enabled: async () => true, newerMessages: () => false,
+        now: () => zonedDateTimeToDate(2037, 4, 8, 13, 0).getTime(), reserveOpinion: reserve });
+    await f.offer();
+    assert.equal((await f.service.respond(f.ctx(), f.store.state.proposals[0].id, false)).status, 'rejected');
+    const opinion = { anchorMessageId: 1, text: 'Уточни размер макета.', confidence: .98, evidence: f.candidate().evidence };
+    const apply = (candidates: TelegramReminderCandidate[]) => service.applyReview(f.bot, '601', 'Альфа', 5,
+        { opinion, candidates, invalidated: [] });
+    assert.equal(await apply([]), false);
+    assert.equal(await apply([f.candidate(3, 'Забрать ключи'), f.candidate()]), true);
+    assert.equal(await apply([f.candidate(3, 'Забрать ключи')]), false);
+    assert.equal(reserve.mock.callCount(), 0);
+    assert.equal(f.messages.length, 2);
+    assert.doesNotMatch(f.messages[1].body.html, /макета/);
+});
