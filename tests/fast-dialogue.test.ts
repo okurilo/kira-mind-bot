@@ -9,6 +9,8 @@ import { DialogueJobRepository } from '../services/DialogueJobRepository';
 import type { DialogueJob } from '../types/dialogueJobTypes';
 import * as completion from '../ai/chatCompletion';
 import * as memory from '../utils/agentMemoryContext';
+import * as domainMemory from '../utils/enhancedDomainMemory';
+import { registerMemoryCommands } from '../handlers/memoryCommands';
 import * as conversation from '../agents/conversationAgent';
 import * as session from '../services/SessionStorage';
 import * as features from '../services/backgroundFeatureService';
@@ -304,6 +306,24 @@ test('deep answer reuses prepared memory without paying for an unnecessary tool-
     assert.equal(planner.mock.callCount(), 0);
 });
 
+test('empty required answers persist a failure and deliver a final response instead of silence', async t => {
+    for (const answer of ['', '  \n\t']) {
+        const value = job(true);
+        const deps = worker(t, value);
+        deps.deepen = async () => answer;
+        await executeDialogueJob({} as any, value, deps);
+        assert.equal(deps.stored().status, 'ready');
+        assert.equal(deps.stored().error, 'analysis_failed');
+        assert.match(deps.stored().resultText ?? '', /Не удалось завершить разбор/);
+        assert.equal(deps.sent.length, 0);
+        const delivery = { ...deps.stored(), status: 'delivering' as const };
+        deps.replace(delivery);
+        await executeDialogueJob({} as any, delivery, deps);
+        assert.equal(deps.stored().status, 'completed');
+        assert.deepEqual(deps.sent, [{ text: delivery.resultText, notice: false }]);
+    }
+});
+
 test('review is silent when deeper work would add no value', async t => {
     const value = job(); const deps = worker(t, value);
     deps.review = async () => ({ needed: false, memoryNeed: 'full', web: false });
@@ -517,4 +537,33 @@ test('delayed memory analysis preserves its pending source while background is e
     denied = false; await (factAnalysisManager as any).executeAnalysis(value.sessionStorageKey, 'debounce');
     assert.equal(factAnalysisManager.getPendingAnalysis(value.sessionStorageKey), undefined); assert.equal(extracted.mock.callCount(), 1);
     assert.equal(new Set(keys).size, 1);
+});
+
+test('Telegram biography questions deliver every part of a long memory response', async t => {
+    environment(t);
+    const bot = new Bot<BotContext>('1234567890:abcdefghijklmnopqrstuvwxyzABCDE', {
+        botInfo: { id: 1234567890, is_bot: true, first_name: 'Synthetic', username: 'test_bot' } as any,
+    });
+    const chunks: string[] = [];
+    bot.api.config.use(async (_prev, method, payload: any) => {
+        assert.equal(method, 'sendMessage');
+        assert.equal(payload.chat_id, OWNER);
+        assert.ok(payload.text.length <= 4096);
+        chunks.push(payload.text);
+        return { ok: true, result: { message_id: chunks.length } } as any;
+    });
+    registerMemoryCommands(bot);
+    const lines = Array.from({ length: 200 }, (_, i) => `• Синтетическая запись памяти № ${i}.`);
+    const biography = t.mock.method(domainMemory, 'generateMemoryBiography', async () => lines.join('\n'));
+    await bot.handleUpdate({ update_id: 704, message: { message_id: 100, date: 0,
+        from: { id: OWNER, is_bot: false, first_name: 'Synthetic' },
+        chat: { id: -10012345, type: 'supergroup', title: 'Группа' }, text: 'Что ты помнишь обо мне?' } });
+    assert.equal(biography.mock.callCount(), 0);
+    assert.deepEqual(chunks, [] as string[]);
+    await bot.handleUpdate({ update_id: 705, message: { message_id: 101, date: 0,
+        from: { id: OWNER, is_bot: false, first_name: 'Synthetic' },
+        chat: { id: OWNER, type: 'private', first_name: 'Synthetic' }, text: 'Что ты помнишь обо мне?' } });
+    assert.match(chunks[0], /Собираю/);
+    assert.ok(chunks.length >= 3);
+    assert.equal(chunks.slice(1).map(text => text.replace(/^Часть \d+\/\d+\n\n/, '')).join('\n'), lines.join('\n'));
 });

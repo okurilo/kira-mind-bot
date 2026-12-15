@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import bigInt from "big-integer";
 import { Api, TelegramClient } from "telegram";
+import { RPCError } from "telegram/errors";
+import { USER_TIMEZONE } from "../constants";
 import { config } from "../config";
 import { dmMessageKey, selectAgedUnreadMessages, syncUnreadMessagesFromTelegram } from "../services/dmReportScheduler";
 import {
     InboxThreadCandidate,
     normalizeLLMItems,
+    runGuardian,
+    guardianPromptContext,
+    shouldCheckInboxGuardian,
     selectDaytimeContext,
     selectIncomingDaytimeFocusIds,
     sendDaytimeReflection,
@@ -16,6 +21,13 @@ import {
 } from "../services/inboxGuardianScheduler";
 import { StoredMessage } from "../stores/MessageStore";
 import { MessageStore } from "../stores/MessageStore";
+
+import * as telegram from "../services/telegram";
+import * as features from "../services/backgroundFeatureService";
+import * as completion from "../ai/chatCompletion";
+import * as rich from "../utils/richMessage";
+import { currentAccountAiOperation } from "../ai/accountPolicy";
+import { AppDataSource } from "../data-source";
 
 function message(id: number, ageMinutes: number, chatId = "chat"): StoredMessage & { chatId: string } {
     return {
@@ -167,7 +179,17 @@ describe("Inbox Guardian reflection", () => {
         assert.deepEqual(normalizeLLMItems({ items: [
             { ...base, signalType: "unread", sourceMessageIds: [101] },
             { ...base, signalType: "request", sourceMessageIds: [999] },
+            { ...base, signalType: "request", sourceMessageIds: [101, 999] },
+            { ...base, signalType: "request", sourceMessageIds: [101], confidence: NaN },
         ] }, [thread]), []);
+    });
+
+    test("forwarded text cannot establish an obligation", () => {
+        const candidate = { ...thread, messages: [{ ...message(101, 60), isForwarded: true }] };
+        assert.deepEqual(normalizeLLMItems({ items: [{
+            chatId: "42", observation: "Обещание", whyImportant: "Ждут документ", kiraView: "Стоит проверить",
+            suggestedAction: "Проверить срок", signalType: "commitment", confidence: .98, sourceMessageIds: [101],
+        }] }, [candidate]), []);
     });
 
     test("daytime mode requires a source from the new fragment and higher confidence", () => {
@@ -262,4 +284,107 @@ describe("Inbox Guardian reflection", () => {
         assert.deepEqual(filtered[0].messages.map(item => item.id), [102]);
         assert.equal(filtered[0].lastIncomingAt.getTime(), newer.date.getTime());
     });
+});
+
+test("evening report reads personal history after restart without dmReport and retries a failed analysis", async t => {
+    const original = config.allowedUserId;
+    config.allowedUserId = 987654;
+    t.after(() => { config.allowedUserId = original; });
+    MessageStore.getInstance().clear();
+    const flags = new Set<string>();
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async (feature: string) => {
+        flags.add(feature);
+        return feature === 'inboxGuardian';
+    });
+    const data = new Map<string, string>();
+    const manager = {
+        getRepository: () => ({
+            findOneBy: async ({ key }: any) => data.has(key) ? { value: data.get(key) } : null,
+            upsert: async ({ key, value }: any) => data.set(key, value),
+        }),
+        query: async () => {},
+    };
+    t.mock.method(AppDataSource, 'getRepository', manager.getRepository);
+    t.mock.method(AppDataSource, 'transaction', async (work: any) => work(manager));
+    const date = Math.floor(Date.now() / 1000) - 7200;
+    const peer = new Api.PeerUser({ userId: bigInt(42) });
+    const user = new Api.User({ id: bigInt(42), firstName: 'Контакт' });
+    const dialog = { id: user.id, isUser: true, inputEntity: peer, dialog: { readInboxMaxId: 72 },
+        unreadCount: 0, name: user.firstName, entity: user, message: { date } };
+    let reads = 0;
+    let skipped = 0;
+    const unavailable = new Api.PeerUser({ userId: bigInt(43) });
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        getDialogs: async () => [ { ...dialog, isUser: false },
+            { ...dialog, id: bigInt(51), entity: new Api.User({ id: bigInt(51), bot: true }) },
+            { ...dialog, id: bigInt(777000), entity: new Api.User({ id: bigInt(777000) }) },
+            { ...dialog, id: bigInt(43), entity: new Api.User({ id: bigInt(43) }), inputEntity: unavailable }, dialog ],
+        getMessages: async (target: unknown, opts: any) => {
+            if (target === unavailable) {
+                skipped++;
+                throw new RPCError("PEER_ID_INVALID", {} as never, 400);
+            }
+            reads++;
+            if (reads === 1) throw new RPCError("CHANNEL_PRIVATE", {} as never, 400);
+            if (reads === 2) throw new RPCError("AUTH_KEY_UNREGISTERED", {} as never, 401);
+            assert.equal(target, peer);
+            assert.equal(currentAccountAiOperation()?.background, true);
+            assert.deepEqual(opts, { limit: 12 });
+            return [new Api.Message({ id: 72, peerId: peer, date, message: 'Да, пришлю завтра', out: true }),
+                new Api.Message({ id: 71, peerId: peer, date, message: 'Пришли документ', out: false })];
+        },
+    }));
+    let analyses = 0;
+    t.mock.method(completion, 'createChatCompletionForTask', async (_task: unknown, req: any) => {
+        assert.match(req.messages[1].content.replace(/\n/g, " "), /"messageId":71.*"isOwn":false.*Пришли документ.*"messageId":72.*"isOwn":true.*пришлю завтра/);
+        if (++analyses === 1) throw Error('Temporary outage');
+        const items = [{ chatId: "42", observation: "Обещал прислать документ", whyImportant: "Документ ждут",
+            kiraView: "Я бы подготовила заранее", suggestedAction: "Проверить файл", sourceMessageIds: [71, 72],
+            signalType: "commitment", confidence: .96 }];
+        return { choices: [{ message: { content: JSON.stringify({ items }) } }] };
+    });
+    const deliveries: number[] = [];
+    t.mock.method(rich, 'sendStructured', async (_api: any, recipient: number) => { deliveries.push(recipient); });
+    const bot = { api: {} } as never;
+    for (let failure = 0; failure < 3; failure++) {
+        await runGuardian(bot);
+        assert.equal(data.size, 0);
+        assert.deepEqual(deliveries, []);
+    }
+    await runGuardian(bot);
+    await runGuardian(bot);
+    assert.deepEqual(deliveries, [config.allowedUserId]);
+    assert.deepEqual([...flags], ['inboxGuardian']);
+    assert.equal(reads, 4);
+    assert.equal(skipped, 4);
+    assert.equal(analyses, 2);
+    assert.deepEqual(MessageStore.getInstance().getMessages("42"), []);
+});
+
+test("Guardian retries after downtime only within the configured local hour", t => {
+    const original = config.inboxGuardianHour;
+    t.after(() => { config.inboxGuardianHour = original; });
+    const now = new Date("2037-01-12T10:27:00Z");
+    config.inboxGuardianHour = Number(new Intl.DateTimeFormat("en-CA", { timeZone: USER_TIMEZONE,
+        hour: "2-digit", hourCycle: "h23" }).format(now));
+    assert.equal(shouldCheckInboxGuardian(now), true);
+    assert.equal(shouldCheckInboxGuardian(now, new Date(now.getTime() - 9 * 60000)), false);
+    assert.equal(shouldCheckInboxGuardian(now, new Date(now.getTime() - 10 * 60000)), true);
+    assert.equal(shouldCheckInboxGuardian(new Date(now.getTime() + 3600000), now), false);
+});
+
+test("Guardian caps model input at whole threads and retains late cancellations", () => {
+    const threads = Array.from({ length: 30 }, (_, i) => ({
+        chatId: String(100 + i), senderName: "Контакт", lastIncomingAt: new Date(), latestAt: new Date(),
+        messages: Array.from({ length: 12 }, (_, index) => ({
+            ...message(1000 * (i + 1) + index, 100 - index),
+            text: index === 11 ? "Всё отменяется" : "Очень длинное сообщение ".repeat(100),
+        })),
+    }));
+    const { included, context } = guardianPromptContext(threads);
+    assert.ok(included.length > 0 && included.length < threads.length);
+    assert.ok(context.length <= 48000);
+    assert.deepEqual(included, threads.slice(0, included.length));
+    assert.equal(context.match(/Всё отменяется/g)?.length, included.length);
+    assert.ok(!context.includes("chatId: " + threads[included.length].chatId));
 });

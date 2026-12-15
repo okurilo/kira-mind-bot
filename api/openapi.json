@@ -607,6 +607,15 @@
                       "daytimeReflection": {
                         "type": "boolean"
                       },
+                      "personalAssistant": {
+                        "type": "boolean"
+                      },
+                      "reminderProposals": {
+                        "type": "boolean"
+                      },
+                      "overdueReminders": {
+                        "type": "boolean"
+                      },
                       "inboxGuardian": {
                         "type": "boolean"
                       },
@@ -2800,6 +2809,9 @@
                     "reflection",
                     "personalChatMemory",
                     "daytimeReflection",
+                    "personalAssistant",
+                    "reminderProposals",
+                    "overdueReminders",
                     "inboxGuardian",
                     "dmReport",
                     "chatGroupTracking",
@@ -2840,6 +2852,9 @@
                     "reflection",
                     "personalChatMemory",
                     "daytimeReflection",
+                    "personalAssistant",
+                    "reminderProposals",
+                    "overdueReminders",
                     "inboxGuardian",
                     "dmReport",
                     "chatGroupTracking",
@@ -3677,6 +3692,9 @@
                 "reflection",
                 "personalChatMemory",
                 "daytimeReflection",
+                "personalAssistant",
+                "reminderProposals",
+                "overdueReminders",
                 "inboxGuardian",
                 "dmReport",
                 "chatGroupTracking",

@@ -620,3 +620,78 @@ test('a recurring private overview distinguishes an unavailable source from a co
         else assert.doesNotMatch(result.responseText, /Обзор частичный/u);
     }
 });
+
+test('mixed overview leaves large groups, forums, unknown sizes and broadcasts out of implicit history', async t => {
+    const group = (id: number, entity: object) => dialog(id, { isUser: false, isGroup: true, isChannel: true, entity });
+    t.mock.method(telegram, 'initTelegramClient', async () => ({ getDialogs: async () => [
+        dialog(201), group(-10, { participantsCount: 999 }), group(-11, { participantsCount: 1000 }),
+        group(-12, { participantsCount: 2, forum: true }), group(-13, {}), group(-14, { broadcast: true }),
+        dialog(777000), dialog(202, { entity: { self: true } }),
+    ] }) as any);
+    const catalog = await listTelegramConversations({ ...range, chatType: 'all' });
+    assert.deepEqual(catalog.items.map(item => item.scope), ['private', 'smallGroup']);
+    assert.equal(catalog.excludedByScope, 4);
+    assert.match(telegramHistoryCoverage([{ id: 'list', tool: 'telegram.listConversations', status: 'ok', summary: '', data: catalog }])!, /1000/);
+    const loose = await listTelegramConversations({ ...range, query: 'Учебный чат' });
+    assert.deepEqual(loose.items.map(item => item.chatId), ['201', '-10']);
+});
+
+test('named forums have one bounded planner page and a capped depth choice with honest coverage', async t => {
+    const { telegramSummarySource, telegramSummaryQuestion, buildTelegramSummary } = await import('../orchestration/runtime/telegramSummary');
+    const title = 'Учебный форум';
+    const rows = Array.from({ length: 420 }, (_, i) => message(500 - i));
+    const read = t.mock.fn(async (_id: string, args: any) => rows.filter(m => !args.offsetId || m.id < args.offsetId).slice(0, args.limit));
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        getDialogs: async () => [dialog(-300, { title, isUser: false, isGroup: true, entity: { forum: true, participantsCount: 31000 } })],
+        getMessages: read,
+    }) as any);
+    const value = context();
+    value.classification.details.groupChatQuery = title;
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    const found = await registry.execute('telegram.listConversations', range, value);
+    value.observations = JSON.parse(JSON.stringify([{ id: 'find', tool: 'telegram.listConversations', ...found }]));
+    const source = JSON.parse(JSON.stringify({ telegramSummary: { source: telegramSummarySource(value.observations) } })).telegramSummary.source;
+    assert.equal(source.bounded, true);
+    assert.match(telegramSummaryQuestion({ source, estimate: 420 }), /300 сообщений/);
+    const [result, competing] = await Promise.all([
+        registry.execute('telegram.getHistory', { chatId: '-300' }, value),
+        registry.execute('telegram.getHistory', { chatId: '-300', limit: 5 }, value),
+    ]);
+    assert.equal(competing.status, 'failed');
+    assert.equal(read.mock.calls[0].arguments[1].limit, 21); // 20 visible + lookahead
+    assert.equal((result.data as any).items.length, 20);
+    assert.equal(result.status, 'ok');
+    assert.equal((result.data as any).nextCursor, undefined);
+    value.observations = [...value.observations, { id: 'read', tool: 'telegram.getHistory', ...result }];
+    assert.match(telegramHistoryCoverage(value.observations)!, /одна страница/);
+    assert.equal((await registry.execute('telegram.getHistory', { chatId: '-300' }, value)).status, 'failed');
+    assert.equal(read.mock.callCount(), 1);
+    t.mock.method(completion, 'createJsonChatCompletionForTask', async () => ({ news: [], decisions: [], outcome: 'Учебный итог' }));
+    const summary = await buildTelegramSummary(source, 'Что нового?', 'full');
+    assert.equal(summary.count, 300);
+    assert.equal(summary.complete, false);
+    assert.match(summary.text, /Выборочная сводка/);
+    for (const row of rows) row.message = 'я'.repeat(4000);
+    const large = await buildTelegramSummary(source, 'Подробности', 'full');
+    assert.ok(large.count > 0 && large.count < 25);
+    assert.equal(large.complete, false);
+});
+
+test('planner guesses cannot authorize a mass group, forum or broadcast without an owner target', async t => {
+    const registry = new ToolRegistry(telegramTools(), () => true);
+    const value = context();
+    const dialogs = [{ forum: true }, { broadcast: true }, { participantsCount: 31000 }].map((entity, i) =>
+        dialog(-500 - i, { title: 'Площадка ' + i, isUser: false, isGroup: true, entity }));
+    t.mock.method(telegram, 'initTelegramClient', async () => ({ getDialogs: async () => dialogs }) as any);
+    const find = async (query: string, ctx = value) => {
+        const result = await registry.execute('telegram.listConversations', { ...range, query, chatType: 'all' }, ctx);
+        assert.equal(result.status, 'ok');
+        return (result.data as any).items.length;
+    };
+    for (const { title } of dialogs) assert.equal(await find(title), 0);
+    value.classification.details.groupChatQueries = [dialogs[0].title, dialogs[1].title];
+    assert.equal(await find(dialogs[0].title), 1);
+    assert.equal(await find(dialogs[1].title), 1);
+    assert.equal(await find(dialogs[2].title), 0);
+    assert.equal(await find(dialogs[2].title, { ...value, continuationAnswer: dialogs[2].title }), 1);
+});

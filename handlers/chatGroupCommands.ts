@@ -8,6 +8,7 @@ import { getBotGenderedText } from '../persona';
 import { esc, heading, list, paragraph, footer, RichBlock, sendStructured, editStructuredCtx } from '../utils/richMessage';
 
 const ITEMS_PER_PAGE = 5;
+const TRACKING_SCOPE = 'Для сводок добавь точное название группы друзей и включи отслеживание. Учитываются группы до 999 участников. Каналы, форумы, группы с неизвестным размером или совпадающими названиями пропускаются. Личные диалоги обрабатываются отдельно.';
 
 function buildMainMenu(groups: ChatGroupEntity[], page = 0): { blocks: RichBlock[]; keyboard: InlineKeyboard } {
     const total = groups.length;
@@ -26,6 +27,7 @@ function buildMainMenu(groups: ChatGroupEntity[], page = 0): { blocks: RichBlock
         });
     }
 
+    blocks.push(footer(TRACKING_SCOPE));
     const kb = new InlineKeyboard();
 
     pageGroups.forEach(g => {
@@ -47,7 +49,7 @@ function buildMainMenu(groups: ChatGroupEntity[], page = 0): { blocks: RichBlock
 }
 
 function buildGroupDetailMenu(group: ChatGroupEntity): { blocks: RichBlock[]; keyboard: InlineKeyboard } {
-    const trackingLabel = group.isTracking ? '🔕 Отслеживание: вкл' : '📡 Отслеживать';
+    const trackingLabel = group.isTracking ? '🔕 Отключить сводки' : '📡 Включить сводки';
     const blocks: RichBlock[] = [
         heading(`✏️ ${esc(group.name)}`, 3),
         paragraph('<b>Чаты:</b>'),
@@ -57,9 +59,9 @@ function buildGroupDetailMenu(group: ChatGroupEntity): { blocks: RichBlock[]; ke
     } else {
         blocks.push(paragraph('В группе пока нет чатов.'));
     }
-    if (group.isTracking) {
-        blocks.push(footer(`📡 Умное отслеживание активно — ${esc(config.characterName)} уведомит о важных сообщениях`));
-    }
+    blocks.push(footer(group.isTracking
+        ? '📡 Сводки выбраны. Для доставки включи фоновое чтение Telegram и отслеживание групп.'
+        : TRACKING_SCOPE));
     blocks.push(paragraph('Что сделать?'));
 
     const kb = new InlineKeyboard()
@@ -211,17 +213,20 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
         const chatId = ctx.chat?.id;
         if (!chatId) return;
 
-        const isNowTracking = await ChatGroupRepository.toggleTracking(id);
-        notifyChatGroupTrackerChange();
-
+        if (ctx.chat?.type !== 'private' || chatId !== config.allowedUserId || ctx.from.id !== chatId) return;
         const groups = await ChatGroupRepository.findAll(chatId);
         const group = groups.find(g => g.id === id);
         if (!group) return;
+        const isNowTracking = !group.isTracking;
+        if (!await ChatGroupRepository.setTracking(id, chatId, isNowTracking)) return;
+        group.isTracking = isNowTracking;
+        notifyChatGroupTrackerChange();
 
         const statusBlocks: RichBlock[] = isNowTracking
             ? [
+                paragraph(TRACKING_SCOPE),
                 paragraph(`✅ Умное отслеживание для группы «${esc(group.name)}» <b>включено</b>.`),
-                paragraph(`${esc(config.characterName)} будет присылать уведомления о важных сообщениях в личный чат.`),
+                paragraph(`${esc(config.characterName)} пришлёт в личный чат короткую сводку, когда появятся важные новости или планы.`),
             ]
             : [paragraph(`🔕 Отслеживание для группы «${esc(group.name)}» <b>выключено</b>.`)];
 

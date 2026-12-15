@@ -205,6 +205,9 @@ export async function executeDialogueJob(bot: Bot<BotContext>, job: DialogueJob,
             }
             const answer = await (deps.deepen ?? deepen)(job, controller.signal);
             if (!await valid()) return;
+            // A required job has only sent a progress notice. An empty answer must
+            // take the existing failure-delivery path, not silently finish as a review.
+            if (job.input.required && !answer.trim()) throw new Error('empty_required_answer');
             const result = job.input.required ? { material: true, answer } : await (deps.addition ?? addition)(job, answer);
             if (!await valid()) return;
             if (!result.material || !result.answer.trim()) { await repository.update(job, { status: 'completed', resultText: null }); return; }

@@ -10,20 +10,32 @@ async function readImageSettings(pool, vars) {
 }
 function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureBotSettingsTable, readEnvFile, characterName, getEnvironment = () => process.env }) {
   const runtimeDir = () => getEnvironment().KIRA_RUNTIME_DATA_DIR || path.join(__dirname, '..', 'data');
-  const currentReference = () => readReference(runtimeDir(), defaultReferenceForName(characterName()));
+  const currentReferences = async () => {
+    const dir = runtimeDir();
+    const full = await readReference(dir, null, 'full');
+    const waist = await readReference(dir, full ? null : defaultReferenceForName(characterName()));
+    return { full, waist };
+  };
+  const metadata = photo => ({ present: Boolean(photo), sha256: photo?.sha256, source: photo?.source });
+  function selectSlot(req, res, next) {
+    const slot = req.query.slot === undefined ? 'waist' : req.query.slot;
+    if (slot !== 'waist' && slot !== 'full') return res.status(400).json({ error: 'Неизвестный вид фотографии' });
+    res.locals.slot = slot;
+    next();
+  }
   app.get('/api/image-generation', requireAuth, async (_req, res) => {
     const pool = createDbPool();
     try {
       await ensureBotSettingsTable(pool);
       const vars = { ...getEnvironment(), ...readEnvFile() };
       const settings = await readImageSettings(pool, vars);
-      const reference = await currentReference();
+      const { waist, full } = await currentReferences();
       let configured = false;
       try { imageConnection(vars); configured = true; } catch {}
       res.set('Cache-Control', 'no-store').json({ settings, models: MODELS, sizes: SIZES, qualities: QUALITIES,
         connection: { configured, baseUrlSource: vars.OPENAI_IMAGE_BASE_URL ? 'OPENAI_IMAGE_BASE_URL' : vars.OPENAI_BASE_URL ? 'OPENAI_BASE_URL' : 'OpenAI',
           keySource: vars.OPENAI_IMAGE_API_KEY ? 'OPENAI_IMAGE_API_KEY' : 'OPENAI_API_KEY' },
-        reference: { present: Boolean(reference), sha256: reference?.sha256, source: reference?.source } });
+        reference: metadata(waist), fullBody: metadata(full) });
     } catch { res.status(500).json({ error: 'Не удалось прочитать настройки изображений' }); }
     finally { await pool.end(); }
   });
@@ -49,23 +61,23 @@ function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureB
       res.json({ success: true, models: (data.data || []).map(m => m.id).filter(id => MODELS.includes(id)) });
     } catch { res.status(502).json({ error: 'Не удалось подключиться к OpenAI Image gateway. Проверьте ключ и адрес в API-ключах.' }); }
   });
-  app.get('/api/image-generation/reference', requireAuth, async (_req, res) => {
+  app.get('/api/image-generation/reference', requireAuth, selectSlot, async (_req, res) => {
     try {
-      const reference = await currentReference();
+      const reference = (await currentReferences())[res.locals.slot];
       if (!reference) return res.status(404).end();
       res.set({ 'Content-Type': reference.mime, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).send(reference.data);
     } catch { res.status(500).json({ error: 'Не удалось прочитать референс' }); }
   });
   const upload = express.raw({ type: ['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'], limit: MAX_REFERENCE_BYTES });
-  app.post('/api/image-generation/reference', requireAuth, (req, res, next) => {
+  app.post('/api/image-generation/reference', requireAuth, selectSlot, (req, res, next) => {
     upload(req, res, error => error ? res.status(400).json({ error: 'Загрузите PNG, JPEG или WebP не больше 10 MiB' }) : next());
   }, async (req, res) => {
     if (!Buffer.isBuffer(req.body)) return res.status(400).json({ error: 'Ожидается файл изображения' });
-    try { await saveReference(runtimeDir(), req.body); res.json({ success: true }); }
+    try { await saveReference(runtimeDir(), req.body, res.locals.slot); res.json({ success: true }); }
     catch { res.status(400).json({ error: 'Не удалось сохранить референс. Используйте PNG, JPEG или WebP не больше 10 MiB.' }); }
   });
-  app.delete('/api/image-generation/reference', requireAuth, async (_req, res) => {
-    try { await deleteReference(runtimeDir()); res.json({ success: true }); }
+  app.delete('/api/image-generation/reference', requireAuth, selectSlot, async (_req, res) => {
+    try { await deleteReference(runtimeDir(), res.locals.slot); res.json({ success: true }); }
     catch { res.status(500).json({ error: 'Не удалось удалить референс' }); }
   });
 }

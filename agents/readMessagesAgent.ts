@@ -74,6 +74,10 @@ function getVoiceChatAnalysisInstruction(): string {
 }
 
 let listeningClient: TelegramClient | undefined;
+let lastPersonalEvent: number | undefined;
+export function lastPersonalEventAt(): Date | undefined {
+    return lastPersonalEvent === undefined ? undefined : new Date(lastPersonalEvent);
+}
 let cleanupTimer: NodeJS.Timeout | undefined;
 
 interface TelegramSenderLike {
@@ -408,6 +412,7 @@ async function processIncomingTelegramMessage(job: IncomingTelegramQueueJob<Tele
         return;
     }
 
+    lastPersonalEvent = Date.now();
     const storedMessage = buildIncomingStoredMessage(
         message,
         senderId,
@@ -596,6 +601,7 @@ async function handleOutgoingMessage(event: { message?: TelegramMessageLike; isP
 
         messageStore.addMessage(String(chatId), storedMessage);
 
+        lastPersonalEvent = Date.now();
         await queueForReflection(String(chatId), contact.senderName, text, date, true, storedMessage.id, {
             isForwarded,
             forwardSource,

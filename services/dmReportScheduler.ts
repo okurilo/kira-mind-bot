@@ -13,6 +13,7 @@ import { RUNTIME_DATA_DIR } from "../utils/runtimeData";
 import { getZonedDateTimeParts } from "../utils/time";
 import { esc, heading, paragraph, RichBlock, sendStructured } from "../utils/richMessage";
 import { initTelegramClient } from "./telegram";
+import { telegramDialogScope } from "../utils/telegramDialogScope";
 
 const CHECK_INTERVAL_MS = 5 * 60_000;
 const MAX_UNREAD_PER_CHAT = 100;
@@ -76,7 +77,8 @@ export async function syncUnreadMessagesFromTelegram(
 
   for (const dialog of dialogs) {
     const entity = dialog.entity;
-    if (!dialog.isUser || !(entity instanceof Api.User) || entity.bot || entity.self || !dialog.id) continue;
+    if (telegramDialogScope(dialog) !== "private" || !(entity instanceof Api.User) || !dialog.id
+        || entity.id.equals(config.allowedUserId) || !entity.id.equals(dialog.id)) continue;
     const chatId = dialog.id.toString();
     const rawDialog = dialog.dialog as Api.Dialog;
     store.markReadThrough(chatId, Number(rawDialog.readInboxMaxId ?? 0));
@@ -98,6 +100,7 @@ export async function syncUnreadMessagesFromTelegram(
         date: new Date(message.date * 1000),
         isRead: false,
         isBot: false,
+        isForwarded: Boolean(message.fwdFrom),
       };
       store.addMessage(chatId, stored);
       confirmedUnread.add(dmMessageKey(chatId, message.id));
@@ -173,7 +176,9 @@ async function runCycle(bot: Bot<BotContext>): Promise<void> {
     );
 
     if (eligible.length > 0) {
-      await sendStructured(bot.api as any, await getProactiveChatId(), buildReportBlocks(eligible));
+      const recipient = await getProactiveChatId();
+      if (!await isBackgroundFeatureEnabled('dmReport') || inQuietHours(new Date())) return;
+      await sendStructured(bot.api as any, recipient, buildReportBlocks(eligible));
       const reportedAt = now.toISOString();
       for (const message of eligible) state.reported[dmMessageKey(message.chatId, message.id)] = reportedAt;
     }

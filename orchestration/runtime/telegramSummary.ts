@@ -1,3 +1,4 @@
+import { requiresNamedHistory, type TelegramDialogScope } from '../../utils/telegramDialogScope';
 import { setTimeout as wait } from 'node:timers/promises';
 import { FloodWaitError } from 'telegram/errors';
 import { createJsonChatCompletionForTask } from '../../ai/chatCompletion';
@@ -10,6 +11,7 @@ const MERGE_FAN_IN = 6;
 const READING_MS = 90_000;
 
 export interface TelegramSummarySource extends ConversationRange {
+    bounded?: boolean;
     chatId: string;
     title: string;
 }
@@ -27,10 +29,10 @@ export function telegramSummarySource(observations: readonly ToolObservation[]):
     const matches = new Map<string, TelegramSummarySource>();
     for (const item of observations) {
         if (item.tool !== 'telegram.listConversations' || item.status !== 'ok') continue;
-        const data = item.data as { resolvedChatId?: string; since?: string; until?: string; items?: { chatId: string; title: string }[] } | undefined;
+        const data = item.data as { resolvedChatId?: string; since?: string; until?: string; items?: { scope?: TelegramDialogScope; chatId: string; title: string }[] } | undefined;
         const chat = data?.items?.find(candidate => candidate.chatId === data.resolvedChatId);
         if (chat && data?.since && data.until) {
-            const source = { chatId: chat.chatId, title: chat.title, since: data.since, until: data.until };
+            const source = { ...(chat.scope && requiresNamedHistory(chat.scope) ? { bounded: true } : {}), chatId: chat.chatId, title: chat.title, since: data.since, until: data.until };
             matches.set(JSON.stringify([source.chatId, source.since, source.until]), source);
         }
     }
@@ -44,6 +46,7 @@ export async function telegramSummaryOffer(source: TelegramSummarySource, signal
 
 export function telegramSummaryQuestion(offer: TelegramSummaryOffer): string {
     const count = offer.estimate === null ? 'Telegram не вернул оценку объёма.' : `За выбранный период в чате примерно ${offer.estimate} сообщений.`;
+    if (offer.source.bounded) return `${count} Для этого чата доступна выборка до 96 тысяч знаков. Какую глубину выбрать?\n\n1. Последние 50 сообщений.\n2. До 150 сообщений.\n3. До 300 сообщений.\n\nОтветь 1, 2 или 3.`;
     return `${count} Какую глубину выбрать?\n\n1. Быстро — последние 50 сообщений.\n2. Подробно — последние 150 сообщений.\n3. Полностью — вся переписка за выбранный период.\n\nОтветь 1, 2 или 3.`;
 }
 
@@ -98,7 +101,8 @@ export interface TelegramSummaryResult {
 export async function buildTelegramSummary(source: TelegramSummarySource, goal: string, depth: TelegramSummaryDepth, signal?: AbortSignal): Promise<TelegramSummaryResult> {
     const readDeadline = AbortSignal.timeout(READING_MS);
     const readSignal = signal ? AbortSignal.any([signal, readDeadline]) : readDeadline;
-    const maximum = depthLimits[depth];
+    const maximum = source.bounded ? Math.min(300, depthLimits[depth]) : depthLimits[depth];
+    let remainingChars = source.bounded ? 96_000 : Infinity;
     const notes: SummaryNotes[] = [];
     let batch: string[] = [];
     let size = 0;
@@ -133,7 +137,7 @@ export async function buildTelegramSummary(source: TelegramSummarySource, goal: 
     }
 
     try {
-        do {
+        readPages: do {
             let page;
             try {
                 page = await readTelegramConversation({
@@ -158,6 +162,8 @@ export async function buildTelegramSummary(source: TelegramSummarySource, goal: 
 
             for (const item of page.items) {
                 const line = JSON.stringify(item);
+                if (line.length + 1 > remainingChars) break readPages;
+                remainingChars -= line.length + 1;
                 if (batch.length && size + line.length + 1 > BATCH_CHARS) await submit();
                 batch.push(line);
                 size += line.length + 1;

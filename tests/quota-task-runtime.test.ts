@@ -9,7 +9,7 @@ import * as completion from '../ai/chatCompletion';
 import * as triage from '../ai/reflectionTriage';
 import * as features from '../services/backgroundFeatureService';
 import * as settings from '../services/botSettingsService';
-import { queueMessage, processBuffers, getBufferStats } from '../services/reflectionModeService';
+import { queueMessage, processBuffers, getBufferStats, getReflectionStats } from '../services/reflectionModeService';
 import { telegramReminderProposals } from '../services/telegramReminderProposals';
 import * as history from '../utils/history';
 import * as memory from '../utils/agentMemoryContext';
@@ -54,7 +54,9 @@ test('exhaustion leaves a reflection source batch intact; triage and all later s
     for (let id = 1; id <= 5; id++) await queueMessage('synthetic-budget-thread', 'Контакт Альфа', `Учебная договорённость ${id}`, new Date(Date.now() - 200_000 + id), id % 2 === 0, id);
     await processBuffers({} as any);
     assert.equal(getBufferStats().totalMessages, start + 5); assert.equal(ai.mock.callCount(), 0); assert.equal(saved.mock.callCount(), 0);
+    assert.match(getReflectionStats().lastFailure!.reason, /лимит фоновых задач/);
     exhausted = false; await processBuffers({} as any);
+    assert.equal(getReflectionStats().lastFailure, undefined);
     assert.equal(getBufferStats().totalMessages, start); assert.equal(ai.mock.callCount(), 1);
     assert.equal(new Set(ids).size, 1); assert.ok(saved.mock.callCount() > 0);
 });

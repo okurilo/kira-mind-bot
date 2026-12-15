@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, TestContext } from 'node:test';
+import { defaultBackgroundFeatureEnabled } from '../ai/backgroundFeatures';
+import { cacheBackgroundFeaturePreferences } from '../services/backgroundFeatureService';
 import { config } from '../config';
 import { AppDataSource } from '../data-source';
 import type { Reminder } from '../reminder';
@@ -14,6 +16,8 @@ const owner = 491732;
 const at = (day: number, hour = 10) => zonedDateTimeToDate(2038, 3, day, hour, 0);
 function fixture(t: TestContext) {
     const registry = ReminderRegistry.getInstance();
+    cacheBackgroundFeaturePreferences({ overdueReminders: true, dmReport: false });
+    t.after(() => cacheBackgroundFeaturePreferences({ overdueReminders: false }));
     const previous = config.allowedUserId;
     config.allowedUserId = owner;
     t.after(() => { config.allowedUserId = previous; });
@@ -84,4 +88,46 @@ test('an uncertain send cannot trigger another batch on restart the same day', a
     bot.api.sendMessage = bot.api.sendRichMessage = async () => { throw Error('timeout'); };
     await assert.rejects(tick(at(6)), /timeout/);
     assert.equal(await tick(at(6, 15)), false);
+});
+
+test('daily repeats are opt-in and disabled ticks do not consume the daily receipt', async t => {
+    assert.equal(defaultBackgroundFeatureEnabled('overdueReminders'), false);
+    const { add, tick, sent, notify } = fixture(t);
+    add('a');
+    cacheBackgroundFeaturePreferences({ overdueReminders: false });
+    assert.equal(await tick(at(6)), false);
+    assert.equal(sent.length, 0);
+    assert.equal(notify.mock.callCount(), 0);
+    cacheBackgroundFeaturePreferences({ overdueReminders: true });
+    assert.equal(await tick(at(6, 11)), true);
+});
+
+test('turning off repeats during a lookup suppresses both delivery channels', async t => {
+    const { add, tick, sent, notify } = fixture(t);
+    const r = add('a');
+    t.mock.method(ReminderRepository, 'findById', async () => {
+        cacheBackgroundFeaturePreferences({ overdueReminders: false });
+        return r;
+    });
+    assert.equal(await tick(at(6)), false);
+    assert.equal(sent.length, 0);
+    assert.equal(notify.mock.callCount(), 0);
+});
+
+test('disabled repeats preserve the initial expiry signal after long downtime', async t => {
+    const { restoreReminderAfterRestart } = await import('../reminder');
+    const { add, bot, sent } = fixture(t);
+    t.mock.method(ReminderRepository, 'update', async () => {});
+    const restore = (id: string) => restoreReminderAfterRestart(bot, add(id, {
+        status: ReminderStatus.Sent, messageId: 7, dueDate: new Date(0),
+    }));
+    cacheBackgroundFeaturePreferences({ overdueReminders: false });
+    restore('first');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].options.reply_to_message_id, 7);
+    cacheBackgroundFeaturePreferences({ overdueReminders: true });
+    restore('grouped');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sent.length, 1);
 });

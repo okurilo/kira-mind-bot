@@ -161,7 +161,7 @@ test('private advice shares the daytime budget, survives restart and never creat
     t.after(() => { config.kiraLifeProactiveQuietHoursEnabled = previous; });
     config.kiraLifeProactiveQuietHoursEnabled = false;
     let active = true;
-    t.mock.method(features, 'isBackgroundFeatureEnabled', async (feature: string) => feature === 'daytimeReflection' && active);
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async (feature: string) => feature === 'personalAssistant' && active);
     let row: { value: string } | undefined;
     t.mock.method(AppDataSource, 'transaction', async (work: any) => work({
         query: async () => {},
@@ -208,4 +208,24 @@ test('declined or unrelated advice cannot be attached to a different consent but
     assert.equal(reserve.mock.callCount(), 0);
     assert.equal(f.messages.length, 2);
     assert.doesNotMatch(f.messages[1].body.html, /макета/);
+});
+
+test('assistant and proposal opt-outs are enforced separately before delivery', async t => {
+    const f = fixture(t);
+    const enabled = new Set(['reflection']);
+    const service = new TelegramReminderProposals(f.store, { enabled: async feature => enabled.has(feature),
+        now: () => zonedDateTimeToDate(2037, 4, 8, 12, 0).getTime(), reserveOpinion: async () => true, newerMessages: () => false });
+    const opinion = { anchorMessageId: 1, text: 'Уточни размер макета.', confidence: .98, evidence: f.candidate().evidence };
+    const apply = (candidates: TelegramReminderCandidate[]) => service.applyReview(f.bot, '601', 'Альфа', 5,
+        { opinion, candidates, invalidated: [] });
+    assert.equal(await apply([f.candidate()]), false);
+    assert.equal(f.messages.length, 0);
+    enabled.add('personalAssistant');
+    assert.equal(await apply([]), true);
+    assert.match(f.messages[0].body.html, /Уточни/);
+    assert.equal(f.store.state.proposals.length, 0);
+    enabled.delete('personalAssistant'); enabled.add('reminderProposals');
+    assert.equal(await apply([f.candidate()]), true);
+    assert.doesNotMatch(f.messages[1].body.html, /Уточни/);
+    assert.equal(f.store.state.proposals.length, 1);
 });

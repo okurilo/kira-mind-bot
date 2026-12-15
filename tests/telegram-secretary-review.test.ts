@@ -39,3 +39,13 @@ test('Conversation labels are untrusted user data in the shared prescreen', () =
     assert.equal(data.context[0].isOwn, false);
     assert.equal(data.newMessages[0].isOwn, true);
 });
+
+test('disabled features do not request suggestions or opinions in the model prompt', () => {
+    for (const assistant of [false, true]) for (const proposals of [false, true]) {
+        const [system] = reflectionPrescreenMessages({ now, timeZone: 'Europe/Moscow', messages, context: [], pending: [] },
+            'Альфа', 'Владелец', { assistant, proposals });
+        assert.equal(system.content.includes('наблюдение секретаря'), assistant);
+        assert.equal(system.content.includes('ownerRelevance'), proposals);
+        assert.equal(system.content.includes('напомни [когда]'), assistant && proposals);
+    }
+});

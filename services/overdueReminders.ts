@@ -11,6 +11,7 @@ import { getZonedDateKey, getZonedDateTimeParts } from '../utils/time';
 import { scopedBotKey } from '../utils/botIdentity';
 import { esc, heading, list, paragraph, sendStructured } from '../utils/richMessage';
 import { isValidRuntimeOwnerId } from '../utils/runtimeIdentity';
+import { isBackgroundFeatureEnabled } from './backgroundFeatureService';
 import { ReminderRepository } from './ReminderRepository';
 import type { queueUiNotification } from './uiNotifications';
 
@@ -43,7 +44,7 @@ export async function runOverdueReminderDigest(bot: Bot<BotContext>, notify: typ
     const owner = config.allowedUserId;
     if (!isValidRuntimeOwnerId(owner)) return false;
     const { hour } = getZonedDateTimeParts(now);
-    if (hour < 10 || hour >= 20) return false;
+    if (hour < 10 || hour >= 20 || !await isBackgroundFeatureEnabled('overdueReminders')) return false;
     const day = getZonedDateKey(now);
     const registry = ReminderRegistry.getInstance();
     const ids = registry.getActiveByChatId(owner)
@@ -54,6 +55,7 @@ export async function runOverdueReminderDigest(bot: Bot<BotContext>, notify: typ
     if (!batch.length) return false;
 
     const current = await Promise.all(batch.map(id => ReminderRepository.findById(id)));
+    if (!await isBackgroundFeatureEnabled('overdueReminders')) return false;
     const lines: string[] = [];
     for (const reminder of current) {
         if (!reminder || !eligibleForOverdueDigest(reminder, owner, now.getTime())) continue;

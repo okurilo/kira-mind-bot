@@ -69,7 +69,7 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
     },
     {
         command: "reflection",
-        description: "Режим рефлексии и накопления знаний",
+        description: "Личный ассистент, разбор переписок и уведомления",
         scope: "owner",
         usage: "/reflection",
         showInTelegramMenu: true,
@@ -132,7 +132,7 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
     },
     {
         command: "chatgroups",
-        description: "Группы Telegram-чатов для анализа и отслеживания",
+        description: "Выбор групп для сводок и анализа",
         scope: "owner",
         usage: "/chatgroups",
     },

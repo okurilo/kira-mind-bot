@@ -77,7 +77,7 @@ export class BotSettingsTelegramReminderStore implements TelegramReminderProposa
 export interface TelegramReminderProposalDependencies {
     reserveOpinion: typeof reserveDaytimeObservation;
     now(): number;
-    enabled(): Promise<boolean>;
+    enabled(feature: 'reflection' | 'reminderProposals' | 'personalAssistant'): Promise<boolean>;
     newerMessages(chatId: string, throughId: number): boolean;
     verifyFresh(proposal: TelegramReminderProposal): Promise<boolean>;
     create(ctx: BotContext, proposal: TelegramReminderProposal): Promise<Reminder>;
@@ -86,7 +86,7 @@ export interface TelegramReminderProposalDependencies {
 const defaults: TelegramReminderProposalDependencies = {
     reserveOpinion: reserveDaytimeObservation,
     now: Date.now,
-    enabled: () => isBackgroundFeatureEnabled('reflection'),
+    enabled: feature => isBackgroundFeatureEnabled(feature),
     newerMessages: (chat, id) => MessageStore.getInstance().getMessages(chat).some(m => !m.isBot && m.id > id),
     verifyFresh: async p => {
         const { initTelegramClient } = await import('./telegram');
@@ -115,17 +115,20 @@ export class TelegramReminderProposals {
     }
     /** Called with grounded output of the existing reflection prescreen, never a per-message model call. */
     async applyReview(bot: Bot<BotContext>, chatId: string, chatTitle: string, reviewedThroughId: number, review: TelegramReminderReview): Promise<boolean> {
-        if (!await this.deps.enabled() || !isValidRuntimeOwnerId(config.allowedUserId)) return false;
+        if (!await this.deps.enabled('reflection') || !isValidRuntimeOwnerId(config.allowedUserId)) return false;
+        const proposals = (review.candidates.length > 0 || review.invalidated.length > 0) && await this.deps.enabled('reminderProposals');
+        const adviceEnabled = review.opinion && await this.deps.enabled('personalAssistant');
+        if (!proposals && !adviceEnabled) return false;
         const now = this.deps.now();
         const { deliver, opinion } = await this.store.update(state => {
             state.proposals = state.proposals.filter(p => now - p.createdAt < 95 * 86400_000);
             state.sentAt = state.sentAt.filter(at => now - at < 86400_000);
             for (const p of state.proposals) {
                 if (p.status === 'pending' && p.expiresAt <= now) p.status = 'expired';
-                if (p.chatId === chatId && p.status === 'pending' && review.invalidated.some(item => item.anchorMessageId === p.anchorMessageId)) p.status = 'superseded';
+                if (p.chatId === chatId && p.status === 'pending' && proposals && review.invalidated.some(item => item.anchorMessageId === p.anchorMessageId)) p.status = 'superseded';
             }
             const fresh: TelegramReminderProposal[] = [];
-            for (const c of review.candidates) {
+            for (const c of proposals ? review.candidates : []) {
                 const previous = state.proposals.filter(p => p.chatId === chatId && p.anchorMessageId === c.anchorMessageId);
                 if (previous.some(p => ['accepted', 'rejected', 'creating', 'delivery_unknown', 'delivering'].includes(p.status))) continue;
                 const pending = previous.find(p => p.status === 'pending');
@@ -148,7 +151,7 @@ export class TelegramReminderProposals {
                     createdAt: now, expiresAt, status: 'delivering' };
                 state.proposals.push(p); state.sentAt.push(now); fresh.push({ ...p });
             }
-            const advice = review.opinion;
+            const advice = adviceEnabled ? review.opinion : undefined;
             const blocked = advice && state.proposals.some(p => p.chatId === chatId
                 && ['rejected', 'accepted', 'creating'].includes(p.status)
                 && advice.evidence.some(e => e.messageId === p.anchorMessageId));
@@ -158,16 +161,16 @@ export class TelegramReminderProposals {
         const matching = deliver.find(p => p.anchorMessageId === opinion?.anchorMessageId);
         const includeOpinion = opinion && (!review.candidates.length || matching)
             && !this.deps.newerMessages(chatId, reviewedThroughId)
-            && await this.deps.reserveOpinion(chatId, opinion.evidence.map(e => e.messageId), new Date(now)).catch(() => false);
-        if (includeOpinion && !deliver.length && await this.deps.enabled() && !this.deps.newerMessages(chatId, reviewedThroughId)) {
+            && await this.deps.reserveOpinion(chatId, opinion.evidence.map(e => e.messageId), new Date(now), 'personalAssistant').catch(() => false);
+        if (includeOpinion && !deliver.length && await this.deps.enabled('personalAssistant') && !this.deps.newerMessages(chatId, reviewedThroughId)) {
             await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, opinion.text));
         }
         for (const p of deliver) {
             try {
-                if (!await this.deps.enabled() || this.deps.newerMessages(chatId, reviewedThroughId)) {
+                if (!await this.deps.enabled('reminderProposals') || this.deps.newerMessages(chatId, reviewedThroughId)) {
                     await this.mark(p.id, 'superseded'); continue;
                 }
-                const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, includeOpinion && p === matching ? opinion.text : undefined), { replyMarkup: new InlineKeyboard()
+                const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, includeOpinion && p === matching && await this.deps.enabled('personalAssistant') ? opinion.text : undefined), { replyMarkup: new InlineKeyboard()
                     .text('⏰ Да, создать', `tgrem:y:${p.id}`).text('Не нужно', `tgrem:n:${p.id}`) }) as any;
                 if (!Number.isSafeInteger(sent?.message_id)) throw Error('Missing proposal delivery receipt');
                 await this.store.update(state => {

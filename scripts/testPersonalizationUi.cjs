@@ -23,6 +23,8 @@ async function main() {
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
   let current = { ...profile };
+  let fullPhoto;
+  const sample = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
   let delayedRefresh;
   try {
     await page.route('**/*', async route => {
@@ -52,9 +54,15 @@ async function main() {
       if (url.pathname === '/api/image-generation') return route.fulfill({ json: {
         settings: { enabled: false, model: 'gpt-image-1', size: '1024x1024', quality: 'low' },
         models: [], sizes: [], qualities: [], connection: { configured: false, baseUrlSource: '', keySource: '' },
+        fullBody: { present: Boolean(fullPhoto), source: fullPhoto ? 'custom' : undefined },
         reference: { present: current.characterName === 'Лев', source: 'custom' },
       } });
-      if (url.pathname === '/api/image-generation/reference') return route.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64') });
+      if (url.pathname === '/api/image-generation/reference') {
+        if (url.searchParams.get('slot') !== 'full') return route.fulfill({ contentType: 'image/png', body: sample });
+        if (route.request().method() === 'GET') return route.fulfill({ contentType: 'image/png', body: fullPhoto });
+        fullPhoto = route.request().method() === 'DELETE' ? undefined : route.request().postDataBuffer();
+        return route.fulfill({ json: { success: true } });
+      }
       if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 503, json: { error: 'synthetic unavailable' } });
       const relative = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1));
       const file = path.resolve(dist, relative);
@@ -78,7 +86,7 @@ async function main() {
     await page.getByRole('combobox', { name: 'Род персонажа' }).click();
     await page.getByRole('option', { name: 'Мужской' }).click();
     await page.getByRole('tab', { name: 'Внешность' }).click();
-    await page.getByText('Референс не выбран').waitFor();
+    for (const name of ['По пояс', 'В полный рост']) await page.getByRole('group', { name }).getByText('Фото не добавлено').waitFor();
     await page.getByRole('tab', { name: 'Характер' }).click();
     await page.getByLabel('Имя ассистента').fill('Лев');
     await page.getByRole('button', { name: 'Сохранить' }).click();
@@ -103,6 +111,14 @@ async function main() {
       const image = document.querySelector('img[alt="Текущий эталон внешности персонажа"]');
       return image && image.complete && image.naturalWidth > 0;
     });
+    const fullSlot = page.getByRole('group', { name: 'В полный рост' });
+    await fullSlot.locator('input[type=file]').setInputFiles({ name: 'body.png', mimeType: 'image/png', buffer: sample });
+    await fullSlot.getByRole('img').waitFor();
+    assert.deepEqual(fullPhoto, sample);
+    await fullSlot.getByRole('button', { name: 'Удалить фото' }).click();
+    await fullSlot.getByText('Фото не добавлено').waitFor();
+    assert.equal(fullPhoto, undefined);
+    await page.getByRole('group', { name: 'По пояс' }).getByRole('img').waitFor();
     await page.getByRole('button', { name: 'Настройки' }).first().click();
     await page.getByRole('tab', { name: 'Система' }).click();
     await page.getByText('Проактивность и переписки').click();

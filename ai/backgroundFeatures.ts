@@ -19,5 +19,5 @@ export function defaultBackgroundFeatureEnabled(feature: BackgroundFeature, env:
     if(env.KIRA_PUBLIC_ACCOUNT==='true')return false;
     const value = env[registry[feature].envKey];
     if (feature === 'telegramReading' && env.KIRA_TENANT_ID && (value == null || value === '')) return false;
-    return value == null || value === '' ? true : ['true', '1', 'yes', 'on'].includes(value.trim().toLowerCase());
+    return value == null || value === '' ? !['personalAssistant', 'overdueReminders'].includes(feature) : ['true', '1', 'yes', 'on'].includes(value.trim().toLowerCase());
 }

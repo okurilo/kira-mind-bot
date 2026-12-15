@@ -189,3 +189,32 @@ test('/reflection shows the private subscription and independent switches only t
     await invoke('private');
     assert.match(reply.mock.calls[1].arguments[0], /жду подключения Telegram/);
 });
+
+test('private settings change only the requested feature and cannot enable parent permissions', async t => {
+    const { registerCommandHandlers } = await import('../handlers/commands');
+    const previous = config.allowedUserId; config.allowedUserId = owner;
+    t.after(() => { config.allowedUserId = previous; });
+    const saved = new Set(['reflection']);
+    t.mock.method(features, 'getBackgroundFeaturePreference', async (key: string) => saved.has(key));
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async () => false);
+    const change = t.mock.method(features, 'setBackgroundFeatureEnabled', async (key: string, value: boolean) => {
+        if (value) saved.add(key); else saved.delete(key);
+    });
+    let click!: Function;
+    const bot = new Bot<BotContext>('1234567890:abcdefghijklmnopqrstuvwxyzABCDE');
+    t.mock.method(bot, 'callbackQuery', (key: any, handler: Function) => {
+        if (key instanceof RegExp && key.test('reflection_set:personalAssistant:1')) click = handler;
+        return bot;
+    });
+    registerCommandHandlers(bot);
+    const edit = t.mock.fn(async (_text: string, _args: any) => {});
+    const invoke = (key: string, id = owner) => click({ from: { id }, chat: { id, type: 'private' },
+        match: ['', key, '1'], answerCallbackQuery: async () => {}, editMessageText: edit });
+    await invoke('telegramReading'); await invoke('personalAssistant', owner + 1);
+    assert.equal(change.mock.callCount(), 0);
+    await invoke('personalAssistant'); await invoke('personalAssistant');
+    assert.equal(change.mock.callCount(), 1);
+    assert.deepEqual([...saved], ['reflection', 'personalAssistant']);
+    const rows = edit.mock.calls[0].arguments[1].reply_markup.inline_keyboard.flat();
+    assert.ok(rows.some((b: any) => b.text === '⏸ Личный ассистент' && b.callback_data === 'reflection_set:personalAssistant:0'));
+});

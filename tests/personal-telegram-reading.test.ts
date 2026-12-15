@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Api } from 'telegram';
-import { subscribeToNewMessages } from '../agents/readMessagesAgent';
+import { lastPersonalEventAt, subscribeToNewMessages } from '../agents/readMessagesAgent';
 import * as policy from '../ai/accountPolicy';
 import * as completion from '../ai/chatCompletion';
 import * as triage from '../ai/reflectionTriage';
@@ -63,6 +63,7 @@ test('private Telegram events reach reflection after read receipt with DM report
     read({ peer: { userId: 105 }, maxId: 5 });
     await outgoing(event(106, 7, 'Завтра заеду за ключами', { username: 'synthetic_sabbotina' }));
     await new Promise(resolve => setImmediate(resolve));
+    assert.ok(lastPersonalEventAt() instanceof Date);
     assert.equal(getBufferStats().totalMessages, 3);
     assert.ok(store.getMessages('105').every(m => m.isRead));
     await processBuffers({} as any);
