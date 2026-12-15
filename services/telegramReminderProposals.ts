@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { acceptsAdvice, bindAdvice, feedbackButtons, openAdvice, voteAdvice, type AdviceReceipt } from './adviceFeedback';
 import type { Bot } from 'grammy';
 import { InlineKeyboard } from 'grammy';
 import { AppDataSource } from '../data-source';
@@ -14,7 +15,9 @@ import { isValidRuntimeOwnerId } from '../utils/runtimeIdentity';
 import { getZonedDateKey } from '../utils/time';
 import { USER_TIMEZONE } from '../constants';
 import { MessageStore } from '../stores/MessageStore';
-import { heading, paragraph, esc, sendStructured, editStructured } from '../utils/richMessage';
+import { reserveDaytimeObservation } from "./inboxGuardianScheduler";
+import { proposalBlocks, secretaryBlocks, formatProposalTime } from "../utils/telegramSecretaryCard";
+import { paragraph, esc, sendStructured, editStructured } from '../utils/richMessage';
 import type { TelegramReminderCandidate, TelegramReminderReview } from '../ai/telegramReminderReview';
 
 type Status = 'delivering' | 'pending' | 'accepted' | 'rejected' | 'superseded' | 'expired' | 'creating' | 'delivery_unknown';
@@ -34,7 +37,7 @@ export interface TelegramReminderProposal {
     ownerId: number;
     messageId?: number;
 }
-export interface TelegramReminderProposalState { version: 1; proposals: TelegramReminderProposal[]; sentAt: number[] }
+export interface TelegramReminderProposalState { version: 1; proposals: TelegramReminderProposal[]; sentAt: number[]; advice?: AdviceReceipt[] }
 export interface TelegramReminderProposalStore {
     read(): Promise<TelegramReminderProposalState>;
     update<T>(work: (state: TelegramReminderProposalState) => T): Promise<T>;
@@ -72,25 +75,19 @@ export class BotSettingsTelegramReminderStore implements TelegramReminderProposa
         });
     }
 }
-function when(iso: string): string {
-    return new Date(iso).toLocaleString('ru-RU', { timeZone: USER_TIMEZONE, day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit', hour12: false });
-}
-function blocks(p: TelegramReminderProposal) {
-    return [heading('⏰ Предложение напоминания', 3), paragraph(`В переписке с <b>${esc(p.chatTitle)}</b> есть повод напомнить:`),
-        paragraph(`<b>${esc(p.text)}</b>`), paragraph(`${p.timing === 'suggested' ? 'Предлагаю напомнить' : 'Напомнить'}: <b>${esc(when(p.remindAt))}</b> (${esc(USER_TIMEZONE)}).`),
-        paragraph('Создать это напоминание?')];
-}
 export interface TelegramReminderProposalDependencies {
+    reserveOpinion: typeof reserveDaytimeObservation;
     now(): number;
-    enabled(): Promise<boolean>;
+    enabled(feature: 'reflection' | 'reminderProposals' | 'personalAssistant'): Promise<boolean>;
     newerMessages(chatId: string, throughId: number): boolean;
     verifyFresh(proposal: TelegramReminderProposal): Promise<boolean>;
     create(ctx: BotContext, proposal: TelegramReminderProposal): Promise<Reminder>;
     find(id: string): Promise<Reminder | undefined>;
 }
 const defaults: TelegramReminderProposalDependencies = {
+    reserveOpinion: reserveDaytimeObservation,
     now: Date.now,
-    enabled: () => isBackgroundFeatureEnabled('reflection'),
+    enabled: feature => isBackgroundFeatureEnabled(feature),
     newerMessages: (chat, id) => MessageStore.getInstance().getMessages(chat).some(m => !m.isBot && m.id > id),
     verifyFresh: async p => {
         const { initTelegramClient } = await import('./telegram');
@@ -118,18 +115,22 @@ export class TelegramReminderProposals {
             .map(({ anchorMessageId, text, remindAt, status }) => ({ anchorMessageId, text, remindAt, status }));
     }
     /** Called with grounded output of the existing reflection prescreen, never a per-message model call. */
-    async applyReview(bot: Bot<BotContext>, chatId: string, chatTitle: string, reviewedThroughId: number, review: TelegramReminderReview): Promise<void> {
-        if (!await this.deps.enabled() || !isValidRuntimeOwnerId(config.allowedUserId)) return;
+    async applyReview(bot: Bot<BotContext>, chatId: string, chatTitle: string, reviewedThroughId: number, review: TelegramReminderReview,
+        stillAllowed: () => Promise<boolean> = async () => true, attemptedSources?: Set<number>): Promise<boolean> {
+        if (!await this.deps.enabled('reflection') || !isValidRuntimeOwnerId(config.allowedUserId)) return false;
+        const proposals = (review.candidates.length > 0 || review.invalidated.length > 0) && await this.deps.enabled('reminderProposals');
+        const adviceEnabled = review.opinion && await this.deps.enabled('personalAssistant');
+        if ((!proposals && !adviceEnabled) || !await stillAllowed()) return false;
         const now = this.deps.now();
-        const deliver = await this.store.update(state => {
+        const { deliver, opinion } = await this.store.update(state => {
             state.proposals = state.proposals.filter(p => now - p.createdAt < 95 * 86400_000);
             state.sentAt = state.sentAt.filter(at => now - at < 86400_000);
             for (const p of state.proposals) {
                 if (p.status === 'pending' && p.expiresAt <= now) p.status = 'expired';
-                if (p.chatId === chatId && p.status === 'pending' && review.invalidated.some(item => item.anchorMessageId === p.anchorMessageId)) p.status = 'superseded';
+                if (p.chatId === chatId && p.status === 'pending' && proposals && review.invalidated.some(item => item.anchorMessageId === p.anchorMessageId)) p.status = 'superseded';
             }
             const fresh: TelegramReminderProposal[] = [];
-            for (const c of review.candidates) {
+            for (const c of proposals ? review.candidates : []) {
                 const previous = state.proposals.filter(p => p.chatId === chatId && p.anchorMessageId === c.anchorMessageId);
                 if (previous.some(p => ['accepted', 'rejected', 'creating', 'delivery_unknown', 'delivering'].includes(p.status))) continue;
                 const pending = previous.find(p => p.status === 'pending');
@@ -152,25 +153,88 @@ export class TelegramReminderProposals {
                     createdAt: now, expiresAt, status: 'delivering' };
                 state.proposals.push(p); state.sentAt.push(now); fresh.push({ ...p });
             }
-            return fresh;
+            const advice = adviceEnabled && review.opinion && acceptsAdvice(state, config.allowedUserId, chatId, review.opinion, now)
+                ? review.opinion : undefined;
+            const blocked = advice && state.proposals.some(p => p.chatId === chatId
+                && ['rejected', 'accepted', 'creating'].includes(p.status)
+                && advice.evidence.some(e => e.messageId === p.anchorMessageId));
+            return { deliver: fresh, opinion: blocked ? undefined : advice };
         });
-        for (const p of deliver) {
+        // A suppressed or declined proposal must not reappear as unsolicited advice.
+        const matching = deliver.find(p => p.anchorMessageId === opinion?.anchorMessageId);
+        const reservation = opinion && (!review.candidates.length || matching)
+            && await stillAllowed().catch(() => false) && !this.deps.newerMessages(chatId, reviewedThroughId)
+            && await this.deps.reserveOpinion(chatId, opinion.evidence.map(e => e.messageId), new Date(now), 'personalAssistant').catch(() => false);
+        const feedback = reservation ? { id: randomUUID(), owner: config.allowedUserId, chat: chatId, kind: opinion.kind ?? 'other', sent: now } : undefined;
+        const canSend = async () => await stillAllowed().catch(() => false) && !this.deps.newerMessages(chatId, reviewedThroughId);
+        let adviceAttempted = false;
+        if (feedback && opinion && !deliver.length && await this.deps.enabled('personalAssistant').catch(() => false) && await canSend()) {
             try {
-                if (!await this.deps.enabled() || this.deps.newerMessages(chatId, reviewedThroughId)) {
-                    await this.mark(p.id, 'superseded'); continue;
-                }
-                const sent = await sendStructured(bot.api as any, p.ownerId, blocks(p), { replyMarkup: new InlineKeyboard()
-                    .text('⏰ Да, создать', `tgrem:y:${p.id}`).text('Не нужно', `tgrem:n:${p.id}`) }) as any;
+                attemptedSources?.add(opinion.anchorMessageId);
+                const sent = await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, opinion.text),
+                    { fallbackOnlyOnRejection: true, replyMarkup: feedbackButtons(feedback.id) }) as { message_id: number };
+                await this.store.update(state => bindAdvice(state, { ...feedback, message: sent.message_id }));
+            } catch {
+                // Transport or receipt failure is ambiguous. Keep the durable daytime reservation.
+                console.warn('[telegram-reminders] Advice delivery unconfirmed');
+            }
+            return true;
+        }
+        let attempted = false;
+        for (const p of deliver) {
+            let sending = false;
+            try {
+                const keyboard = new InlineKeyboard().text('⏰ Да, создать', `tgrem:y:${p.id}`).text('Не нужно', `tgrem:n:${p.id}`);
+                const advice = p === matching && await this.deps.enabled('personalAssistant') ? feedback : undefined;
+                if (!await this.deps.enabled('reminderProposals') || !await canSend()) continue;
+                attemptedSources?.add(p.anchorMessageId);
+                sending = attempted = true;
+                if (advice) adviceAttempted = true;
+                const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, advice ? opinion?.text : undefined),
+                    { fallbackOnlyOnRejection: true, replyMarkup: advice ? feedbackButtons(advice.id, keyboard) : keyboard }) as any;
                 if (!Number.isSafeInteger(sent?.message_id)) throw Error('Missing proposal delivery receipt');
                 await this.store.update(state => {
                     const current = state.proposals.find(item => item.id === p.id)!;
                     current.status = 'pending'; current.messageId = sent.message_id;
+                    if (advice) bindAdvice(state, { ...advice, message: sent.message_id });
                 });
             } catch {
                 // Unknown delivery must not cause duplicate notifications on the next batch/restart.
-                await this.mark(p.id, 'delivery_unknown').catch(() => {});
+                if (sending) await this.mark(p.id, 'delivery_unknown').catch(() => {});
+            } finally {
+                if (!sending) await this.cancelUnsent(p).catch(() => console.warn('[telegram-reminders] Cannot release reservation'));
             }
         }
+        if (!adviceAttempted && typeof reservation === 'function') {
+            await reservation().catch(() => console.warn('[telegram-reminders] Cannot release advice reservation'));
+        }
+        return attempted;
+    }
+    private async cancelUnsent(p: TelegramReminderProposal) {
+        await this.store.update(state => {
+            const index = state.proposals.findIndex(item => item.id === p.id && item.status === 'delivering');
+            if (index < 0) return;
+            state.proposals.splice(index, 1);
+            const slot = state.sentAt.indexOf(p.createdAt);
+            if (slot >= 0) state.sentAt.splice(slot, 1);
+        });
+    }
+    async feedback(ctx: BotContext, data: string): Promise<string> {
+        const owner = config.allowedUserId;
+        const message = ctx.callbackQuery?.message?.message_id;
+        const match = /^tgadv:(helpful|irrelevant|mute):([a-f0-9-]{36})$/.exec(data);
+        if (!match || !uuid.test(match[2]) || !message || ctx.chat?.type !== 'private'
+            || ctx.from?.id !== owner || ctx.chat.id !== owner) return 'Совет недоступен.';
+        return this.store.update(state => voteAdvice(state, owner, message, match[2],
+            match[1] as NonNullable<AdviceReceipt['vote']>, this.deps.now()));
+    }
+    async resetFeedback(ctx: BotContext) {
+        if (ctx.chat?.type !== 'private' || ctx.chat.id !== config.allowedUserId || ctx.from?.id !== config.allowedUserId) return false;
+        await this.store.update(state => { delete state.advice; });
+        return true;
+    }
+    async unvotedAdvice(message: number) {
+        return openAdvice(await this.store.read(), config.allowedUserId, message, this.deps.now())?.id;
     }
     private async mark(id: string, status: Status) {
         await this.store.update(state => { const p = state.proposals.find(item => item.id === id); if (p) p.status = status; });
@@ -211,7 +275,19 @@ export class TelegramReminderProposals {
 }
 export const telegramReminderProposals = new TelegramReminderProposals();
 
+export async function resetAdviceFeedback(ctx: BotContext): Promise<void> {
+    const cleared = await telegramReminderProposals.resetFeedback(ctx).catch(() => undefined);
+    await ctx.reply(cleared === undefined ? 'Не удалось сбросить оценки. Попробуй позже.'
+        : cleared ? 'Оценки советов сброшены. Старые кнопки оценок больше не действуют.'
+        : 'Сброс доступен только владельцу в личном чате.');
+}
+
 export async function handleTelegramReminderProposalCallback(ctx: BotContext, data: string, service = telegramReminderProposals): Promise<boolean> {
+    if (data.startsWith('tgadv:')) {
+        const text = await service.feedback(ctx, data).catch(() => 'Не удалось сохранить оценку. Попробуй позже.');
+        await ctx.answerCallbackQuery({ text, show_alert: true });
+        return true;
+    }
     if (!data.startsWith('tgrem:')) return false;
     if (ctx.from?.id !== config.allowedUserId || ctx.chat?.id !== config.allowedUserId || ctx.chat.type !== 'private') {
         await ctx.answerCallbackQuery({ text: 'Предложение доступно только владельцу в личном чате.' }); return true;
@@ -230,7 +306,20 @@ export async function handleTelegramReminderProposalCallback(ctx: BotContext, da
     const p = result.proposal;
     const text = result.status === 'expired' ? 'Предложение устарело. Напоминание по этой кнопке не создаётся.'
         : result.status === 'rejected' ? 'Хорошо, напоминание не создаю.'
-        : `✅ Напоминание ${result.status === 'already_created' ? 'уже создано' : 'создано'}: <b>${esc(p!.text)}</b><br/>${esc(when(p!.remindAt))} (${esc(USER_TIMEZONE)}).`;
-    await editStructured(ctx.api as any, ctx.chat.id, ctx.callbackQuery!.message!.message_id, [paragraph(text)], { replyMarkup: new InlineKeyboard() }).catch(() => {});
+        : `✅ Напоминание ${result.status === 'already_created' ? 'уже создано' : 'создано'}: <b>${esc(p!.text)}</b><br/>${esc(formatProposalTime(p!.remindAt))} (${esc(USER_TIMEZONE)}).`;
+    const message = ctx.callbackQuery!.message!.message_id;
+    const unvoted = await service.unvotedAdvice(message).catch(() => null);
+    if (unvoted === null) {
+        // An unavailable receipt does not mean the owner has already rated this card.
+        await ctx.reply(text.replace('<br/>', '\n'), { parse_mode: 'HTML' });
+        return true;
+    }
+    if (unvoted) {
+        // Leave the original advice visible while removing only consent controls.
+        await ctx.api.editMessageReplyMarkup(ctx.chat.id, message, { reply_markup: feedbackButtons(unvoted) }).catch(() => {});
+        await ctx.reply(text.replace('<br/>', '\n'), { parse_mode: 'HTML' });
+    } else {
+        await editStructured(ctx.api as any, ctx.chat.id, message, [paragraph(text)], { replyMarkup: new InlineKeyboard() }).catch(() => {});
+    }
     return true;
 }

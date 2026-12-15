@@ -1,0 +1,98 @@
+import { randomUUID } from "node:crypto";
+import { DataSource } from "typeorm";
+import { BotSettingEntity } from "../entity/BotSettingEntity";
+import { updateUserSettings } from '../services/userSettingsService';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { AppDataSource } from '../data-source';
+import * as telegram from '../services/telegram';
+import { cacheBackgroundFeaturePreferences } from '../services/backgroundFeatureService';
+import { getGroupSummarySettings, listSummaryGroups, setGroupSummaryMode, toggleSummaryGroup } from '../services/groupSummarySettings';
+import { defaultBackgroundFeatureEnabled } from '../ai/backgroundFeatures';
+
+test('mode changes are atomic, selected IDs survive off, duplicate clicks and owner changes', async t => {
+    const values = new Map<string,string>();
+    const epochs = new Map<string, Date>();
+    let tick = 0;
+    let fail = false;
+    const repo = {
+        findBy: async () => [...values].map(([key,value]) => ({key,value,updatedAt:epochs.get(key)})),
+        findOneBy: async ({key}: {key: string}) => values.has(key) ? { value: values.get(key) } : null,
+        upsert: async (entries: any) => {
+            if (fail) throw Error('write failed');
+            const updatedAt = new Date(++tick);
+            for (const {key, value} of [entries].flat()) {
+                epochs.set(key, updatedAt);
+                values.set(key, value);
+            }
+        },
+    };
+    t.mock.method(AppDataSource, 'getRepository', () => repo as any);
+    t.mock.method(AppDataSource, 'transaction', async (f: Function) => f({ query: async () => {}, getRepository: () => repo }));
+    cacheBackgroundFeaturePreferences({chatGroupTracking:true});
+    const get = async (owner = 123) => {
+        const {mode,ids} = await getGroupSummarySettings(owner);
+        return {mode,ids};
+    };
+    assert.deepEqual(await get(), { mode: 'selected', ids: [] });
+    await toggleSummaryGroup(123,-42,true);
+    await toggleSummaryGroup(123,-42,true);
+    await assert.rejects(toggleSummaryGroup(123,1,true));
+    await setGroupSummaryMode(123,'all');
+    assert.deepEqual(await get(), { mode: 'all', ids: [-42] });
+    assert.deepEqual(await get(456), { mode: 'selected', ids: [] });
+    fail = true;
+    await assert.rejects(setGroupSummaryMode(123,'off'));
+    assert.equal((await get()).mode, 'all');
+    fail = false;
+    await setGroupSummaryMode(123,'off');
+    assert.deepEqual(await get(), { mode: 'off', ids: [-42] });
+    await setGroupSummaryMode(123,'all');
+    await updateUserSettings({background:{chatGroupTracking:false}});
+    assert.equal((await get()).mode, 'off');
+    await updateUserSettings({background:{chatGroupTracking:true}});
+    assert.deepEqual(await get(), { mode: 'selected', ids: [-42] });
+    await toggleSummaryGroup(123,-42,false);
+    assert.deepEqual((await get()).ids, []);
+});
+
+test('picker uses dialogue metadata, filters unsuitable chats and distinguishes duplicate titles', async t => {
+    const group = (id: number, participantsCount?: number) => ({ id, title:'Друзья', isGroup:true, entity:{participantsCount} });
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        getDialogs: async () => [group(-1,999),group(-2,1000),group(-3),group(-4,3),
+            {...group(-5),isChannel:true,inputEntity:{}}, {...group(-6),entity:{forum:true,participantsCount:2}},
+            {...group(-7,1),isGroup:false,isChannel:true}, {...group(8,1),isUser:true}],
+    } as any));
+    const groups = await listSummaryGroups();
+    assert.deepEqual(groups.map(g => g.id), [-5,-4,-1]);
+    assert.equal(groups[0].unknownSize,true);
+    assert.equal(defaultBackgroundFeatureEnabled('telegramCatchup'),false);
+    assert.equal(defaultBackgroundFeatureEnabled('telegramTopics'),false);
+});
+
+test('PostgreSQL grants all only on a paired write and serializes concurrent selections',
+    { skip: !process.env.KIRA_PLATFORM_TEST_PG_PORT }, async t => {
+    const connection = { type: 'postgres' as const, host: '127.0.0.1', port: Number(process.env.KIRA_PLATFORM_TEST_PG_PORT),
+        username: 'postgres', password: 'synthetic-platform-test' };
+    const database = 'kira_groups_' + randomUUID().replace(/-/g, '');
+    const admin = await new DataSource({ ...connection, database: 'postgres' }).initialize();
+    const db = new DataSource({ ...connection, database, entities: [BotSettingEntity], synchronize: true });
+    try {
+        await admin.query('CREATE DATABASE "' + database + '"');
+        await db.initialize();
+        t.mock.method(AppDataSource, 'getRepository', db.getRepository.bind(db));
+        t.mock.method(AppDataSource, 'transaction', db.transaction.bind(db));
+        await setGroupSummaryMode(123, 'selected');
+        await setGroupSummaryMode(123, 'all');
+        assert.equal((await getGroupSummarySettings(123)).mode, 'all');
+        await Promise.all([-1,-2,-3].map(id => toggleSummaryGroup(123,id,true)));
+        assert.deepEqual((await getGroupSummarySettings(123)).ids.sort(), [-1,-2,-3]);
+        await updateUserSettings({background:{chatGroupTracking:false}});
+        await updateUserSettings({background:{chatGroupTracking:true}});
+        assert.equal((await getGroupSummarySettings(123)).mode, 'selected');
+    } finally {
+        if (db.isInitialized) await db.destroy();
+        await admin.query('DROP DATABASE IF EXISTS "' + database + '"');
+        await admin.destroy();
+    }
+});

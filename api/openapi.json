@@ -607,10 +607,25 @@
                       "daytimeReflection": {
                         "type": "boolean"
                       },
+                      "personalAssistant": {
+                        "type": "boolean"
+                      },
+                      "reminderProposals": {
+                        "type": "boolean"
+                      },
+                      "overdueReminders": {
+                        "type": "boolean"
+                      },
                       "inboxGuardian": {
                         "type": "boolean"
                       },
                       "dmReport": {
+                        "type": "boolean"
+                      },
+                      "telegramCatchup": {
+                        "type": "boolean"
+                      },
+                      "telegramTopics": {
                         "type": "boolean"
                       },
                       "chatGroupTracking": {
@@ -2800,8 +2815,13 @@
                     "reflection",
                     "personalChatMemory",
                     "daytimeReflection",
+                    "personalAssistant",
+                    "reminderProposals",
+                    "overdueReminders",
                     "inboxGuardian",
                     "dmReport",
+                    "telegramCatchup",
+                    "telegramTopics",
                     "chatGroupTracking",
                     "chatPromptWatchers",
                     "deferredFacts",
@@ -2840,8 +2860,13 @@
                     "reflection",
                     "personalChatMemory",
                     "daytimeReflection",
+                    "personalAssistant",
+                    "reminderProposals",
+                    "overdueReminders",
                     "inboxGuardian",
                     "dmReport",
+                    "telegramCatchup",
+                    "telegramTopics",
                     "chatGroupTracking",
                     "chatPromptWatchers",
                     "deferredFacts",
@@ -3677,8 +3702,13 @@
                 "reflection",
                 "personalChatMemory",
                 "daytimeReflection",
+                "personalAssistant",
+                "reminderProposals",
+                "overdueReminders",
                 "inboxGuardian",
                 "dmReport",
+                "telegramCatchup",
+                "telegramTopics",
                 "chatGroupTracking",
                 "chatPromptWatchers",
                 "deferredFacts",

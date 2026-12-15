@@ -152,3 +152,270 @@ test('grounding rejects invented IDs/quotes, forwarded-only, past, uncertain and
     assert.deepEqual(normalize({ ...good, anchorMessageId: -1, evidence: [{ messageId: -1, quote: 'учебный макет' }] },
         [{ ...messages[0], messageId: -1 }], new Set([-1])), []);
 });
+
+test('private advice shares the daytime budget, survives restart and never creates a reminder', async t => {
+    const f = fixture(t);
+    const { AppDataSource } = await import('../data-source');
+    const features = await import('../services/backgroundFeatureService');
+    const previous = config.kiraLifeProactiveQuietHoursEnabled;
+    t.after(() => { config.kiraLifeProactiveQuietHoursEnabled = previous; });
+    config.kiraLifeProactiveQuietHoursEnabled = false;
+    let active = true;
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async (feature: string) => feature === 'personalAssistant' && active);
+    let row: { value: string } | undefined;
+    t.mock.method(AppDataSource, 'transaction', async (work: any) => work({
+        query: async () => {},
+        getRepository: () => ({ findOneBy: async () => row, upsert: async (value: any) => { row = value; } }),
+    }));
+    const opinion = (anchor: number) => ({ anchorMessageId: anchor, text: 'Уточни, где забрать документы.', confidence: .98,
+        evidence: [{ messageId: anchor, quote: 'Заберу документы' }] });
+    const advise = (anchor: number) => f.service.applyReview(f.bot, '601', 'Контакт', anchor, {
+        candidates: [], invalidated: [], opinion: opinion(anchor),
+    });
+    active = false; await advise(1); active = true;
+    f.newer(true); await advise(1); f.newer(false);
+    assert.equal(f.messages.length, 0);
+    await advise(1); f.restart(); await advise(1);
+    // Consent revoked in the database wait releases only the second reservation.
+    const before = row?.value;
+    assert.equal(await f.service.applyReview(f.bot, '601', 'Контакт', 3,
+        { candidates: [], invalidated: [], opinion: opinion(3) }, async () => row?.value === before), false);
+    assert.equal(row?.value, before);
+    assert.equal(f.messages.length, 1);
+    assert.match(f.messages[0].body.html, /Уточни/);
+    // Standalone advice has feedback only. It cannot grant reminder consent.
+    assert.deepEqual(f.messages[0].extra.reply_markup.inline_keyboard.flat().map((button: any) => button.text),
+        ['Полезно', 'Неактуально', 'Не предлагать подобное 30 дней']);
+    assert.ok(f.messages[0].extra.reply_markup.inline_keyboard.flat().every((button: any) => button.callback_data.startsWith('tgadv:')));
+    await f.service.applyReview(f.bot, '601', 'Контакт', 4, {
+        candidates: [f.candidate(3)], invalidated: [], opinion: opinion(3),
+    });
+    assert.equal(f.messages.length, 2);
+    assert.match(f.messages[1].body.html, /Уточни/);
+    assert.match(f.messages[1].body.html, /Создать/);
+    await advise(5);
+    assert.equal(f.messages.length, 2);
+    assert.equal(f.saved.size, 0);
+    f.time(86400_000); await advise(6);
+    assert.equal(f.messages.length, 3);
+});
+
+test('declined or unrelated advice cannot be attached to a different consent button', async t => {
+    const f = fixture(t);
+    const reserve = t.mock.fn(async () => true);
+    const service = new TelegramReminderProposals(f.store, { enabled: async () => true, newerMessages: () => false,
+        now: () => zonedDateTimeToDate(2037, 4, 8, 13, 0).getTime(), reserveOpinion: reserve });
+    await f.offer();
+    assert.equal((await f.service.respond(f.ctx(), f.store.state.proposals[0].id, false)).status, 'rejected');
+    const opinion = { anchorMessageId: 1, text: 'Уточни размер макета.', confidence: .98, evidence: f.candidate().evidence };
+    const apply = (candidates: TelegramReminderCandidate[]) => service.applyReview(f.bot, '601', 'Альфа', 5,
+        { opinion, candidates, invalidated: [] });
+    assert.equal(await apply([]), false);
+    assert.equal(await apply([f.candidate(3, 'Забрать ключи'), f.candidate()]), true);
+    assert.equal(await apply([f.candidate(3, 'Забрать ключи')]), false);
+    assert.equal(reserve.mock.callCount(), 0);
+    assert.equal(f.messages.length, 2);
+    assert.doesNotMatch(f.messages[1].body.html, /макета/);
+});
+
+test('assistant and proposal opt-outs are enforced separately before delivery', async t => {
+    const f = fixture(t);
+    const enabled = new Set(['reflection']);
+    const service = new TelegramReminderProposals(f.store, { enabled: async feature => enabled.has(feature),
+        now: () => zonedDateTimeToDate(2037, 4, 8, 12, 0).getTime(), reserveOpinion: async () => true, newerMessages: () => false });
+    const opinion = { anchorMessageId: 1, text: 'Уточни размер макета.', confidence: .98, evidence: f.candidate().evidence };
+    const apply = (candidates: TelegramReminderCandidate[]) => service.applyReview(f.bot, '601', 'Альфа', 5,
+        { opinion, candidates, invalidated: [] });
+    assert.equal(await apply([f.candidate()]), false);
+    assert.equal(f.messages.length, 0);
+    enabled.add('personalAssistant');
+    assert.equal(await apply([]), true);
+    assert.match(f.messages[0].body.html, /Уточни/);
+    assert.equal(f.store.state.proposals.length, 0);
+    enabled.delete('personalAssistant'); enabled.add('reminderProposals');
+    assert.equal(await apply([f.candidate()]), true);
+    assert.doesNotMatch(f.messages[1].body.html, /Уточни/);
+    assert.equal(f.store.state.proposals.length, 1);
+});
+
+function adviceFixture(t: TestContext) {
+    const f = fixture(t);
+    let at = zonedDateTimeToDate(2037, 4, 8, 12, 0).getTime();
+    const reserve = t.mock.fn(async () => true);
+    const service = () => new TelegramReminderProposals(f.store, { enabled: async () => true,
+        newerMessages: () => false, reserveOpinion: reserve, now: () => at, verifyFresh: async () => true });
+    const send = (anchor: number, confidence = .95, chat = '601', kind: 'obstacle' | 'decision' = 'obstacle', paired = false) =>
+        service().applyReview(f.bot, chat, 'Контакт', anchor + 1, {
+            candidates: paired ? [f.candidate(anchor)] : [], invalidated: [], opinion: {
+                anchorMessageId: anchor, text: 'Уточни размер макета.', confidence, kind, evidence: f.candidate(anchor).evidence,
+            },
+        });
+    const context = (index: number) => ({
+        ...f.ctx({ messageId: f.messages[index].message_id } as TelegramReminderProposal),
+        answerCallbackQuery: t.mock.fn(async () => {}), reply: t.mock.fn(async () => {}),
+        api: { editMessageReplyMarkup: t.mock.fn(async () => {}) },
+    });
+    const button = (index: number, action: string) => f.messages[index].extra.reply_markup.inline_keyboard.flat()
+        .find((b: any) => b.callback_data.startsWith(action + ':')).callback_data;
+    return { f, reserve, send, service, context, button, advance: (days: number) => { at += days * 86400_000; } };
+}
+
+test('advice voting is scoped to the owner, card, private contact and kind, survives restart and can be reset', async t => {
+    const { f, send, service, context, button, reserve } = adviceFixture(t);
+    await send(2);
+    const mute = button(0, 'tgadv:mute');
+    for (const change of [(c: any) => c.from.id++, (c: any) => c.chat.id++, (c: any) => c.chat.type = 'group',
+        (c: any) => c.callbackQuery.message.message_id++]) {
+        const c = context(0);
+        change(c);
+        assert.match(await service().feedback(c, mute), /недоступен/);
+    }
+    const c = context(0);
+    f.store.failWrite = true;
+    await assert.rejects(service().feedback(c, mute));
+    f.store.failWrite = false;
+    assert.equal(await handleTelegramReminderProposalCallback(c, mute, service()), true);
+    assert.equal(c.answerCallbackQuery.mock.callCount(), 1);
+    assert.match(await service().feedback(c, button(0, 'tgadv:helpful')), /уже оценён/);
+    assert.equal(await send(5, 1), false);
+    assert.equal(reserve.mock.callCount(), 1);
+    assert.equal(await send(8, .97, '602'), true);
+    assert.equal(await send(11, .97, '601', 'decision'), true);
+    assert.equal(await send(14, .97, '601', 'obstacle', true), true);
+    assert.doesNotMatch(f.messages[3].body.html, /Уточни размер/);
+    assert.match(f.messages[3].body.html, /Создать/);
+    assert.equal(f.store.state.proposals[0].status, 'pending');
+    assert.doesNotMatch(JSON.stringify(f.store.state.advice), /макет|Контакт/);
+    assert.equal(await service().resetFeedback({ ...c, from: { id: owner + 1 } }), false);
+    assert.equal(await send(17), false);
+    assert.equal(await service().resetFeedback(c), true);
+    assert.match(await service().feedback(context(1), button(1, 'tgadv:mute')), /недоступен/);
+    assert.equal(await send(20), true);
+    assert.equal(f.store.state.proposals[0].status, 'pending');
+    assert.equal(f.saved.size, 0);
+});
+
+test('irrelevant raises confidence for a week, helpful restores baseline and a mute expires', async t => {
+    const { send, service, context, button, advance } = adviceFixture(t);
+    await send(1);
+    await service().feedback(context(0), button(0, 'tgadv:irrelevant'));
+    assert.equal(await send(3, .97), false);
+    assert.equal(await send(5, .98), true);
+    advance(1);
+    await service().feedback(context(1), button(1, 'tgadv:helpful'));
+    assert.equal(await send(7, .90), true);
+    advance(1);
+    await service().feedback(context(2), button(2, 'tgadv:irrelevant'));
+    advance(7);
+    assert.equal(await send(9, .90), true);
+    await send(11, .96, '602');
+    await service().feedback(context(3), button(3, 'tgadv:mute'));
+    advance(29);
+    assert.equal(await send(13, 1), false);
+    assert.match(await service().feedback(context(4), button(4, 'tgadv:mute')), /недоступен/);
+    advance(1);
+    assert.equal(await send(15), true);
+});
+
+test('combined advice and reminder buttons can be used in either order without granting extra consent', async t => {
+    const { f, send, service, context, button, advance } = adviceFixture(t);
+    await send(2, .98, '601', 'decision', true);
+    const c = context(0);
+    await handleTelegramReminderProposalCallback(c, button(0, 'tgrem:n'), service());
+    const markup = c.api.editMessageReplyMarkup.mock.calls[0].arguments[2].reply_markup;
+    assert.ok(markup.inline_keyboard.flat().every((b: any) => b.callback_data.startsWith('tgadv:')));
+    assert.equal(f.store.state.proposals[0].status, 'rejected');
+    assert.match(await service().feedback(c, button(0, 'tgadv:mute')), /30 дней/);
+    advance(1);
+    f.time(86400_000);
+    await send(5, .98, '601', 'obstacle', true);
+    const second = context(1);
+    await handleTelegramReminderProposalCallback(second, button(1, 'tgadv:helpful'), service());
+    assert.equal(second.api.editMessageReplyMarkup.mock.callCount(), 0);
+    assert.equal(f.store.state.proposals[1].status, 'pending');
+    assert.equal(f.saved.size, 0);
+    assert.equal((await f.service.respond(second, f.store.state.proposals[1].id, true)).status, 'created');
+    assert.equal(f.saved.size, 1);
+});
+
+test('older feedback cannot undo a newer mute and simultaneous votes cannot both win', async t => {
+    const { send, service, context, button } = adviceFixture(t);
+    await send(2);
+    await send(4);
+    const replies = await Promise.all(['mute', 'helpful'].map(action =>
+        service().feedback(context(1), button(1, 'tgadv:' + action))));
+    assert.match(replies[0], /30 дней/);
+    assert.match(replies[1], /недоступен/);
+    assert.match(await service().feedback(context(0), button(0, 'tgadv:helpful')), /недоступен/);
+    assert.equal(await send(6, 1), false);
+});
+
+test('cancelled deliveries release the proposal slot and allow a critical fallback, ambiguous sends do not', async t => {
+    const f = fixture(t);
+    f.newer(true);
+    assert.equal(await f.offer(), false);
+    assert.equal(f.store.state.proposals.length, 0);
+    assert.deepEqual(f.store.state.sentAt, []);
+    f.newer(false);
+    f.sendError();
+    const fallback = t.mock.method(f.bot.api, 'sendMessage');
+    assert.equal(await f.offer(), true);
+    assert.equal(fallback.mock.callCount(), 0);
+    assert.equal(f.store.state.proposals[0]?.status, 'delivery_unknown');
+    f.restart();
+    assert.equal(await f.offer(), false);
+    assert.equal(f.store.state.proposals.length, 1);
+});
+
+test('catchup permission is checked before writes and after reservations for both kinds of cards', async t => {
+    const f = fixture(t);
+    const opinion = { anchorMessageId: 1, text: 'Уточни размер макета.', confidence: .98, evidence: f.candidate().evidence };
+    let allowed = false;
+    const reserve = t.mock.fn(async () => { allowed = false; return true; });
+    const service = new TelegramReminderProposals(f.store, { enabled: async () => true, newerMessages: () => false,
+        now: () => zonedDateTimeToDate(2037, 4, 8, 12, 0).getTime(), reserveOpinion: reserve });
+    const apply = (paired: boolean) => service.applyReview(f.bot, '601', 'Контакт', 2,
+        { opinion, candidates: paired ? [f.candidate()] : [], invalidated: [] }, async () => allowed);
+    f.store.failWrite = true;
+    assert.equal(await apply(true), false);
+    assert.equal(reserve.mock.callCount(), 0);
+    f.store.failWrite = false;
+    for (const paired of [true, false]) {
+        allowed = true;
+        assert.equal(await apply(paired), false);
+        assert.equal(f.messages.length, 0);
+        assert.equal(f.store.state.proposals.length, 0);
+        assert.deepEqual(f.store.state.sentAt, []);
+    }
+    assert.equal(reserve.mock.callCount(), 2);
+});
+
+test('mute committed while a second card is in transport also closes that card for feedback', async t => {
+    const { f, send, service, context, button, advance } = adviceFixture(t);
+    await send(2);
+    const api = f.bot.api as any;
+    const original = api.sendRichMessage;
+    t.mock.method(api, 'sendRichMessage', async (...args: any[]) => {
+        assert.match(await service().feedback(context(0), button(0, 'tgadv:mute')), /30 дней/);
+        return original(...args);
+    }, { times: 1 });
+    assert.equal(await send(4, .98, '601', 'obstacle', true), true);
+    assert.match(await service().feedback(context(1), button(1, 'tgadv:helpful')), /недоступен/);
+    assert.equal(f.store.state.proposals[0].status, 'pending');
+    advance(29);
+    assert.equal(await send(6, 1), false);
+    advance(1);
+    assert.equal(await send(8, 1), true);
+});
+
+test('a failed feedback read cannot erase working voting buttons after reminder consent', async t => {
+    const { send, service, context, button } = adviceFixture(t);
+    await send(2, .98, '601', 'decision', true);
+    const c = context(0);
+    const instance = service();
+    t.mock.method(instance, 'unvotedAdvice', async () => { throw Error('DB unavailable'); });
+    await handleTelegramReminderProposalCallback(c, button(0, 'tgrem:n'), instance);
+    assert.equal(c.api.editMessageReplyMarkup.mock.callCount(), 0);
+    assert.equal(c.reply.mock.callCount(), 1);
+    assert.match(await instance.feedback(c, button(0, 'tgadv:mute')), /30 дней/);
+});

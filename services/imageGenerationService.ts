@@ -25,9 +25,10 @@ export async function generateOpenAiImage(prompt: string, includesCharacter: boo
 }
 async function generateImage(prompt:string,includesCharacter:boolean):Promise<string>{
     const settings = await getImageSettings();
-    const reference = includesCharacter ? await readReference(RUNTIME_DATA_DIR, defaultReferenceForName(config.characterName)) : null;
-    if (includesCharacter && !reference) throw new CharacterReferenceRequiredError('Добавьте эталон внешности в админке: «Личность → Внешность → Образ персонажа».');
-    const image = await requestImage({ settings, prompt, reference,fetchImpl:accountPolicyFetch('openai') });
+    const fullBody = includesCharacter ? await readReference(RUNTIME_DATA_DIR, null, 'full') : null;
+    const reference = includesCharacter ? await readReference(RUNTIME_DATA_DIR, fullBody ? null : defaultReferenceForName(config.characterName)) : null;
+    if (includesCharacter && !reference && !fullBody) throw new CharacterReferenceRequiredError('Добавьте эталон внешности в админке: «Личность → Внешность → Образ персонажа».');
+    const image = await requestImage({ settings, prompt, reference, fullBody, fetchImpl: accountPolicyFetch('openai') });
     const directory = path.join(RUNTIME_DATA_DIR, 'image-generation', 'generated');
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     const filename = path.join(directory, `${randomUUID()}.${image.mime === 'image/jpeg' ? 'jpg' : image.mime === 'image/png' ? 'png' : 'webp'}`);

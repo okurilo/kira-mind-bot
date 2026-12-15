@@ -1,3 +1,4 @@
+import { requiresNamedHistory, type TelegramDialogScope } from '../../utils/telegramDialogScope';
 import { type ConversationRange, listTelegramConversations, normalizeTelegramChatTitle, readTelegramConversation, readTelegramPrivateOverview, type TelegramPrivateOverview } from '../../services/telegramConversationHistory';
 import { hasTelegramHistoryRequest } from '../../utils/knowledgeSource';
 import { objectSchema, textSchema } from './registry';
@@ -59,7 +60,7 @@ export function telegramHistoryStatistics(observations: readonly ToolObservation
 /** Coverage comes from actual pages, independently of the model's finish decision. */
 export function telegramHistoryCoverage(observations: readonly ToolObservation[]): string | undefined {
     const pages = observations.filter(o => ['telegram.listConversations', 'telegram.getHistory'].includes(o.tool) && o.status === 'ok')
-        .map(o => ({ tool: o.tool, data: o.data as { items?: Array<{ chatId?: string; textTruncated?: boolean }>; chatId?: string; cursor?: string; nextCursor?: string; scanLimitReached?: boolean } }));
+        .map(o => ({ tool: o.tool, data: o.data as { items?: Array<{ chatId?: string; textTruncated?: boolean }>; chatId?: string; cursor?: string; nextCursor?: string; scanLimitReached?: boolean; excludedByScope?: number; limitedSample?: boolean } }));
     const overview = observations.find(o => o.tool === 'telegram.overviewPrivate' && o.data)?.data as TelegramPrivateOverview | undefined;
     if (overview && !overview.complete) {
         const stage = overview.phase === 'catalogue' ? 'поиск чатов' : 'чтение сообщений';
@@ -80,13 +81,17 @@ export function telegramHistoryCoverage(observations: readonly ToolObservation[]
     const unread = [...found].filter(id => !read.has(id)).length;
     const truncated = pages.some(p => p.data?.items?.some(item => item.textTruncated));
     const capped = pages.some(p => p.data?.scanLimitReached);
-    if (!pending.length && !unread && !truncated && !capped) return undefined;
+    const limited = pages.some(p => p.data?.limitedSample);
+    const excluded = pages.some(p => p.data?.excludedByScope);
+    const scope = excluded ? 'Каналы, форумы и группы от 1000 участников или без известного размера читаю отдельно по точному названию или @username.' : '';
+    if (!pending.length && !unread && !truncated && !capped && !limited) return scope || undefined;
     return `Обзор частичный: ${[
         unread ? `не прочитано найденных чатов: ${unread}` : '',
         pending.length ? `есть продолжение чтения (источников: ${pending.length})` : '',
         truncated ? 'длинные сообщения показаны с сокращением' : '',
         capped ? 'достигнут предел поиска чатов' : '',
-    ].filter(Boolean).join('; ')}.`;
+        limited ? 'из объёмных чатов взята только одна страница' : '',
+    ].filter(Boolean).join('; ')}.${scope ? ' ' + scope : ''}`;
 }
 
 const page = {
@@ -95,6 +100,9 @@ const page = {
     cursor: textSchema('nextCursor предыдущей страницы без изменений; сохраняет период и фильтр.', 2000),
     limit: { type: 'integer' as const, minimum: 1, maximum: 20 },
 };
+
+// Shared by concurrent reads in a turn, even before the kernel records observations.
+const boundedReads = new WeakMap<ToolContext, Set<string>>();
 
 export function telegramTools(): ToolDefinition[] {
     return [
@@ -118,7 +126,7 @@ export function telegramTools(): ToolDefinition[] {
         },
         {
             name: 'telegram.listConversations', skill: 'telegram-reading', effect: 'read', ownerOnly: true, privateOnly: true,
-            description: 'Найти активные Telegram-переписки за период в живом аккаунте, включая прочитанные и исходящие. Общий обзор по умолчанию за сегодня. По имени или username ищи независимо от активности. Без запрошенных дат опусти since/until для чтения последних 30 дней до последнего сообщения чата. Это каталог: содержание читай через telegram.getHistory. Продолжай nextCursor, даже если items пуст.',
+            description: 'Найти активные Telegram-переписки за период в живом аккаунте, включая прочитанные и исходящие. Общий обзор за сегодня включает только людей и группы до 999 участников. Для иных источников укажи точное название или @username из запроса. По имени или username ищи независимо от активности. Без запрошенных дат опусти since/until для чтения последних 30 дней до последнего сообщения чата. Это каталог: содержание читай через telegram.getHistory. Продолжай nextCursor, даже если items пуст.',
             inputSchema: objectSchema({ ...page, query: textSchema('Фильтр имени чата или username; роль сначала разреши через people.resolve.', 200),
                 chatType: { type: 'string', enum: ['conversations', 'private', 'group', 'channel', 'all'] } }, []),
             async execute(args, context) {
@@ -132,7 +140,9 @@ export function telegramTools(): ToolDefinition[] {
                     ? target : undefined;
                 // The caller cannot replace an explicit handle, including on a resumed catalogue page.
                 const boundQuery = exactHandle ? normalizedTarget : namedTarget;
-                const data = await listTelegramConversations(boundQuery ? { ...args, query: boundQuery } : args, context.signal, namedTarget);
+                const ownerTargets = [details.groupChatQuery, ...(details.groupChatQueries ?? []),
+                    exactHandle ? target : undefined, context.continuationAnswer].filter((value): value is string => !!value);
+                const data = await listTelegramConversations(boundQuery ? { ...args, query: boundQuery } : args, context.signal, namedTarget, ownerTargets);
                 const coverage = data.ambiguousTitle ? 'У нескольких чатов это название; уточни выбор у владельца.'
                     : data.complete ? 'Поиск завершён.' : data.nextCursor ? 'Поиск неполный; продолжи nextCursor.' : 'Достигнут предел поиска.';
                 return { status: 'ok', summary: `Найдены переписки: ${data.items.length}. ${coverage}`, data };
@@ -143,9 +153,9 @@ export function telegramTools(): ToolDefinition[] {
             description: 'Прочитать страницу переписки по chatId из telegram.listConversations. Без дат наследует период выбранного чата. Сохраняет ID, время, направление и пересылку. Не отмечает прочитанным, не сохраняет факты. Продолжай nextCursor для полной выжимки.',
             inputSchema: objectSchema({ ...page, chatId: textSchema('Точный chatId из результата каталога переписок.', 20) }, ['chatId']),
             async execute(args, context) {
-                const source = context.observations.filter(o => o.status === 'ok').flatMap<{ chatId?: string; title?: string; since?: string; until?: string }>(o => o.tool === 'telegram.listConversations'
+                const source = context.observations.filter(o => o.status === 'ok').flatMap<{ scope?: TelegramDialogScope; chatId?: string; title?: string; since?: string; until?: string }>(o => o.tool === 'telegram.listConversations'
                     ? ((o.data as { items?: Array<{ chatId: string; title?: string; historyRange?: ConversationRange }> })?.items ?? []).map(item => ({ ...item, since: (o.data as { since?: string }).since, until: (o.data as { until?: string }).until, ...item.historyRange }))
-                    : o.tool === 'telegram.getHistory' ? [{ chatId: (o.data as { chatId?: string })?.chatId, title: (o.data as { chatTitle?: string })?.chatTitle, since: (o.data as { since?: string })?.since, until: (o.data as { until?: string })?.until }] : [])
+                    : o.tool === 'telegram.getHistory' ? [{ scope: (o.data as { scope?: TelegramDialogScope })?.scope, chatId: (o.data as { chatId?: string })?.chatId, title: (o.data as { chatTitle?: string })?.chatTitle, since: (o.data as { since?: string })?.since, until: (o.data as { until?: string })?.until }] : [])
                     .find(item => item.chatId === args.chatId);
                 if (!source) return { status: 'failed', summary: 'Сначала найди точный chatId через telegram.listConversations. Не угадывай ID или имя.' };
                 if (!context.continuationAnswer && context.observations.some(o => {
@@ -154,8 +164,23 @@ export function telegramTools(): ToolDefinition[] {
                 })) return { status: 'failed', summary: 'У нескольких чатов это название. Сначала уточни, какой чат нужен.' };
                 const inherited = !args.cursor && args.since === undefined && args.until === undefined && source.since && source.until
                     ? { ...args, since: source.since, until: source.until } : args;
-                const data = await readTelegramConversation(inherited, context.signal);
-                return { status: 'ok', summary: `Прочитано сообщений: ${data.items.length}. ${data.complete ? 'Период прочитан полностью.' : 'Период прочитан частично; продолжи nextCursor.'}`, data: { ...data, chatTitle: source.title } };
+                const bounded = source.scope && requiresNamedHistory(source.scope);
+                const reserved = boundedReads.get(context) ?? new Set<string>();
+                if (bounded && (args.cursor || reserved.has(String(args.chatId)) || context.observations.some(o => o.tool === 'telegram.getHistory' &&
+                    o.status === 'ok' && (o.data as { chatId?: string })?.chatId === args.chatId))) {
+                    return { status: 'failed', summary: 'Для этого чата доступна одна выборочная страница. Уточни период отдельным запросом.' };
+                }
+                if (bounded) {
+                    reserved.add(String(args.chatId));
+                    boundedReads.set(context, reserved);
+                }
+                const data = await readTelegramConversation(bounded ? { ...inherited, limit: args.limit ?? 20 } : inherited, context.signal);
+                if (bounded && !data.complete) {
+                    const { nextCursor, ...sample } = data;
+                    return { status: 'ok', summary: `Выборочная страница. Прочитано сообщений: ${sample.items.length}. Не продолжай чтение.`,
+                        data: { ...sample, scope: source.scope, limitedSample: true, chatTitle: source.title } };
+                }
+                return { status: 'ok', summary: `Прочитано сообщений: ${data.items.length}. ${data.complete ? 'Период прочитан полностью.' : 'Период прочитан частично; продолжи nextCursor.'}`, data: { ...data, scope: source.scope, chatTitle: source.title } };
             },
         },
     ];

@@ -44,30 +44,42 @@ function imageMime(data) {
   if (data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP' && data.readUInt32LE(4) + 8 === data.length) return 'image/webp';
   throw new Error('Загрузите изображение PNG, JPEG или WebP');
 }
-function referencePath(runtimeDir) { return path.join(runtimeDir, 'image-generation', 'character-reference.image'); }
-async function readReference(runtimeDir, defaultFile = null) {
+// Keep the original file as the waist-up slot for existing installations.
+async function referencePath(runtimeDir, slot, create = false) {
+  if (slot !== 'waist' && slot !== 'full') throw new Error('Неизвестный вид фотографии');
+  const directory = path.join(runtimeDir, 'image-generation');
+  if (create) await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!(await fs.lstat(directory)).isDirectory()) throw new Error('Недоступная папка образцов');
+  return path.join(directory, slot === 'full' ? 'character-full.image' : 'character-reference.image');
+}
+async function readReference(runtimeDir, defaultFile = null, slot = 'waist') {
   let data, source = 'custom';
-  try { data = await fs.readFile(referencePath(runtimeDir)); }
+  try {
+    const target = await referencePath(runtimeDir, slot);
+    const stat = await fs.lstat(target);
+    if (!stat.isFile() || stat.size > MAX_REFERENCE_BYTES) throw new Error('Недопустимый файл образца');
+    data = await fs.readFile(target);
+  }
   catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    if (!defaultFile) return null;
+    if (!defaultFile || slot !== 'waist') return null;
     try { data = await fs.readFile(defaultFile); source = 'default'; }
     catch (defaultError) { if (defaultError.code === 'ENOENT') return null; throw defaultError; }
   }
   if (data.length > MAX_REFERENCE_BYTES) throw new Error('Референс превышает 10 MiB');
   return { data, mime: imageMime(data), sha256: crypto.createHash('sha256').update(data).digest('hex'), source };
 }
-async function saveReference(runtimeDir, data) {
+async function saveReference(runtimeDir, data, slot = 'waist') {
   if (!data.length || data.length > MAX_REFERENCE_BYTES) throw new Error('Референс должен быть не больше 10 MiB');
   imageMime(data);
-  const target = referencePath(runtimeDir);
-  await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+  const target = await referencePath(runtimeDir, slot, true);
   const temp = `${target}.${crypto.randomUUID()}.tmp`;
   try { await fs.writeFile(temp, data, { mode: 0o600, flag: 'wx' }); await fs.rename(temp, target); }
   finally { await fs.unlink(temp).catch(() => {}); }
 }
-async function deleteReference(runtimeDir) {
-  await fs.unlink(referencePath(runtimeDir)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+async function deleteReference(runtimeDir, slot = 'waist') {
+  try { await fs.unlink(await referencePath(runtimeDir, slot)); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 function buildImageRequest(settings, prompt, reference) {
   const body = { model: settings.model, prompt: reference ? `${IDENTITY_INSTRUCTION}\n\nScene request:\n${prompt}` : prompt,
@@ -76,20 +88,27 @@ function buildImageRequest(settings, prompt, reference) {
   return body;
 }
 // Errors deliberately exclude response bodies, prompts, credentials and reference bytes.
-async function requestImage({ settings, prompt, reference, env = process.env, fetchImpl = globalThis.fetch }) {
+async function requestImage({ settings, prompt, reference, fullBody, env = process.env, fetchImpl = globalThis.fetch }) {
   if (!settings.enabled) throw new Error('Генерация изображений выключена в настройках');
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 16000) throw new Error('Некорректный запрос изображения');
   const { apiKey, baseURL } = imageConnection(env);
-  const body = buildImageRequest(settings, prompt, reference);
+  const references = [reference, fullBody].filter(Boolean);
+  const scene = references.length === 2
+    ? 'Both photos show the same character. Use the first waist-up view for face details and the second full-length view for body proportions. Render a single scene.\n' + prompt
+    : prompt;
+  const body = buildImageRequest(settings, scene, references[0]);
   const headers = { Authorization: `Bearer ${apiKey}` };
   let payload;
-  if (reference) {
+  if (references.length) {
     payload = new FormData();
     for (const [key, value] of Object.entries(body)) payload.set(key, String(value));
-    payload.set('image', new Blob([reference.data], { type: reference.mime }), `character-reference.${reference.mime === 'image/png' ? 'png' : reference.mime === 'image/jpeg' ? 'jpg' : 'webp'}`);
+    for (const [index, photo] of references.entries()) {
+      const ext = photo.mime === 'image/png' ? 'png' : photo.mime === 'image/jpeg' ? 'jpg' : 'webp';
+      payload.append(references.length === 1 ? 'image' : 'image[]', new Blob([photo.data], { type: photo.mime }), `character-reference-${index}.${ext}`);
+    }
   } else { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
   let response;
-  try { response = await fetchImpl(`${baseURL}/images/${reference ? 'edits' : 'generations'}`, {
+  try { response = await fetchImpl(`${baseURL}/images/${references.length ? 'edits' : 'generations'}`, {
     method: 'POST', headers, body: payload, signal: AbortSignal.timeout(240000), redirect: 'error',
   }); } catch { throw new Error('Нет ответа от OpenAI Image через настроенный gateway'); }
   if (!response.ok) throw new Error(`OpenAI Image: HTTP ${response.status}`);

@@ -68,6 +68,11 @@ export const ChatGroupRepository = {
         return bestScore >= 0.5 ? bestGroup : null;
     },
 
+    async rename(id: number, ownerChatId: number, name: string): Promise<boolean> {
+        const result = await repo().update({ id, ownerChatId, profile: getActiveBotProfile() }, { name });
+        return (result.affected ?? 0) > 0;
+    },
+
     async delete(id: number): Promise<void> {
         await repo().delete({ id, profile: getActiveBotProfile() });
     },

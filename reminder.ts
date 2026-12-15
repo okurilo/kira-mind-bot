@@ -1,4 +1,6 @@
 import { isApiOnlyRuntime } from './utils/runtimeIdentity';
+import { isBackgroundFeatureEnabled } from './services/backgroundFeatureService';
+import { eligibleForOverdueDigest } from './services/overdueReminders';
 import { queueUiNotification } from './services/uiNotifications';
 import { Bot, InlineKeyboard } from "grammy";
 import { BotContext } from "./types";
@@ -376,6 +378,11 @@ async function handleExpiredReminder(bot: Bot<BotContext>, reminder: Reminder): 
         // Обновляем статус напоминания
         reminder.status = ReminderStatus.Expired;
         ReminderRepository.update(reminder).catch(e => console.error('[reminder] DB update failed on expiry:', e));
+
+        // Группируем пропущенные сигналы после простоя только при включённом обзоре.
+        if (eligibleForOverdueDigest(reminder, config.allowedUserId, Date.now())
+            && await isBackgroundFeatureEnabled('overdueReminders')) return;
+        if (reminder.status !== ReminderStatus.Expired) return;
 
         // Проверяем, что сообщение с напоминанием было отправлено
         if (!reminder.messageId) {

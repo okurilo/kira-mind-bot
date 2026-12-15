@@ -1,3 +1,5 @@
+import { queueUiNotification } from "./services/uiNotifications";
+import { startOverdueReminderScheduler } from "./services/overdueReminders";
 import { restoreReminderAfterRestart, setBotRef } from "./reminder";
 import { setBotApi } from "./services/telegram";
 import { createBot } from "./bot";
@@ -26,6 +28,7 @@ import { startMemoryConsolidationScheduler } from "./services/memoryConsolidatio
 import { startPersonalChatMemoryIndexer } from "./services/personalChatMemoryIndexer";
 import { startReflectionModeScheduler } from "./services/reflectionModeScheduler";
 import { startMorningDigestScheduler } from "./services/morningDigestScheduler";
+import { startTopicTracker } from "./services/topicTracker";
 import { startChatGroupTracker } from "./services/chatGroupTracker";
 import { startChatPromptWatchPolling } from "./services/chatPromptWatchers";
 import { startInboxGuardianScheduler } from "./services/inboxGuardianScheduler";
@@ -137,10 +140,12 @@ async function startBot() {
         await initReflectionMode();
         startReflectionModeScheduler(bot);
         startMorningDigestScheduler(bot);
+        startOverdueReminderScheduler(bot, queueUiNotification);
         startInboxGuardianScheduler(bot);
         startRecurringTaskScheduler(bot);
         startDialogueJobScheduler(bot);
         startChatGroupTracker(bot);
+        startTopicTracker(bot);
         startChatPromptWatchPolling(bot.api);
         if(isApiOnlyRuntime()){
             const address=apiServer?.address();

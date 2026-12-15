@@ -69,7 +69,7 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
     },
     {
         command: "reflection",
-        description: "Режим рефлексии и накопления знаний",
+        description: "Личный ассистент, разбор переписок и уведомления",
         scope: "owner",
         usage: "/reflection",
         showInTelegramMenu: true,
@@ -132,9 +132,21 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
     },
     {
         command: "chatgroups",
-        description: "Группы Telegram-чатов для анализа и отслеживания",
+        description: "Выбор групп для сводок и анализа",
         scope: "owner",
         usage: "/chatgroups",
+    },
+    {
+        command: "topics",
+        description: "Подписки на отдельные темы форумов Telegram",
+        scope: "owner",
+        usage: "/topics",
+    },
+    {
+        command: "advice_reset",
+        description: "Сбросить оценки и ограничения советов ассистента",
+        scope: "owner",
+        usage: "/advice_reset",
     },
     {
         command: "watch",
@@ -413,7 +425,7 @@ export const BOT_CAPABILITIES: BotCapabilityDescription[] = [
             "Проанализируй Рабочие чаты",
             "Следи за чатом руководителей и пиши в мой личный чат, если возникают проблемы",
         ],
-        commands: ["/chatgroups", "/chats", "/watch"],
+        commands: ["/chatgroups", "/topics", "/chats", "/watch"],
         ownerOnly: true,
     },
     {

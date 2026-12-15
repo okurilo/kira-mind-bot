@@ -12,7 +12,7 @@ import { runMemorySleepCycleForUser } from '../services/MemorySleepCycleService'
 import { getPersonalChatMemoryIndexStatus, runPersonalChatMemoryIndexingCycle } from '../services/personalChatMemoryIndexer';
 import { getReflectionMemoryNoiseReasons } from '../utils/reflectionMemoryFilter';
 import { esc, heading, table, list, blockquote, paragraph, RichBlock } from '../utils/richMessage';
-import { sendStructuredBlocks } from '../utils';
+import { sendMessage, sendStructuredBlocks } from '../utils';
 import { getBotGenderedText } from '../persona';
 import { continueConfirmedRuntime, cancelRuntimeContinuation, orchestrationMode, hasCompoundActionRequest } from '../orchestration/runtime/kernel';
 import { memoryConfirmationKey } from '../orchestration/runtime/confirmation';
@@ -416,13 +416,14 @@ export function registerMemoryCommands(bot: Bot<BotContext>) {
         await ctx.reply(message);
     });
 
-    // "Что ты знаешь обо мне?" — любой пользователь может спросить
+    // "Что ты знаешь обо мне?" — личные факты доступны только в личном чате
     bot.hears(
         /^(?:что\s+(?:ты\s+)?(?:знаешь|помнишь|помнила)\s+обо?\s+мне|расскажи\s+что\s+(?:ты\s+)?(?:знаешь|помнишь)(?:\s+обо?\s+мне)?|покажи\s+(?:мою\s+)?память|что\s+ты\s+обо\s+мне(?:\s+знаешь)?)\??$/i,
         async (ctx) => {
+            if (ctx.chat?.type !== 'private' || ctx.chat.id !== ctx.from?.id) return;
             await ctx.reply('Собираю всё, что помню о тебе...');
             const biography = await generateMemoryBiography(ctx);
-            await ctx.reply(biography);
+            await sendMessage(ctx, biography);
         }
     );
 

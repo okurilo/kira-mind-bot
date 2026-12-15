@@ -32,6 +32,7 @@ import { PREDEFINED_DOMAINS } from '../constants/domains';
 import { runAnalyzeConversationAgent } from '../agents/analyzeConversationAgent';
 import { runUpdateLongTermMemoryAgentDetailed } from '../agents/updateLongTermMemoryAgent';
 import { searchAllDomainsMemories } from '../utils/enhancedDomainMemory';
+import { catchupPermissionEpoch, MAX_CATCHUP_AGE_MS } from './telegramCatchup';
 import { getSetting, setSetting } from './botSettingsService';
 import { devLog, parseLLMJson } from '../utils';
 import { createChatCompletionForTask } from '../ai/chatCompletion';
@@ -78,8 +79,6 @@ const MIN_TEXT_LENGTH = 1;
 const CONTEXT_MAX_MESSAGES = 15;
 const REFLECTION_EPISODE_NAMESPACE = 'b0a1661e-f470-41f6-a7f8-65741db7f9c7';
 const REFLECTION_EPISODE_TAG = 'reflection-episode';
-/** Пауза между сообщениями, после которой считаем сессию завершённой */
-const SESSION_GAP_MS = 2 * 60 * 60 * 1000; // 2 часа
 /** Fix 6: EMA alpha для yield rate */
 const YIELD_ALPHA = 0.4;
 const DEFAULT_YIELD = 2.0;
@@ -89,6 +88,8 @@ const TRIAGE_COOLDOWN_MS = 2 * 60 * 1000; // 2 минуты
 // ── Типы ─────────────────────────────────────────────────────────────────────
 
 interface BufferedMessage {
+    prescreenRetried?: boolean;
+    catchupEpoch?: number;
     messageId?: number;
     /** Имя отправителя или "Я" для исходящих */
     senderName: string;
@@ -150,6 +151,16 @@ let hourWindowStart = Date.now();
 const chatAnalysesThisHour = new Map<string, number>();
 
 // Fix 5: Session metrics (сбрасываются при рестарте)
+// Only safe status text and timestamps. Provider errors can contain private payloads.
+let lastFailure: { at: Date; reason: string } | undefined;
+function recordFailure(error?: unknown): void {
+    const code = accountPolicyError(error)?.code;
+    const reason = code === 'background_quota_exhausted' ? 'исчерпан дневной лимит фоновых задач'
+        : code === 'consent_required' ? 'требуется согласие на обработку данных'
+        : code === 'autonomous_ai_disabled' ? 'в аккаунте выключены самостоятельные задачи'
+        : code ? 'ограничение аккаунта или задачи' : 'не удалось получить корректный ответ модели';
+    lastFailure = { at: new Date(), reason };
+}
 let prescreenTotal = 0;
 let prescreenPassed = 0;
 let savedThisSession = 0;
@@ -227,7 +238,7 @@ export async function queueMessage(
     date: Date,
     isOwn = false,
     messageId?: number,
-    options: { isForwarded?: boolean; forwardSource?: string } = {},
+    options: { isForwarded?: boolean; forwardSource?: string; catchupEpoch?: number } = {},
 ): Promise<void> {
     if (!await isBackgroundFeatureEnabled('reflection')) return;
     if (botChatIds.has(chatId)) return;
@@ -248,7 +259,7 @@ export async function queueMessage(
 
     if (!chatBuffers.has(chatId)) {
         chatBuffers.set(chatId, {
-            chatTitle: isOwn ? senderName : senderName, // будет перезаписан входящим
+            chatTitle: senderName,
             messages: [],
             lastAnalyzedAt: null,
             lastAnalyzedMessageAt: null,
@@ -262,7 +273,14 @@ export async function queueMessage(
     if (!buf.messages.length) buf.accountAiTaskId = backgroundAiTaskId('reflection', `${chatId}:${messageId ?? date.getTime()}`);
     // Имя чата берём от собеседника, не от себя
     if (!isOwn) buf.chatTitle = senderName;
-    buf.lastMessageAt = date;
+    if (messageId !== undefined) {
+        const duplicate = buf.messages.findIndex(m => m.messageId === messageId);
+        if (duplicate >= 0) {
+            if (options.catchupEpoch !== undefined || buf.messages[duplicate].catchupEpoch === undefined) return;
+            // A live update wins over its shorter recovered copy.
+            buf.messages.splice(duplicate, 1);
+        }
+    }
     buf.messages.push({
         senderName: isOwn ? (config.ownerName || 'Я') : senderName,
         text: trimmed,
@@ -271,10 +289,15 @@ export async function queueMessage(
         messageId,
         isForwarded: options.isForwarded,
         forwardSource: options.forwardSource,
+        catchupEpoch: options.catchupEpoch,
     });
 
+    // GramJS resolves the two peers independently. Preserve conversational order even within one second.
+    buf.messages.sort((a, b) => a.date.getTime() - b.date.getTime() || (a.messageId ?? 0) - (b.messageId ?? 0));
+    buf.lastMessageAt = buf.messages[buf.messages.length - 1].date;
+
     // Асинхронный LLM-triage жизненных событий (fire-and-forget, дебаунс 2 мин)
-    if (!isOwn && !options.isForwarded && date.getTime() >= Date.now() - BATCH_MAX_AGE_MS) scheduleAsyncTriage(chatId, senderName, trimmed);
+    if (options.catchupEpoch === undefined && !isOwn && !options.isForwarded && date.getTime() >= Date.now() - BATCH_MAX_AGE_MS) scheduleAsyncTriage(chatId, senderName, trimmed);
 
     if (buf.messages.length > MAX_BUFFER_SIZE) {
         buf.messages.splice(0, buf.messages.length - MAX_BUFFER_SIZE);
@@ -299,7 +322,7 @@ function scheduleAsyncTriage(chatId: string, senderName: string, text: string): 
  * Если да — помечает буфер как highPriority для немедленного анализа.
  */
 async function triageForHighPriority(chatId: string, senderName: string, text: string): Promise<void> {
-    if (!await isBackgroundFeatureEnabled('reflection')) return;
+    if (!await isBackgroundFeatureEnabled('daytimeReflection')) return;
     const buf = chatBuffers.get(chatId);
     if (!buf || buf.highPriority) return;
     const taskId = buf.accountAiTaskId!;
@@ -308,7 +331,7 @@ async function triageForHighPriority(chatId: string, senderName: string, text: s
         if (await withAccountAiTask({ id: taskId, background: true }, () => needsPriorityReflection(senderName, text))) {
             // Перепроверяем — буфер мог быть уже обработан пока шёл запрос
             const currentBuf = chatBuffers.get(chatId);
-            if (currentBuf === buf && currentBuf.accountAiTaskId === taskId && await isBackgroundFeatureEnabled('reflection')) {
+            if (currentBuf === buf && currentBuf.accountAiTaskId === taskId && await isBackgroundFeatureEnabled('daytimeReflection')) {
                 currentBuf.highPriority = true;
                 devLog('[reflection] AI triage: high-priority buffer');
             }
@@ -336,6 +359,7 @@ export function getReflectionStats(): {
     totalAnalyses: number;
     totalFactsSaved: number;
     lastActivityAt: Date | null;
+    lastFailure: typeof lastFailure;
 } {
     let totalMessages = 0;
     for (const buf of chatBuffers.values()) totalMessages += buf.messages.length;
@@ -350,6 +374,7 @@ export function getReflectionStats(): {
         totalAnalyses,
         totalFactsSaved,
         lastActivityAt,
+        lastFailure,
     };
 }
 
@@ -380,6 +405,12 @@ export async function processBuffers(bot: Bot<BotContext>): Promise<void> {
     for (const [chatId, buf] of entries) {
         if (!await isBackgroundFeatureEnabled('reflection')) break;
         if (analysesThisHour >= HOURLY_ANALYSIS_LIMIT) break;
+        if (buf.messages.some(m => m.catchupEpoch !== undefined)) {
+            const epoch = await catchupPermissionEpoch().catch(() => null);
+            buf.messages = buf.messages.filter(m => m.catchupEpoch === undefined ||
+                (m.catchupEpoch === epoch && m.date.getTime() > Date.now() - MAX_CATCHUP_AGE_MS));
+            buf.lastMessageAt = buf.messages[buf.messages.length - 1]?.date ?? null;
+        }
         if (!isBufferReady(buf)) continue;
 
         const chatUsed = chatAnalysesThisHour.get(chatId) ?? 0;
@@ -389,16 +420,17 @@ export async function processBuffers(bot: Bot<BotContext>): Promise<void> {
         }
 
         try {
-            await withAccountAiTask({ id: buf.accountAiTaskId!, background: true }, async () => {
+            const taskId = buf.accountAiTaskId!;
+            await withAccountAiTask({ id: taskId, background: true }, async () => {
                 // Reserve before draining: an exhausted background pool leaves
                 // the source batch and its receipt intact for the next poll.
                 const batch = [...buf.messages], criticalSignal = buf.highPriority;
                 buf.messages = []; buf.accountAiTaskId = undefined;
                 buf.lastAnalyzedAt = new Date(); buf.enqueuedAt = new Date(); buf.highPriority = false;
-                await analyzeBatch(bot, chatId, buf, batch, criticalSignal);
+                await analyzeBatch(bot, chatId, buf, batch, criticalSignal, taskId);
             });
         } catch (error) {
-            if (accountPolicyError(error)) break;
+            if (accountPolicyError(error)) { recordFailure(error); break; }
             throw error;
         }
     }
@@ -422,12 +454,8 @@ function isBufferReady(buf: ChatBuffer): boolean {
     // Fix 3: Немедленный анализ при жизненно важном событии
     if (buf.highPriority) return true;
 
-    // Let a short multi-turn agreement settle before evaluating it. The global
-    // hourly batch budget also covers prescreens that find no durable facts.
-    if (buf.messages.length >= 2 && buf.lastMessageAt && now - buf.lastMessageAt.getTime() >= AGREEMENT_QUIET_MS) return true;
-
-    // Fix 2: Конец разговорной сессии — пауза > 2 часов после последнего сообщения
-    if (buf.lastMessageAt && now - buf.lastMessageAt.getTime() >= SESSION_GAP_MS) return true;
+    // A single request or promise may be time-sensitive. Keep the same hourly budget.
+    if (buf.lastMessageAt && now - buf.lastMessageAt.getTime() >= AGREEMENT_QUIET_MS) return true;
 
     const hasEnoughMessages = buf.messages.length >= BATCH_MIN_MESSAGES;
     const refTime = buf.lastAnalyzedAt?.getTime() ?? buf.enqueuedAt.getTime();
@@ -473,22 +501,35 @@ interface PrescreenResult {
     reminderReview?: TelegramReminderReview;
 }
 
-async function prescreen(chatId: string, chatTitle: string, messages: BufferedMessage[], context: BufferedMessage[]): Promise<PrescreenResult> {
+async function prescreen(chatId: string, chatTitle: string, messages: BufferedMessage[], context: BufferedMessage[], allowed: () => Promise<boolean>): Promise<PrescreenResult | null> {
     try {
-        const pending = await telegramReminderProposals.context(chatId).catch(() => []);
-        if (!await isBackgroundFeatureEnabled('reflection')) return { useful: false, emotion: 'neutral' };
+        const [assistant, proposals] = await Promise.all([
+            isBackgroundFeatureEnabled('personalAssistant'), isBackgroundFeatureEnabled('reminderProposals'),
+        ]);
+        const pending = proposals ? await telegramReminderProposals.context(chatId).catch(() => []) : [];
+        if (!await isBackgroundFeatureEnabled('reflection') || !await allowed()) return null;
         const resp = await createChatCompletionForTask('lightweightText', {
-            messages: reflectionPrescreenMessages({ now: new Date(), timeZone: USER_TIMEZONE, messages, context, pending }, chatTitle, config.ownerName || 'владелец'),
+            messages: reflectionPrescreenMessages({ now: new Date(), timeZone: USER_TIMEZONE, messages, context, pending }, chatTitle, config.ownerName || 'владелец', { assistant, proposals }),
             temperature: 0,
             max_completion_tokens: 1200,
         });
         const text = resp.choices[0]?.message?.content?.trim() || '';
         const data = parseLLMJson<{ useful?: boolean; emotion?: string; reminderReview?: unknown }>(text);
+        if (typeof data?.useful !== 'boolean') { recordFailure(); return null; }
         const emotion = (data?.emotion as EmotionTag) || 'neutral';
-        return { useful: data?.useful === true, emotion, reminderReview: normalizeReminderReview(data?.reminderReview,
-            [...context.slice(-15), ...messages.slice(-PRESCREEN_MAX_MESSAGES)], new Set(messages.slice(-PRESCREEN_MAX_MESSAGES).map(m => m.messageId!)), Date.now()) };
-    } catch {
-        return { useful: false, emotion: 'neutral' };
+        if (!assistant && !proposals) return { useful: data.useful, emotion };
+        const fresh = messages.slice(-PRESCREEN_MAX_MESSAGES);
+        const review = normalizeReminderReview(data.reminderReview, [...context.slice(-15), ...fresh],
+            new Set(fresh.map(m => m.messageId!)), Date.now());
+        if (!assistant) delete review.opinion;
+        if (!proposals) {
+            review.candidates = [];
+            review.invalidated = [];
+        }
+        return { useful: data.useful, emotion, reminderReview: review };
+    } catch (error) {
+        recordFailure(error);
+        return null;
     }
 }
 
@@ -542,7 +583,7 @@ function splitIntoSessions(messages: BufferedMessage[], sessionGapMs = 60 * 60 *
  * Результат кешируется в памяти и персистируется в БД.
  * Пример: "work/коллега", "personal/друг", "family/брат"
  */
-async function classifyChat(chatId: string, chatTitle: string, messages: BufferedMessage[]): Promise<string> {
+async function classifyChat(chatId: string, chatTitle: string, messages: BufferedMessage[], allowed: () => Promise<boolean>): Promise<string | null> {
     // Используем кеш
     if (chatDomainMap.has(chatId)) return chatDomainMap.get(chatId)!;
 
@@ -563,6 +604,7 @@ async function classifyChat(chatId: string, chatTitle: string, messages: Buffere
     const prompt = `Чат с "${chatTitle}". Примеры сообщений:\n${snippet}\n\nОпредели домен (work/personal/family/health/finance/general) и тип отношений (коллега/друг/партнёр/родственник/знакомый/другое).\nJSON: {"domain": "...", "relationship": "..."}`;
 
     try {
+        if (!await allowed()) return null;
         const resp = await createChatCompletionForTask('lightweightText', {
             messages: [
                 { role: 'system', content: 'Отвечай только валидным JSON.' },
@@ -576,11 +618,13 @@ async function classifyChat(chatId: string, chatTitle: string, messages: Buffere
         const domain = data?.domain || 'general';
         const relationship = data?.relationship || 'другое';
         const result = `${domain}/${relationship}`;
+        if (!await allowed()) return null;
         chatDomainMap.set(chatId, result);
         await setSetting(`${CHAT_DOMAIN_KEY_PREFIX}${chatId}`, result);
         devLog(`[reflection] Chat "${chatTitle}" classified as: ${result}`);
         return result;
     } catch {
+        if (!await allowed()) return null;
         const fallback = 'general/другое';
         chatDomainMap.set(chatId, fallback);
         return fallback;
@@ -793,6 +837,7 @@ async function analyzeBatch(
     buf: ChatBuffer,
     allMessages: BufferedMessage[],
     criticalSignal: boolean,
+    taskId: string,
 ): Promise<void> {
     try {
         // ── Шаг 1: Фильтрация уже проанализированных ────────────────────────
@@ -812,11 +857,36 @@ async function analyzeBatch(
         // анализируем только самую последнюю завершённую сессию.
         const sessions = splitIntoSessions(newMessages);
         const sessionToAnalyze = sessions[sessions.length - 1];
+        // A model reply can arrive after consent changed. Discard its mixed
+        // conclusions and let live messages be reviewed without recovered text.
+        const recovered = sessionToAnalyze.filter(m => m.catchupEpoch !== undefined);
+        let revoked = false;
+        const stillAllowed = async (requeueLive = true): Promise<boolean> => {
+            if (!recovered.length) return true;
+            const epoch = revoked ? null : await catchupPermissionEpoch().catch(() => null);
+            if (recovered.every(m => m.catchupEpoch === epoch && m.date.getTime() > Date.now() - MAX_CATCHUP_AGE_MS)) return true;
+            revoked = true;
+            if (requeueLive) {
+                const live = newMessages.filter(m => m.catchupEpoch === undefined &&
+                    (m.messageId === undefined || !buf.messages.some(other => other.messageId === m.messageId)));
+                if (live.length) {
+                    buf.messages = [...live, ...buf.messages].sort((a, b) =>
+                        a.date.getTime() - b.date.getTime() || (a.messageId ?? 0) - (b.messageId ?? 0)).slice(-MAX_BUFFER_SIZE);
+                    buf.lastMessageAt = buf.messages[buf.messages.length - 1].date;
+                    buf.accountAiTaskId ??= taskId;
+                    buf.highPriority ||= criticalSignal;
+                }
+            }
+            return false;
+        };
+        const allowed = () => stillAllowed(false);
+        // A reminder about one message cannot suppress a different urgent incoming event.
+        const attemptedSources = new Set<number>();
         const emitDaytimeReflection = async (): Promise<void> => {
             const currentMessageIds = sessionToAnalyze
                 .filter(message => !message.isOwn)
                 .map(message => message.messageId)
-                .filter((id): id is number => Number.isInteger(id));
+                .filter((id): id is number => id !== undefined && Number.isInteger(id) && !attemptedSources.has(id));
             if (currentMessageIds.length === 0) return;
             await sendDaytimeReflection(bot, { chatId, currentMessageIds }).catch(error => {
                 console.error(`[daytime-reflection] failed for "${buf.chatTitle}":`, error);
@@ -831,12 +901,39 @@ async function analyzeBatch(
         analysesThisHour++;
         chatAnalysesThisHour.set(chatId, (chatAnalysesThisHour.get(chatId) ?? 0) + 1);
         const contextMessages = getContextMessages(chatId, sessionToAnalyze[0].date);
-        const { useful, emotion, reminderReview } = await prescreen(chatId, buf.chatTitle, sessionToAnalyze, contextMessages);
-        if (reminderReview) {
-            await telegramReminderProposals.applyReview(bot, chatId, buf.chatTitle,
-                Math.max(...sessionToAnalyze.map(m => m.messageId ?? 0)), reminderReview)
-                .catch(() => console.warn('[telegram-reminders] Proposal review unavailable'));
+        const result = await prescreen(chatId, buf.chatTitle, sessionToAnalyze, contextMessages, allowed);
+        if (!await stillAllowed()) return;
+        if (!result) {
+            // Retry only before any delivery or memory effects. New messages (including
+            // cancellations) arriving during inference must join the next review.
+            const retry = sessionToAnalyze.filter(m => !m.prescreenRetried);
+            if (retry.length) {
+                for (const message of retry) message.prescreenRetried = true;
+                buf.messages = [...retry, ...buf.messages].slice(-MAX_BUFFER_SIZE);
+                buf.accountAiTaskId ??= taskId;
+                buf.highPriority ||= criticalSignal;
+            }
+            return;
         }
+        const { useful, emotion, reminderReview } = result;
+        // Успешный разбор виден в /reflection даже без записи в память.
+        lastFailure = undefined;
+        totalAnalyses++;
+        lastActivityAt = new Date();
+        await Promise.all([
+            setSetting(STATS_TOTAL_ANALYSES_KEY, String(totalAnalyses)),
+            setSetting(STATS_LAST_ACTIVITY_KEY, String(lastActivityAt.getTime())),
+        ]).catch(() => { /* ignore */ });
+
+        if (reminderReview) {
+            if (!await stillAllowed()) return;
+            await telegramReminderProposals.applyReview(bot, chatId, buf.chatTitle,
+                Math.max(...sessionToAnalyze.map(m => m.messageId ?? 0)), reminderReview, allowed, attemptedSources)
+                .catch(() => { console.warn('[telegram-reminders] Proposal review unavailable'); return false; });
+        }
+        if (!await stillAllowed()) return;
+        if (criticalSignal) await emitDaytimeReflection();
+        if (!await stillAllowed()) return;
         if (!useful) {
             devLog(`[reflection] Pre-screen: not useful — "${buf.chatTitle}"`);
             // Помечаем как проанализированные, чтобы не проверять повторно
@@ -844,7 +941,6 @@ async function analyzeBatch(
             await saveLastAnalyzedMessageAt(chatId, lastMsgDate);
             buf.lastAnalyzedMessageAt = lastMsgDate;
             await updateYieldRate(chatId, 0);
-            if (criticalSignal) await emitDaytimeReflection();
             return;
         }
 
@@ -853,7 +949,8 @@ async function analyzeBatch(
 
         // ── Шаг 3: Формируем текст переписки с контекстом и доменом ────────
         const ctx = makeFakeCtx();
-        const chatDomain = await classifyChat(chatId, buf.chatTitle, sessionToAnalyze);
+        const chatDomain = await classifyChat(chatId, buf.chatTitle, sessionToAnalyze, allowed);
+        if (!await stillAllowed() || chatDomain === null) return;
 
         let convText = `[домен чата: ${chatDomain}]\n`;
 
@@ -900,6 +997,7 @@ async function analyzeBatch(
         const startDate = sessionToAnalyze[0].date;
         const endDate = sessionToAnalyze[sessionToAnalyze.length - 1].date;
         // ── Шаг 4: Извлечение фактов ─────────────────────────────────────────
+        if (!await stillAllowed()) return;
         const facts = await runAnalyzeConversationAgent(
             [
                 '[контекст переписки — использовать только для разрешения референтов, не извлекать факты из него]',
@@ -916,6 +1014,7 @@ async function analyzeBatch(
             undefined,
             { mode: 'reflection' }
         );
+        if (!await stillAllowed()) return;
         const eligible = filterReflectionFacts(facts, buf.chatTitle);
         if (facts.length !== eligible.length) {
             devLog(`[reflection] Quality filter kept ${eligible.length}/${facts.length} facts from "${buf.chatTitle}"`);
@@ -925,18 +1024,10 @@ async function analyzeBatch(
         const lastMsgDate = newMessages[newMessages.length - 1].date;
         await saveLastAnalyzedMessageAt(chatId, lastMsgDate);
         buf.lastAnalyzedMessageAt = lastMsgDate;
-        if (criticalSignal) await emitDaytimeReflection();
-
-        // Fix 5: Обновляем кумулятивную статистику
-        totalAnalyses++;
-        lastActivityAt = new Date();
-        await Promise.all([
-            setSetting(STATS_TOTAL_ANALYSES_KEY, String(totalAnalyses)),
-            setSetting(STATS_LAST_ACTIVITY_KEY, String(lastActivityAt.getTime())),
-        ]).catch(() => { /* ignore */ });
 
         // Сам эпизод — нейтральная evidence-цепочка чата и сохраняется даже,
         // когда ни один атомарный факт нельзя безопасно приписать человеку.
+        if (!await stillAllowed(false)) return;
         const episode = await saveReflectionEpisode({
             chatId,
             chatTitle: buf.chatTitle,
@@ -957,6 +1048,7 @@ async function analyzeBatch(
         // ── Шаг 5: Сохранение ────────────────────────────────────────────────
         devLog(`[reflection] Saving ${eligible.length} facts from "${buf.chatTitle}"`);
         const chatNumericId = Number(chatId);
+        if (!await stillAllowed(false)) return;
         const update = await runUpdateLongTermMemoryAgentDetailed(
             ctx,
             eligible.map(fact => ({

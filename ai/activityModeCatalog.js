@@ -8,7 +8,7 @@ function parseActivityMode(value) {
 }
 function activityPreferences(mode) {
   if (!parseActivityMode(mode) || mode === 'custom') throw Error('Выберите готовый режим активности.');
-  const selected = modes[mode].features === 'all' ? keys : modes[mode].features;
+  const selected = modes[mode].features === 'all' ? keys.filter(key => !modes[mode].exclude?.includes(key)) : modes[mode].features;
   return Object.fromEntries(keys.map(key => [key, selected.includes(key)]));
 }
 function inferActivityMode(preferences) {

@@ -18,7 +18,7 @@ test('activity catalog describes real complete presets with valid dependencies a
         }
     }
     assert.ok(Object.values(activityPreferences('on_demand')).every(value => !value));
-    assert.ok(Object.values(activityPreferences('maximum')).every(Boolean));
+    assert.deepEqual(BACKGROUND_FEATURE_KEYS.filter(key => !activityPreferences('maximum')[key]).sort(), ['telegramCatchup', 'telegramTopics']);
     assert.equal(activityPreferences('memory').telegramReading, false);
     assert.equal(activityPreferences('memory').kiraLife, false);
     assert.equal(activityPreferences('proactive').personalChatMemory, false);

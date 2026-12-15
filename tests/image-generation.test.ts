@@ -150,5 +150,85 @@ test('runtime requires a reference for character scenes and transports generated
   await deleteReference(directory);
   await assert.rejects(service.generateOpenAiImage('The same character without a personal reference', true), service.CharacterReferenceRequiredError);
   assert.equal(calls, 1);
+  const fullBody = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
+  const requests: RequestInit[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    requests.push(init!);
+    return new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
+  }) as typeof fetch;
+  await saveReference(directory, fullBody, 'full');
+  await service.generateOpenAiImage('The character in the park', true);
+  const single = requests[0].body as FormData;
+  assert.deepEqual(Buffer.from(await (single.get('image') as Blob).arrayBuffer()), fullBody);
+  await saveReference(directory, png);
+  await service.generateOpenAiImage('The character walking', true);
+  const pair = requests[1].body as FormData;
+  assert.match(String(pair.get('prompt')), /same character.*waist-up.*full-length/);
+  assert.deepEqual(await Promise.all(pair.getAll('image[]').map(async photo => Buffer.from(await (photo as Blob).arrayBuffer()))), [png, fullBody]);
+  await service.generateOpenAiImage('Forest', false);
+  assert.equal(JSON.parse(requests[2].body as string).prompt, 'Forest');
+  assert.equal(requests.length, 3);
   assert.equal(generatedImageInput({ generatedImageUrl: 'https://maps.invalid/static' }), 'https://maps.invalid/static');
+});
+
+test('admin can manage two private photos independently and never mixes a custom body with the default face', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'assistant-photos-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const app = require('../admin-panel/node_modules/express')();
+  require('../admin-panel/imageGeneration').registerImageGenerationRoutes(app, {
+    requireAuth: (req: any, res: any, next: () => void) => req.headers.authorization === 'fixture' ? next() : res.sendStatus(401),
+    getEnvironment: () => ({ KIRA_RUNTIME_DATA_DIR: directory }),
+    characterName: () => 'Кира', readEnvFile: () => ({}), ensureBotSettingsTable: async () => {},
+    createDbPool: () => ({ query: async () => ({ rows: [] }), end: async () => {} }),
+  });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/api/image-generation`;
+  const api = (suffix: string, method = 'GET', body?: Buffer) => fetch(base + suffix, {
+    method, headers: { authorization: 'fixture', 'content-type': 'application/octet-stream' },
+    body: body && new Uint8Array(body),
+  });
+  const full = '/reference?slot=full';
+  const waist = '/reference';
+  const other = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
+  assert.equal((await fetch(base + full)).status, 401);
+  assert.equal((await api('/reference?slot=../invalid', 'POST', png)).status, 400);
+  assert.equal((await api(full, 'POST', other)).status, 200);
+  assert.equal((await api(waist)).status, 404);
+  assert.equal((await api(waist, 'POST', png)).status, 200);
+  assert.equal((await api(full, 'POST', Buffer.from('invalid'))).status, 400);
+  const state = await (await api('')).json() as any;
+  assert.equal(state.fullBody.source, 'custom');
+  assert.equal(state.reference.source, 'custom');
+  assert.notEqual(state.reference.sha256, state.fullBody.sha256);
+  const preview = await api(full);
+  assert.equal(preview.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()), other);
+  const corrupt = async (name: string) => fs.writeFile(path.join(directory, 'image-generation', name), 'broken');
+  await corrupt('character-reference.image');
+  const badWaist = await (await api('')).json() as any;
+  assert.equal(badWaist.reference.unavailable, true);
+  assert.equal(badWaist.fullBody.present, true);
+  assert.equal((await api(waist)).status, 500);
+  assert.deepEqual(Buffer.from(await (await api(full)).arrayBuffer()), other);
+  assert.equal((await api(waist, 'POST', png)).status, 200);
+  await corrupt('character-full.image');
+  const badFull = await (await api('')).json() as any;
+  assert.equal(badFull.fullBody.unavailable, true);
+  assert.equal(badFull.reference.present, true);
+  assert.equal((await api(full)).status, 500);
+  assert.deepEqual(Buffer.from(await (await api(waist)).arrayBuffer()), png);
+  assert.equal((await api(waist, 'DELETE')).status, 200);
+  assert.equal((await api(waist)).status, 404, 'a broken custom body cannot enable the standard face');
+  assert.equal((await api(full, 'DELETE')).status, 200);
+  assert.equal(((await (await api('')).json()) as any).reference.source, 'default');
+  assert.equal((await api(waist, 'POST', png)).status, 200);
+  assert.equal((await api(full, 'POST', png)).status, 200);
+  assert.deepEqual(Buffer.from(await (await api(full)).arrayBuffer()), png);
+  assert.equal((await api(full, 'DELETE')).status, 200);
+  assert.equal((await api(full)).status, 404);
+  assert.deepEqual(Buffer.from(await (await api(waist)).arrayBuffer()), png);
+  assert.equal((await api(waist, 'DELETE')).status, 200);
+  assert.equal(((await (await api('')).json()) as any).reference.source, 'default');
 });

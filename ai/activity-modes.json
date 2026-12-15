@@ -16,16 +16,17 @@
   "proactive": {
     "title": "Помогает заранее",
     "description": "Добавляет полезные подсказки, обзоры и выполнение сохранённых задач по расписанию.",
-    "benefits": ["Всё из режима «Помнит важное»", "Подсказки из памяти, утренний дайджест и сохранённые регулярные задачи", "После подключения Telegram — обзоры переписок и предложения напоминаний с вашим подтверждением"],
+    "benefits": ["Всё из режима «Помнит важное»", "Подсказки из памяти, утренний дайджест и сохранённые регулярные задачи", "Обзор просроченных дел. После подключения Telegram — советы личного ассистента, сводки и предложения напомнить"],
     "costNote": "Фоновые AI-вызовы зависят от сообщений, расписания и выбранных моделей.",
-    "features": ["deferredFacts", "memoryConsolidation", "dialogueDeepReview", "memoryInsight", "recurringTasks", "morningDigest", "morningDigestAi", "telegramReading", "reflection", "daytimeReflection", "inboxGuardian", "dmReport", "chatGroupTracking", "chatPromptWatchers"]
+    "features": ["deferredFacts", "memoryConsolidation", "dialogueDeepReview", "memoryInsight", "recurringTasks", "morningDigest", "morningDigestAi", "telegramReading", "reflection", "daytimeReflection", "personalAssistant", "reminderProposals", "overdueReminders", "inboxGuardian", "dmReport", "chatGroupTracking", "chatPromptWatchers"]
   },
   "maximum": {
     "title": "Максимальный",
-    "description": "Весь доступный фон: память, переписки, полезная инициатива и жизнь персонажа.",
+    "description": "Память, переписки, полезная инициатива и жизнь персонажа. Восстановление после перерыва и темы форумов включаются отдельно.",
     "benefits": ["Всё из режима «Помогает заранее»", "Изучение истории личных переписок после подключения Telegram", "Бот пишет первым, развивает характер и свою историю, проверяет внешние события"],
     "costNote": "Самый широкий набор фоновых AI-функций. Расход зависит от моделей и объёма работы; это не денежный лимит.",
-    "features": "all"
+    "features": "all",
+    "exclude": ["telegramCatchup", "telegramTopics"]
   },
   "custom": {
     "title": "Настроить под себя",

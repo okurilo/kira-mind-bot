@@ -115,7 +115,7 @@ test(`${channel}: ${scenario} reads private/group history and delivers one final
         },
         getDialogs: async ({ limit }: { limit: number }) => {
             const regular = [{ id: 81061, title: 'Мирон Учебный', isUser: true, entity: {}, message: { id: 5, date: at } }];
-            const group = { id: -10081062, title: 'Учебная\u00a0группа', isGroup: true, entity: {}, message: { id: 4, date: at } };
+            const group = { id: -10081062, title: 'Учебная\u00a0группа', isGroup: true, entity: { participantsCount: 12 }, message: { id: 4, date: at } };
             const decoys = namedRequest ? Array.from({ length: 425 }, (_, index) => ({
                 id: 82000 + index, title: `Учебный диалог ${index}`, isUser: true, entity: {}, message: { id: 5, date: at },
             })) : [];

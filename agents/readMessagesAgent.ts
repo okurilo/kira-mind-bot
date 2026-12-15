@@ -3,9 +3,9 @@ import { NewMessage, Raw } from "telegram/events";
 import { MessageHistory } from "../types";
 import { BotContext } from "../types";
 import { MessageClassification, ProcessingResult } from "../orchestrator";
-import { initTelegramClient, preloadContactsList, searchGroupByTitle } from "../services/telegram";
+import { initTelegramClient, isCurrentTelegramClient, preloadContactsList, searchGroupByTitle } from "../services/telegram";
 import { MessageStore, StoredMessage } from "../stores/MessageStore";
-import { devLog, isLikelyBot, notifyUser } from "../utils";
+import { devLog, notifyUser } from "../utils";
 import { MessageTracker } from "../MessageTracker";
 import { ContactsStore } from "../stores/ContactsStore";
 import {
@@ -73,7 +73,12 @@ function getVoiceChatAnalysisInstruction(): string {
     ].join(' ');
 }
 
-let isListening: boolean = false;
+let listeningClient: TelegramClient | undefined;
+let lastPersonalEvent: number | undefined;
+export function lastPersonalEventAt(): Date | undefined {
+    return lastPersonalEvent === undefined ? undefined : new Date(lastPersonalEvent);
+}
+let cleanupTimer: NodeJS.Timeout | undefined;
 
 interface TelegramSenderLike {
     firstName?: string;
@@ -97,6 +102,7 @@ interface TelegramMessageLike {
         replyToMsgId?: number;
     };
     getSender?: () => Promise<unknown>;
+    getChat?: () => Promise<unknown>;
 }
 
 const MAX_PENDING_INCOMING_TELEGRAM_JOBS_PER_CHAT = 20;
@@ -177,6 +183,13 @@ function buildIncomingPlaceholderMessage(message: TelegramMessageLike, senderId:
     );
 }
 
+// Telegram service notifications (including login codes) can arrive as ordinary private messages.
+const TELEGRAM_NOTIFICATIONS_ID = 777000;
+
+function isPersonalPeer(peer: unknown, chatId: number): boolean {
+    return peer instanceof Api.User && Number(peer.id) === chatId && !peer.self && !peer.deleted;
+}
+
 function describeTelegramSender(sender: unknown): {
     senderName: string;
     senderUsername?: string;
@@ -192,7 +205,7 @@ function describeTelegramSender(sender: unknown): {
     return {
         senderName,
         senderUsername: senderUsername || undefined,
-        isBot: Boolean(typedSender?.bot || (senderUsername && isLikelyBot(senderUsername))),
+        isBot: Boolean(typedSender?.bot),
     };
 }
 
@@ -341,12 +354,11 @@ function handleIncomingMessageEvent(event: { message?: TelegramMessageLike; isPr
 
         const chatId = getTelegramMessageChatId(message);
         const senderId = getTelegramMessageSenderId(message);
-        if (chatId === undefined || senderId === undefined) {
+        if (!event.isPrivate || !chatId || chatId <= 0 || chatId !== senderId) {
             return;
         }
 
-        if (senderId.toString() === String(config.allowedUserId)) {
-            devLog(`Пропускаем сообщение из "Избранного" (self-chat): ${getTelegramMessageText(message) || "[Медиа]"}`);
+        if (senderId === TELEGRAM_NOTIFICATIONS_ID || senderId === config.allowedUserId) {
             return;
         }
 
@@ -381,9 +393,11 @@ async function processIncomingTelegramMessage(job: IncomingTelegramQueueJob<Tele
     let senderName = "Неизвестный пользователь";
     let senderUsername: string | undefined;
     let isBot = false;
+    let verifiedPeer = false;
 
     try {
         const sender = await message.getSender?.();
+        verifiedPeer = isPersonalPeer(sender, chatId);
         const described = describeTelegramSender(sender);
         senderName = described.senderName;
         senderUsername = described.senderUsername;
@@ -392,13 +406,13 @@ async function processIncomingTelegramMessage(job: IncomingTelegramQueueJob<Tele
         console.error("Не удалось получить информацию об отправителе:", error);
     }
 
-    if (isBot) {
+    if (!verifiedPeer || isBot) {
         messageStore.removeMessage(String(chatId), message.id);
-        devLog(`Пропускаем сообщение от бота: ${senderName}`);
-        markChatAsBot(String(chatId));
+        if (isBot) markChatAsBot(String(chatId));
         return;
     }
 
+    lastPersonalEvent = Date.now();
     const storedMessage = buildIncomingStoredMessage(
         message,
         senderId,
@@ -415,8 +429,6 @@ async function processIncomingTelegramMessage(job: IncomingTelegramQueueJob<Tele
             forwardSource: storedMessage.forwardSource,
         });
     }
-
-    devLog(`Новое сообщение от ${senderName}: ${storedMessage.text}`);
 
     const messageTracker = MessageTracker.getInstance();
     const contactIdNum = senderId;
@@ -560,7 +572,15 @@ async function handleOutgoingMessage(event: { message?: TelegramMessageLike; isP
         const text: string = message.message?.trim() || "";
         if (!text) return;
 
-        const chatId = message.chatId;
+        const chatId = getTelegramMessageChatId(message);
+        if (!chatId || chatId <= 0 || chatId === TELEGRAM_NOTIFICATIONS_ID || chatId === config.allowedUserId) return;
+        const peer = await message.getChat?.();
+        if (!isPersonalPeer(peer, chatId)) return;
+        const contact = describeTelegramSender(peer);
+        if (contact.isBot) {
+            markChatAsBot(String(chatId));
+            return;
+        }
         const date = new Date(message.date * 1000);
         const ownerName = config.ownerName || 'Я';
         const isForwarded = Boolean(message.fwdFrom);
@@ -581,12 +601,12 @@ async function handleOutgoingMessage(event: { message?: TelegramMessageLike; isP
 
         messageStore.addMessage(String(chatId), storedMessage);
 
-        await queueForReflection(String(chatId), ownerName, text, date, true, storedMessage.id, {
+        lastPersonalEvent = Date.now();
+        await queueForReflection(String(chatId), contact.senderName, text, date, true, storedMessage.id, {
             isForwarded,
             forwardSource,
         });
 
-        devLog(`[outgoing] Сохранено исходящее сообщение в чат ${chatId}: ${text.slice(0, 60)}`);
     } catch (e) {
         devLog('[outgoing] Ошибка обработки исходящего сообщения:', e);
     }
@@ -598,20 +618,20 @@ function handleReadHistoryUpdate(update: Api.UpdateReadHistoryInbox): void {
     messageStore.markReadThrough(String(chatId), Number(update.maxId));
 }
 
-async function subscribeToNewMessages(): Promise<void> {
+export function hasActivePersonalSubscription(): boolean {
+    return Boolean(listeningClient && isCurrentTelegramClient(listeningClient));
+}
+
+/** Retry failed startup and rebind after client replacement, independently of DM reports. */
+export async function subscribeToNewMessages(): Promise<void> {
+    if (!await isBackgroundFeatureEnabled('telegramReading')) return;
+    if (hasActivePersonalSubscription()) return;
     const telegramClient = await initTelegramClient({ preloadContacts: false });
-
-    if (!telegramClient) {
-        console.error("Не удалось инициализировать клиент Telegram");
-        return;
-    }
-
-    // Предзагружаем контакты
-    await preloadContactsList({ client: telegramClient });
+    if (!telegramClient || listeningClient === telegramClient) return;
 
     telegramClient.addEventHandler(
         (event) => {
-            if (event.isPrivate) {
+            if (listeningClient === telegramClient && event.isPrivate) {
                 handleIncomingMessageEvent(event);
             }
         },
@@ -622,8 +642,8 @@ async function subscribeToNewMessages(): Promise<void> {
     // Сохраняем в MessageStore (isOwn=true) и очередь рефлексии как "Я: text".
     telegramClient.addEventHandler(
         (event) => {
-            if (event.isPrivate) {
-                handleOutgoingMessage(event);
+            if (listeningClient === telegramClient && event.isPrivate) {
+                return handleOutgoingMessage(event);
             }
         },
         new NewMessage({ outgoing: true })
@@ -632,17 +652,18 @@ async function subscribeToNewMessages(): Promise<void> {
     // Telegram рассылает этот update другим сессиям, когда владелец читает
     // личный чат на телефоне/десктопе. Он является источником правды для DM-report.
     telegramClient.addEventHandler(
-        (update) => handleReadHistoryUpdate(update as Api.UpdateReadHistoryInbox),
+        (update) => { if (listeningClient === telegramClient) handleReadHistoryUpdate(update as Api.UpdateReadHistoryInbox); },
         new Raw({ types: [Api.UpdateReadHistoryInbox] })
     );
 
-    isListening = true;
+    listeningClient = telegramClient;
+    await preloadContactsList({ client: telegramClient });
     devLog("Телеграм-клиент успешно подключен и слушает новые сообщения");
 
     // Настраиваем периодическую очистку старых сообщений
-    setInterval(() => {
+    cleanupTimer ??= setInterval(() => {
         messageStore.cleanupOldMessages(7);
-    }, 24 * 60 * 60 * 1000); // Каждые 24 часа
+    }, 24 * 60 * 60 * 1000).unref(); // Каждые 24 часа
 
 }
 
@@ -1667,6 +1688,3 @@ export async function handleChatAnalysisPeriodCallback(
         processingChatAnalysisRequests.delete(processingKey);
     }
 }
-
-// Запускаем подписку на новые сообщения
-subscribeToNewMessages();

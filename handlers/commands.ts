@@ -13,12 +13,14 @@ import {
     resolveReminderCommandCode,
 } from "../utils/reminderCard";
 import { ReminderRegistry } from "../stores/ReminderRegistry";
-import { getMessagesSummary, getUnreadMessagesPreview, markAllMessagesAsRead, resetAllMessages } from "../agents/readMessagesAgent";
+import { lastPersonalEventAt, hasActivePersonalSubscription, getMessagesSummary, getUnreadMessagesPreview, markAllMessagesAsRead, resetAllMessages } from "../agents/readMessagesAgent";
 import { EnhancedSessionData } from "../services/dialogueSummarizer";
 import { sendMessage, sendStructuredBlocks } from "../utils";
 import { esc, heading, table, list, paragraph, footer, RichBlock, renderFallbackHtml } from "../utils/richMessage";
 import { addToHistory } from "../utils/history";
 import { registerMemoryCommands } from "./memoryCommands";
+import { registerTopicCommands } from "./topicCommands";
+import { resetAdviceFeedback } from "../services/telegramReminderProposals";
 import { registerChatGroupCommands } from "./chatGroupCommands";
 import { registerChatPromptWatchCommands } from "./chatPromptWatchCommands";
 import { registerHealthCommands } from "./healthCommands";
@@ -41,6 +43,7 @@ import { buildHelpOverviewBlocks, buildHelpTopicBlocks } from "../utils/helpMess
 import { sendRecurringTasksMenu } from "../services/recurringTaskService";
 import { getBotGenderedText } from "../persona";
 import { registerBudgetCommands } from "./budgetCommands";
+import { getBackgroundFeaturePreference, setBackgroundFeatureEnabled, isBackgroundFeatureEnabled } from "../services/backgroundFeatureService";
 import { isMaximumSavingsEnabled } from "../services/budgetModeService";
 import { config } from '../config';
 import { orchestrationMode } from '../orchestration/runtime/kernel';
@@ -56,6 +59,13 @@ function formatToggleState(enabled: boolean): string {
 }
 
 export function registerCommandHandlers(bot: Bot<BotContext>) {
+    // A command starts a new interaction, including commands handled before /chatgroups.
+    bot.on('message:text', async (ctx, next) => {
+        if (ctx.session.chatGroupState && ctx.message.text.trimStart().startsWith('/')) {
+            delete ctx.session.chatGroupState;
+        }
+        return next();
+    });
     bot.command('runtime', async ctx => {
         if (!isValidRuntimeOwnerId(config.allowedUserId) || ctx.from?.id !== config.allowedUserId || ctx.chat.type !== 'private') return;
         const run = ctx.session.agentRuntime;
@@ -72,6 +82,8 @@ export function registerCommandHandlers(bot: Bot<BotContext>) {
     registerMemoryCommands(bot);
     registerChatPromptWatchCommands(bot);
     registerChatGroupCommands(bot);
+    registerTopicCommands(bot);
+    bot.command('advice_reset', resetAdviceFeedback);
     registerHealthCommands(bot);
     bot.command("tasks", async (ctx) => {
         await sendRecurringTasksMenu(ctx);
@@ -526,90 +538,115 @@ bot.command("self_study", async (ctx) => {
 
 // ── Команда /reflection — режим рефлексии и накопления знаний ────────────────
 bot.command("reflection", async (ctx) => {
+    if (!isValidRuntimeOwnerId(config.allowedUserId) || ctx.from?.id !== config.allowedUserId || ctx.chat?.type !== 'private') return;
     const enabled = await isReflectionModeEnabled();
     const stats = getReflectionStats();
-    await ctx.reply(buildReflectionStatusMessage(enabled, stats, await isMaximumSavingsEnabled()), {
+    await ctx.reply(await buildReflectionStatusMessage(enabled, stats), {
         parse_mode: "Markdown",
-        reply_markup: buildReflectionKeyboard(enabled),
+        reply_markup: await buildReflectionKeyboard(enabled),
     });
 });
 
-// Callback: переключить режим рефлексии
-bot.callbackQuery("reflection_toggle", async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const current = await isReflectionModeEnabled();
-    const next = !current;
-    await setReflectionModeEnabled(next);
-    const stats = getReflectionStats();
-    await ctx.editMessageText(buildReflectionStatusMessage(next, stats, await isMaximumSavingsEnabled()), {
-        parse_mode: "Markdown",
-        reply_markup: buildReflectionKeyboard(next),
-    });
-});
-
-// Callback: обновить статистику без смены режима
-bot.callbackQuery("reflection_refresh", async (ctx) => {
-    await ctx.answerCallbackQuery("Обновлено");
+// Older toggle buttons do not encode intent. Refresh them without changing permissions.
+bot.callbackQuery(/^reflection_(refresh|toggle)$/, async ctx => {
+    if (!isValidRuntimeOwnerId(config.allowedUserId) || ctx.from?.id !== config.allowedUserId || ctx.chat?.type !== 'private') return;
+    await ctx.answerCallbackQuery(ctx.match[1] === 'toggle' ? 'Меню обновлено. Нажми нужный переключатель.' : 'Обновлено');
     const enabled = await isReflectionModeEnabled();
     const stats = getReflectionStats();
-    await ctx.editMessageText(buildReflectionStatusMessage(enabled, stats, await isMaximumSavingsEnabled()), {
+    await ctx.editMessageText(await buildReflectionStatusMessage(enabled, stats), {
         parse_mode: "Markdown",
-        reply_markup: buildReflectionKeyboard(enabled),
+        reply_markup: await buildReflectionKeyboard(enabled),
     });
 });
 
-function buildReflectionStatusMessage(
+const options = {
+    personalAssistant: 'Личный ассистент',
+    telegramCatchup: 'Разобрать пропущенное после перерыва',
+    reminderProposals: 'Предлагать напоминания',
+    daytimeReflection: 'Срочные события',
+    inboxGuardian: 'Вечерний обзор',
+    dmReport: 'Оповещения о непрочитанных',
+    overdueReminders: 'Обзор просроченных дел',
+} as const;
+type Option = keyof typeof options;
+
+// Explicit target state makes a double tap idempotent. Never enable a parent permission implicitly.
+bot.callbackQuery(/^reflection_set:([a-zA-Z]+):([01])$/, async ctx => {
+    if (!isValidRuntimeOwnerId(config.allowedUserId) || ctx.from?.id !== config.allowedUserId || ctx.chat?.type !== 'private') return;
+    const key = ctx.match[1] as Option | 'reflection';
+    if (key !== 'reflection' && !Object.prototype.hasOwnProperty.call(options, key)) return;
+    const value = ctx.match[2] === '1';
+    // A cached false can mean the database was unavailable. Confirm only a committed write.
+    try {
+        if (key === 'reflection') await setReflectionModeEnabled(value);
+        else await setBackgroundFeatureEnabled(key, value);
+    } catch {
+        await ctx.answerCallbackQuery({ text: 'Не удалось сохранить настройку. Повтори попытку.', show_alert: true });
+        return;
+    }
+    const enabled = await isReflectionModeEnabled();
+    await ctx.answerCallbackQuery(value && !await isBackgroundFeatureEnabled(key)
+        ? 'Сохранено. Проверь подключение Telegram, разбор переписок и режим экономии.' : 'Сохранено');
+    await ctx.editMessageText(await buildReflectionStatusMessage(enabled, getReflectionStats()), {
+        parse_mode: "Markdown",
+        reply_markup: await buildReflectionKeyboard(enabled),
+    }).catch(error => {
+        if (error?.error_code !== 400 || !/message is not modified/i.test(error?.description)) throw error;
+    });
+});
+
+async function buildReflectionStatusMessage(
     enabled: boolean,
     stats: ReturnType<typeof getReflectionStats>,
-    savingsEnabled = false,
-): string {
-    const statusIcon = enabled ? "🟢" : "⚫";
-    const statusText = savingsEnabled ? "приостановлен экономией бюджета (/budget)" : enabled ? "включён" : "выключен";
-
-    const prescreenRate = stats.prescreenTotal > 0
-        ? Math.round((stats.prescreenPassed / stats.prescreenTotal) * 100)
-        : 0;
-
-    const lastActivity = stats.lastActivityAt
-        ? stats.lastActivityAt.toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
-        : 'нет данных';
-
-    return (
-        `${statusIcon} *Режим рефлексии* — ${statusText}\n\n` +
-        `Я автоматически анализирую входящие сообщения в личных чатах и сохраняю важные факты в долговременную память.\n\n` +
-        `*Как работает:*\n` +
-        `• Сообщения накапливаются в буфере (от 5 штук или за 30 мин)\n` +
-        `• Дешёвый pre-screen отсеивает «мусор» — только содержательные переписки идут на анализ\n` +
-        `• Чаты классифицируются по домену (работа/личное/семья…) для точного сохранения\n` +
-        `• Лимит: до 6 полных анализов в час\n\n` +
-        `*Сейчас:*\n` +
-        `• Чатов в буфере: ${stats.totalChats}\n` +
-        `• Сообщений в очереди: ${stats.totalMessages}\n` +
-        `• Анализов за этот час: ${stats.analysesThisHour}/6\n\n` +
-        `*Сессия:*\n` +
-        `• Pre-screen: ${stats.prescreenPassed}/${stats.prescreenTotal} полезных (${prescreenRate}%)\n` +
-        `• Сохранено фактов за сессию: ${stats.savedThisSession}\n\n` +
-        `*Всего за всё время:*\n` +
-        `• Анализов: ${stats.totalAnalyses}\n` +
-        `• Фактов сохранено: ${stats.totalFactsSaved}\n` +
-        `• Последняя активность: ${lastActivity}`
-    );
+): Promise<string> {
+    const [reading, savings, advice, unread] = await Promise.all([
+        isBackgroundFeatureEnabled('telegramReading'), isMaximumSavingsEnabled(),
+        isBackgroundFeatureEnabled('personalAssistant'), isBackgroundFeatureEnabled('dmReport'),
+    ]);
+    const connected = reading && hasActivePersonalSubscription();
+    const status = !enabled ? "выключен" : savings ? "приостановлен экономией бюджета (/budget)"
+        : !reading ? "фоновое чтение выключено или Telegram не подключён"
+        : !connected ? "жду подключения Telegram" : "включён";
+    const formatDate = (date?: Date | null) => date?.toLocaleString('ru-RU', {
+        timeZone: USER_TIMEZONE, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+    }) ?? 'пока нет данных';
+    return [
+        `${enabled && connected && !savings ? '🟢' : '⚫'} *Анализ личных переписок* — ${status}`,
+        '',
+        'Разбор сохраняет важные факты из личных диалогов в память. Ассистент советует, что сделать по договорённостям. Срочные события касаются рисков и жёстких сроков.',
+        ...(process.env.KIRA_PUBLIC_ACCOUNT === 'true' && enabled && !await getBackgroundFeaturePreference('reminderProposals')
+            ? ['Предложения напомнить выключены. Если раньше они приходили вместе с разбором переписок, включи «Предлагать напоминания» отдельно.']
+            : []),
+        'Напоминания создаются только после подтверждения. Вечером проверяю незакрытые вопросы отдельно.',
+        '',
+        `• Подписка на личные сообщения — ${connected ? 'активна' : 'неактивна'}`,
+        `• Дневные советы — ${advice ? 'включены' : 'выключены или на паузе'}`,
+        `• Уведомления о непрочитанных — ${unread ? 'включены' : 'выключены или на паузе'}`,
+        'Отключение уведомлений о непрочитанных не останавливает анализ.',
+        'После перерыва можно разобрать до часа пропущенной личной переписки. При первом включении старые сообщения не загружаются.',
+        'Сводки групп — /chatgroups · Темы форумов — /topics',
+        'Сброс оценок советов — /advice\\_reset',
+        '✓ включено  ·  ○ выключено  ·  ⏸ на паузе',
+        '',
+        '*Разбор переписок*',
+        `• Последнее личное сообщение с запуска — ${formatDate(lastPersonalEventAt())}`,
+        `• Последний успешный разбор — ${formatDate(stats.lastActivityAt)}`,
+        ...(stats.lastFailure ? [`• Сбой разбора (${formatDate(stats.lastFailure.at)}) — ${stats.lastFailure.reason}`] : []),
+        `• Сообщений в очереди — ${stats.totalMessages}`,
+        `• Разборов за час — ${stats.analysesThisHour}/6`,
+        `• Всего разборов — ${stats.totalAnalyses}`,
+        `• Сохранено фактов — ${stats.totalFactsSaved}, за сессию — ${stats.savedThisSession}`,
+    ].join('\n');
 }
 
-function buildReflectionKeyboard(enabled: boolean): { inline_keyboard: any[][] } {
-    return {
-        inline_keyboard: [
-            [
-                {
-                    text: enabled ? "⏸ Выключить" : "▶️ Включить",
-                    callback_data: "reflection_toggle",
-                },
-                {
-                    text: "🔄 Обновить",
-                    callback_data: "reflection_refresh",
-                },
-            ],
-        ],
-    };
+async function buildReflectionKeyboard(enabled: boolean) {
+    const keyboard = new InlineKeyboard()
+        .text(enabled ? '✓ Разбор личных диалогов' : '○ Разбор личных диалогов', `reflection_set:reflection:${enabled ? 0 : 1}`).row();
+    for (const key of Object.keys(options) as Option[]) {
+        const saved = await getBackgroundFeaturePreference(key);
+        const icon = !saved ? '○' : await isBackgroundFeatureEnabled(key) ? '✓' : '⏸';
+        keyboard.text(`${icon} ${options[key]}`, `reflection_set:${key}:${saved ? 0 : 1}`).row();
+    }
+    return keyboard.text('🔄 Обновить', 'reflection_refresh');
 }
 }

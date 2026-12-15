@@ -3,12 +3,13 @@ import { Api } from 'telegram';
 import { FloodWaitError, RPCError } from 'telegram/errors';
 import bigInt from 'big-integer';
 import { initTelegramClient } from './telegram';
+import { telegramDialogScope, requiresNamedHistory, type TelegramDialogScope } from '../utils/telegramDialogScope';
 import { USER_TIMEZONE } from '../constants';
 import { getZonedDateTimeParts, zonedDateTimeToDate } from '../utils/time';
 import { getGramJsForwardSource } from '../utils/forwardedMessage';
 
 export interface ConversationRange { since: string; until: string }
-type ConversationItem = { chatId: string; title: string; chatType: string; latestAt: string; username?: string; historyRange?: ConversationRange };
+type ConversationItem = { scope: TelegramDialogScope; chatId: string; title: string; chatType: string; latestAt: string; username?: string; historyRange?: ConversationRange };
 interface ConversationCatalogue extends ConversationRange {
     timeZone: string;
     items: ConversationItem[];
@@ -16,6 +17,7 @@ interface ConversationCatalogue extends ConversationRange {
     complete: boolean;
     nextCursor?: string;
     scanLimitReached?: boolean;
+    excludedByScope?: number;
     resolvedChatId?: string;
     ambiguousTitle?: boolean;
 }
@@ -64,7 +66,7 @@ function rangeWithCursor(args: Record<string, unknown>, cursor?: Cursor): Conver
 function checkSignal(signal?: AbortSignal): void { if (signal?.aborted) throw Error('Чтение отменено'); }
 
 /** Pages retain Telegram order, including outgoing-only conversations. No mark-as-read calls. */
-export async function listTelegramConversations(args: Record<string, unknown>, signal?: AbortSignal, namedTarget?: string): Promise<ConversationCatalogue> {
+export async function listTelegramConversations(args: Record<string, unknown>, signal?: AbortSignal, namedTarget?: string, ownerTargets?: readonly string[]): Promise<ConversationCatalogue> {
     const cursor = decode(args.cursor, 'dialogs');
     const range = rangeWithCursor(args, cursor);
     const query = String(args.query ?? cursor?.query ?? '').trim().toLocaleLowerCase();
@@ -90,9 +92,13 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
     const exact = new Map<string, ConversationItem>();
     const search = normalizeTelegramChatTitle(query);
     const named = normalizeTelegramChatTitle(namedTarget ?? '');
+    // Direct callers supply their own query. The planner must additionally match a
+    // target from the owner's request, never just a guessed tool argument.
+    const namedScope = addressed && (ownerTargets ?? [query]).some(target => normalizeTelegramChatTitle(target) === search);
     const handle = /^@[a-z0-9_]+$/u.test(search) ? search.slice(1) : undefined;
     const since = Date.parse(range.since);
     let last: any; let reachedStart = false;
+    let excludedByScope = 0;
     for (const dialog of Array.from(dialogs).slice(offset, end)) {
         const d = dialog as any;
         last = d;
@@ -102,9 +108,14 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
             if (d.pinned) continue;
             reachedStart = true; break;
         }
-        const type = d.isUser ? 'private' : d.isGroup ? 'group' : d.isChannel ? 'channel' : 'unknown';
-        if (d.entity?.bot || type === 'unknown' || chatType === 'conversations' && type === 'channel' ||
-            !['all', 'conversations', type].includes(chatType)) continue;
+        const scope = telegramDialogScope(dialog);
+        if (scope === 'excluded') continue;
+        const type = scope === 'private' || scope === 'channel' ? scope : 'group';
+        if (!['all', 'conversations', type].includes(chatType)) continue;
+        if (!namedScope && requiresNamedHistory(scope)) {
+            excludedByScope++;
+            continue;
+        }
         const title = String(d.title || d.name || d.entity?.title || [d.entity?.firstName, d.entity?.lastName].filter(Boolean).join(' ') || 'Без названия').slice(0, 200);
         const username = d.entity?.username ? String(d.entity.username).slice(0, 100) : undefined;
         const normalizedTitle = normalizeTelegramChatTitle(title);
@@ -112,13 +123,15 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
         if (handle !== undefined) {
             if (handle !== normalizedUsername) continue;
         } else if (search && !`${normalizedTitle} ${normalizedUsername ?? ''}`.includes(search)) continue;
+        // A loose title match must not pull a forum or news feed into a summary.
+        if (requiresNamedHistory(scope) && !handle && normalizedTitle !== search && normalizedUsername !== search) continue;
         // A quiet chat can still be the requested peer. Only its messages are date-filtered.
         const endOfHistory = Math.min(date + 1000, Date.parse(range.until));
         const historyRange = addressed && args.since === undefined ? {
             since: new Date(endOfHistory - 30 * 86400000).toISOString(),
             until: new Date(endOfHistory).toISOString(),
         } : undefined;
-        const item = { ...(historyRange && { historyRange }), chatId: String(d.id), title, chatType: type, latestAt: new Date(date).toISOString(), ...(username ? { username } : {}) };
+        const item: ConversationItem = { scope, ...(historyRange && { historyRange }), chatId: String(d.id), title, chatType: type, latestAt: new Date(date).toISOString(), ...(username ? { username } : {}) };
         items.push(item);
         if (handle || (named && (normalizedTitle === named || normalizedUsername === named))) exact.set(item.chatId, item);
     }
@@ -137,7 +150,7 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
     const nextCursor = more && !scanLimitReached && last?.message?.id && last?.message?.date && last.id != null
         ? encode({ ...range, kind: 'dialogs', peer: String(last.id), messageId: last.message.id, date: last.message.date, offset: end, query, chatType }) : undefined;
     if (more && !scanLimitReached && !nextCursor) throw Error('Не удалось продолжить каталог');
-    return { ...range, timeZone: USER_TIMEZONE, items, cursor: typeof args.cursor === 'string' ? args.cursor : null, complete: !more, ...(nextCursor ? { nextCursor } : {}), ...(scanLimitReached ? { scanLimitReached } : {}) };
+    return { ...range, timeZone: USER_TIMEZONE, items, ...(excludedByScope ? { excludedByScope } : {}), cursor: typeof args.cursor === 'string' ? args.cursor : null, complete: !more, ...(nextCursor ? { nextCursor } : {}), ...(scanLimitReached ? { scanLimitReached } : {}) };
 }
 
 /** Bound an interactive turn even if GramJS is waiting for a connection or a retry. */
@@ -306,7 +319,7 @@ export async function readTelegramPrivateOverview(args: Record<string, unknown>,
             if (++scanned > CATALOG_LIMIT) { reason = 'catalogue_limit'; break; }
             if (latest && latest * 1000 < since) continue;
             const entity = dialog.entity;
-            if (!dialog.isUser || !(entity instanceof Api.User) || entity.bot || entity.self || dialog.id == null) continue;
+            if (!(entity instanceof Api.User) || telegramDialogScope(dialog) !== 'private' || dialog.id == null) continue;
             const chatId = String(dialog.id);
             if (found.has(chatId)) continue;
             found.add(chatId);
