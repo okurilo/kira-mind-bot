@@ -138,3 +138,23 @@ test('activity presets persist the complete selection atomically and actual runt
     await assert.rejects(updateUserSettings(parseSettingsPatch({ activityMode:'maximum' })),{code:'settings_unavailable'});
     assert.deepEqual([...f.rows],previous);assert.equal(await getBackgroundFeaturePreference('deferredFacts'),false);
 });
+
+test('legacy public reflection retains access without granting new proposals until an explicit choice', async t => {
+    environment(t, { KIRA_PUBLIC_ACCOUNT: 'true', TELEGRAM_REMINDER_PROPOSALS_ENABLED: 'true' });
+    const f = fixture(t);
+    Object.assign(process.env, { TELEGRAM_API_ID: '12345', TELEGRAM_API_HASH: 'synthetic-hash', TELEGRAM_SESSION_STRING: 'synthetic-session' });
+    f.rows.set('background:telegramReading', 'true');
+    f.rows.set('KiraMindBot:reflection_mode_enabled', 'true');
+    f.rows.set('background:dmReport', 'false');
+    const before = await readUserSettings();
+    assert.equal(before.features.find(item => item.key === 'reflection')!.effective, true);
+    assert.equal(before.features.find(item => item.key === 'reminderProposals')!.enabled, false);
+    assert.equal(f.writes(), 0);
+    const after = await updateUserSettings(parseSettingsPatch({ background: { reminderProposals: true } }));
+    assert.equal(after.features.find(item => item.key === 'reminderProposals')!.effective, true);
+    assert.deepEqual(after.features.filter(item => item.key !== 'reminderProposals'),
+        before.features.filter(item => item.key !== 'reminderProposals'));
+    assert.equal(f.rows.get('background:dmReport'), 'false');
+    assert.equal(f.rows.has('background:reflection'), false);
+    assert.equal(f.writes(), 1);
+});

@@ -10,13 +10,18 @@ async function readImageSettings(pool, vars) {
 }
 function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureBotSettingsTable, readEnvFile, characterName, getEnvironment = () => process.env }) {
   const runtimeDir = () => getEnvironment().KIRA_RUNTIME_DATA_DIR || path.join(__dirname, '..', 'data');
-  const currentReferences = async () => {
-    const dir = runtimeDir();
-    const full = await readReference(dir, null, 'full');
-    const waist = await readReference(dir, full ? null : defaultReferenceForName(characterName()));
-    return { full, waist };
+  // Keep the other slot manageable when a private file cannot be decoded.
+  // An unreadable full-body photo still suppresses the built-in face.
+  const unreadable = { unavailable: true, source: 'custom' };
+  const readSlot = (dir, slot) => readReference(dir, null, slot).catch(() => unreadable);
+  const waistPhoto = async (dir, full) => {
+    const waist = await readSlot(dir, 'waist');
+    if (waist || full) return waist;
+    return readReference(dir, defaultReferenceForName(characterName())).catch(() => ({ unavailable: true, source: 'default' }));
   };
-  const metadata = photo => ({ present: Boolean(photo), sha256: photo?.sha256, source: photo?.source });
+  const metadata = photo => photo?.unavailable
+    ? { present: false, unavailable: true, source: photo.source }
+    : { present: Boolean(photo), sha256: photo?.sha256, source: photo?.source };
   function selectSlot(req, res, next) {
     const slot = req.query.slot === undefined ? 'waist' : req.query.slot;
     if (slot !== 'waist' && slot !== 'full') return res.status(400).json({ error: 'Неизвестный вид фотографии' });
@@ -29,7 +34,9 @@ function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureB
       await ensureBotSettingsTable(pool);
       const vars = { ...getEnvironment(), ...readEnvFile() };
       const settings = await readImageSettings(pool, vars);
-      const { waist, full } = await currentReferences();
+      const dir = runtimeDir();
+      const full = await readSlot(dir, 'full');
+      const waist = await waistPhoto(dir, full);
       let configured = false;
       try { imageConnection(vars); configured = true; } catch {}
       res.set('Cache-Control', 'no-store').json({ settings, models: MODELS, sizes: SIZES, qualities: QUALITIES,
@@ -63,7 +70,10 @@ function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureB
   });
   app.get('/api/image-generation/reference', requireAuth, selectSlot, async (_req, res) => {
     try {
-      const reference = (await currentReferences())[res.locals.slot];
+      const dir = runtimeDir();
+      const full = await readSlot(dir, 'full');
+      const reference = res.locals.slot === 'full' ? full : await waistPhoto(dir, full);
+      if (reference?.unavailable) return res.status(500).json({ error: 'Не удалось прочитать референс' });
       if (!reference) return res.status(404).end();
       res.set({ 'Content-Type': reference.mime, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).send(reference.data);
     } catch { res.status(500).json({ error: 'Не удалось прочитать референс' }); }

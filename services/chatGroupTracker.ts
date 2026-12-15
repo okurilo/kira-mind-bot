@@ -155,7 +155,7 @@ export async function pollTrackedGroups(bot: Bot<BotContext>, now = Date.now()):
                 footer(`${esc(result.reason)} · По последним сообщениям (до ${HISTORY_LIMIT})`),
             ];
             nextDelivery = now + DELIVERY_INTERVAL_MS;
-            await sendStructured(bot.api as any, owner, blocks);
+            await sendStructured(bot.api as any, owner, blocks, { fallbackOnlyOnRejection: true });
             return;
         } catch {
             console.warn('[chatGroupTracker] Group review unavailable');

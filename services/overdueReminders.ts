@@ -18,19 +18,45 @@ import type { queueUiNotification } from './uiNotifications';
 const DAY = 24 * 60 * 60_000;
 const LIMIT = 3;
 
-// Reserve before transport. A restart after an ambiguous send must not replay the digest.
-async function reserve(owner: number, day: string, ids: string[]): Promise<string[]> {
+// Read current data first. Only a non-empty, deliverable batch consumes the day.
+// Keep other repository calls outside the transaction to avoid exhausting the tenant pool.
+async function prepareDigest(owner: number, now: Date, day: string, ids: string[]): Promise<string[]> {
     const key = scopedBotKey(`overdue-reminders:v1:${owner}`);
+    const row = await AppDataSource.getRepository(BotSettingEntity).findOneBy({ key });
+    const previous = row && JSON.parse(row.value);
+    if (previous?.day >= day) return [];
+    const start = (ids.indexOf(previous?.last) + 1) % ids.length;
+    const ordered = [...ids.slice(start), ...ids.slice(0, start)];
+    const registry = ReminderRegistry.getInstance();
+    const stillEligible = (r: Reminder) => {
+        const live = registry.get(r.id);
+        return live && eligibleForOverdueDigest(live, owner, now.getTime()) && +live.dueDate === +r.dueDate;
+    };
+    const candidates: Reminder[] = [];
+    for (let i = 0; i < ordered.length; i += LIMIT) {
+        const chunk = await Promise.all(ordered.slice(i, i + LIMIT).map(id => ReminderRepository.findById(id)));
+        for (const r of chunk) {
+            if (r && eligibleForOverdueDigest(r, owner, now.getTime())) candidates.push(r);
+        }
+        if (candidates.filter(stillEligible).length >= LIMIT) break;
+    }
+    if (!candidates.length || !await isBackgroundFeatureEnabled('overdueReminders')) return [];
+
     return AppDataSource.transaction(async manager => {
         await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
         const settings = manager.getRepository(BotSettingEntity);
-        const row = await settings.findOneBy({ key });
-        const previous = row && JSON.parse(row.value);
-        if (previous?.day >= day) return [];
-        const start = (ids.indexOf(previous?.last) + 1) % ids.length;
-        const batch = [...ids.slice(start), ...ids.slice(0, start)].slice(0, LIMIT);
-        await settings.upsert({ key, value: JSON.stringify({ day, last: batch[batch.length - 1] }) }, ['key']);
-        return batch;
+        const current = await settings.findOneBy({ key });
+        if (current?.value !== row?.value) return []; // A concurrent poll already advanced the cursor.
+        const batch = candidates.filter(stillEligible).slice(0, LIMIT);
+        if (!batch.length) return [];
+        const lines = batch.map(reminder => {
+            const due = reminder.dueDate.toLocaleDateString('ru-RU', { timeZone: USER_TIMEZONE, day: 'numeric', month: 'short' });
+            const text = (reminder.displayText || reminder.text).replace(/\s+/g, ' ').trim();
+            const chars = Array.from(text);
+            return `${due} · ${chars.length > 180 ? chars.slice(0, 179).join('') + '…' : text}`;
+        });
+        await settings.upsert({ key, value: JSON.stringify({ day, last: batch[batch.length - 1].id }) }, ['key']);
+        return lines;
     });
 }
 
@@ -51,21 +77,7 @@ export async function runOverdueReminderDigest(bot: Bot<BotContext>, notify: typ
         .filter(r => eligibleForOverdueDigest(r, owner, now.getTime()))
         .map(r => r.id);
     if (!ids.length) return false;
-    const batch = await reserve(owner, day, ids);
-    if (!batch.length) return false;
-
-    const current = await Promise.all(batch.map(id => ReminderRepository.findById(id)));
-    if (!await isBackgroundFeatureEnabled('overdueReminders')) return false;
-    const lines: string[] = [];
-    for (const reminder of current) {
-        if (!reminder || !eligibleForOverdueDigest(reminder, owner, now.getTime())) continue;
-        const live = registry.get(reminder.id);
-        if (!live || !eligibleForOverdueDigest(live, owner, now.getTime()) || +live.dueDate !== +reminder.dueDate) continue;
-        const due = reminder.dueDate.toLocaleDateString('ru-RU', { timeZone: USER_TIMEZONE, day: 'numeric', month: 'short' });
-        const text = (reminder.displayText || reminder.text).replace(/\s+/g, ' ').trim();
-        const chars = Array.from(text);
-        lines.push(`${due} · ${chars.length > 180 ? chars.slice(0, 179).join('') + '…' : text}`);
-    }
+    const lines = await prepareDigest(owner, now, day, ids);
     if (!lines.length) return false;
 
     const title = '⏳ Просроченные напоминания';
@@ -73,7 +85,7 @@ export async function runOverdueReminderDigest(bot: Bot<BotContext>, notify: typ
     const keyboard = new InlineKeyboard().text('Открыть личные напоминания', `reminder_chat_${owner}`);
     await sendStructured(bot.api as any, owner, [
         heading(title, 3), list(lines.map(esc)), paragraph(prompt),
-    ], { replyMarkup: keyboard });
+    ], { replyMarkup: keyboard, fallbackOnlyOnRejection: true });
     notify(owner, [title, ...lines, prompt].join('\n'), `overdue:${day}`);
     return true;
 }

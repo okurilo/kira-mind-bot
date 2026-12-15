@@ -181,7 +181,7 @@ export async function pollTopics(bot: Bot<BotContext>, now = Date.now()) {
             await sendStructured(bot.api as any, owner, [
                 heading(`💬 ${esc(topic.forum)} · ${esc(topic.title)}`, 3),
                 blockquote(esc(result.notificationText)), footer(esc(result.reason)),
-            ]).catch(() => console.warn('[topics] Topic delivery uncertain'));
+            ], { fallbackOnlyOnRejection: true }).catch(() => console.warn('[topics] Topic delivery uncertain'));
             return;
         } catch { console.warn('[topics] Topic review unavailable'); }
     }

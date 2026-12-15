@@ -122,3 +122,65 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     await click('Назад к режимам');
     assert.match(screen, /✓ Выкл/);
 });
+
+test('owner commands interrupt collection editing before any writes, including explicit opt-out', async t => {
+    const { registerCommandHandlers } = await import('../handlers/commands');
+    const { telegramReminderProposals } = await import('../services/telegramReminderProposals');
+    const topics = await import('../services/topicTracker');
+    const budget = await import('../services/budgetModeService');
+    const owner = 511905;
+    const original = config.allowedUserId;
+    const account = process.env.KIRA_PUBLIC_ACCOUNT;
+    config.allowedUserId = owner;
+    process.env.KIRA_PUBLIC_ACCOUNT = 'true';
+    t.after(() => {
+        config.allowedUserId = original;
+        if (account === undefined) delete process.env.KIRA_PUBLIC_ACCOUNT;
+        else process.env.KIRA_PUBLIC_ACCOUNT = account;
+    });
+    const bot = new Bot<BotContext>('1234567890:abcdefghijklmnopqrstuvwxyzABCDE', {
+        botInfo: { id: 1234567890, is_bot: true, first_name: 'Synthetic', username: 'test_bot' } as any,
+    });
+    const session = {} as BotContext['session'];
+    bot.use(async (ctx, next) => { ctx.session = session; await next(); });
+    const replies: string[] = [];
+    bot.api.config.use(async (_previous, _method, payload: any) => {
+        replies.push(payload.text);
+        return {ok:true,result:true} as any;
+    });
+    t.mock.method(budget, 'isMaximumSavingsEnabled', async () => false);
+    t.mock.method(features, 'getBackgroundFeaturePreference', async (key: string) => key === 'reflection');
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async () => false);
+    const change = t.mock.method(features, 'setBackgroundFeatureEnabled', async () => {});
+    t.mock.method(topics, 'listTopics', async () => []);
+    const reset = t.mock.method(telegramReminderProposals, 'resetFeedback', async () => true);
+    const find = t.mock.method(ChatGroupRepository, 'findAll', async () => [
+        { id: 1, name: 'Планы', chatNames: ['Друзья'], isTracking: true }, { id: 2, name: 'Другие' },
+    ] as any);
+    const rename = t.mock.method(ChatGroupRepository, 'rename', async () => true);
+    const remove = t.mock.method(ChatGroupRepository, 'delete', async () => {});
+    const save = t.mock.method(ChatGroupRepository, 'save', async () => { throw Error('unexpected save'); });
+    registerCommandHandlers(bot);
+    let seq = 0;
+    const send = (text: string) => bot.handleUpdate({ update_id: ++seq, message: {
+        message_id: seq, date: 1, chat: { id: owner, type: 'private', first_name: 'Test' },
+        from: { id: owner, is_bot: false, first_name: 'Test' }, text,
+        entities: text.startsWith('/') ? [{ type: 'bot_command', offset: 0, length: text.split(' ')[0].length }] : [],
+    } });
+    for (const [step, text] of [['awaiting_name','/topics off'], ['awaiting_chats','/advice_reset'],
+        ['awaiting_remove_chat','/reflection@test_bot']] as const) {
+        session.chatGroupState = { step, editGroupId: 1, editGroupName: 'Планы' };
+        await send(text);
+        assert.equal(session.chatGroupState, undefined);
+    }
+    assert.equal(find.mock.callCount(), 0);
+    assert.deepEqual(change.mock.calls.map(c => c.arguments), [['telegramTopics', false]]);
+    assert.equal(reset.mock.callCount(), 1);
+    assert.match(replies.at(-1)!, /включи «Предлагать напоминания» отдельно/);
+    session.chatGroupState = { step: 'awaiting_name', editGroupId: 1 };
+    await send('Другие');
+    assert.equal(rename.mock.callCount(), 0);
+    await send('Поездки');
+    assert.deepEqual(rename.mock.calls.map(c => c.arguments), [[1,owner,'Поездки']]);
+    assert.equal(remove.mock.callCount() + save.mock.callCount(), 0);
+});

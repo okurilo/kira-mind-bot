@@ -10,7 +10,10 @@ import * as completion from '../ai/chatCompletion';
 import * as triage from '../ai/reflectionTriage';
 import { config } from '../config';
 import { getBufferStats, processBuffers, queueMessage } from '../services/reflectionModeService';
-import { tickTelegramCatchup } from '../services/telegramCatchup';
+import { catchupPermissionEpoch, tickTelegramCatchup } from '../services/telegramCatchup';
+import { syncPersonalSubscription } from '../services/reflectionModeScheduler';
+import * as subscription from '../agents/readMessagesAgent';
+import * as reflection from '../services/reflectionModeService';
 import { telegramReminderProposals } from '../services/telegramReminderProposals';
 import * as analyze from '../agents/analyzeConversationAgent';
 import { MessageStore } from '../stores/MessageStore';
@@ -164,4 +167,83 @@ test('revoking catchup during inference drops the mixed decision and requeues on
     await processBuffers({} as any);
     assert.deepEqual(calls, [[4, 5, 8], [8, 9]]);
     assert.equal(data.watermark, ago(3));
+});
+
+test('a failed short restart retries recovery on the next healthy subscription tick before moving the checkpoint', async t => {
+    const { data, history, init } = fixture(t);
+    data.checkpoint = String(ago(6));
+    t.mock.method(subscription, 'hasActivePersonalSubscription', () => true);
+    t.mock.method(subscription, 'subscribeToNewMessages', async () => {});
+    const queued = t.mock.method(reflection, 'queueMessage', async () => {});
+    init.mock.mockImplementationOnce(async () => ({ getDialogs: async () => { throw Error('offline'); } }) as any);
+    await assert.rejects(syncPersonalSubscription(true, ago(5)), /offline/);
+    assert.equal(data.checkpoint, String(ago(6)));
+    await syncPersonalSubscription(false, now);
+    assert.deepEqual(history, [803]);
+    assert.deepEqual(queued.mock.calls.map(call => call.arguments[5]), [5]);
+    assert.equal(data.checkpoint, String(now));
+    await syncPersonalSubscription(false, now + 5 * 60_000);
+    assert.equal(init.mock.callCount(), 2, 'normal ticks stop fetching history after recovery');
+});
+
+test('revocation during classification discards inferred relationship and skips extraction', async t => {
+    const { data, dialogs, dialog } = fixture(t);
+    dialogs.splice(0, dialogs.length, dialog(806));
+    data.checkpoint = String(ago(15));
+    const writes: string[] = [];
+    const extraction = t.mock.method(analyze, 'runAnalyzeConversationAgent', async () => []);
+    t.mock.method(settings, 'getSetting', async (_key: string, fallback: string) => fallback);
+    t.mock.method(settings, 'setSetting', async (key: string) => { writes.push(key); });
+    const inference = t.mock.method(completion, 'createChatCompletionForTask', async (_task: string, params: any) => {
+        const classify = params.messages[1].content.includes('Определи домен');
+        if (classify) data.epoch = ago(1);
+        const result = classify ? { domain: 'work', relationship: 'коллега' } : { useful: true };
+        return { choices: [{ message: { content: JSON.stringify(result) } }] } as any;
+    });
+    await tickTelegramCatchup(queueMessage, true, now);
+    await processBuffers({} as any);
+    assert.equal(inference.mock.callCount(), 2);
+    assert.equal(data.epoch, ago(1));
+    assert.ok(!writes.includes('reflection_chat_domain:806'));
+    assert.ok(!writes.includes('reflection_last_analyzed:806'));
+    assert.equal(extraction.mock.callCount(), 0);
+});
+
+test('delivery can revoke a mixed review without requeueing live messages inside the send guard', async t => {
+    const { data, dialogs, dialog } = fixture(t);
+    dialogs.splice(0, dialogs.length, dialog(807));
+    data.checkpoint = String(ago(15));
+    data.advice = true;
+    const checks: Array<[boolean, number]> = [];
+    t.mock.method(settings, 'getSetting', async (_key: string, fallback: string) => fallback);
+    t.mock.method(settings, 'setSetting', async () => {});
+    t.mock.method(completion, 'createChatCompletionForTask', async () =>
+        ({ choices: [{ message: { content: '{"useful":false}' } }] }) as any);
+    t.mock.method(telegramReminderProposals, 'applyReview', async (...args: any[]) => {
+        const allowed = args[5];
+        checks.push([await allowed(), getBufferStats().totalMessages]);
+        data.enabled = false;
+        checks.push([await allowed(), getBufferStats().totalMessages]);
+        return false;
+    });
+    await tickTelegramCatchup(queueMessage, true, now);
+    await queueMessage('807', 'Альфа', 'Буду в семь', new Date(ago(3)), true, 9);
+    await processBuffers({} as any);
+    assert.deepEqual(checks, [[true, 0], [false, 0]]);
+    assert.equal(getBufferStats().totalMessages, 1);
+});
+
+test('repeating the current selection cannot reset recovery through the legacy reflection mirror', async t => {
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async () => true);
+    const legacy = {key: 'KiraMindBot:reflection_mode_enabled', updatedAt: new Date(ago(5)), value: 'true'};
+    const rows = [legacy];
+    t.mock.method(AppDataSource, 'getRepository', () => ({findBy: async () => rows}) as any);
+    assert.equal(await catchupPermissionEpoch(), ago(5));
+    rows.push({key: 'background:reflection', updatedAt: new Date(ago(3)), value: 'true'});
+    legacy.updatedAt = new Date(now);
+    assert.equal(await catchupPermissionEpoch(), ago(3));
+    legacy.value = 'false';
+    assert.equal(await catchupPermissionEpoch(), ago(3));
+    rows.pop();
+    assert.equal(await catchupPermissionEpoch(), null);
 });

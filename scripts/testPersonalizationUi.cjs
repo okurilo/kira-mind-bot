@@ -24,6 +24,7 @@ async function main() {
   page.on('pageerror', error => pageErrors.push(error.message));
   let current = { ...profile };
   let fullPhoto;
+  let unreadable = false;
   const sample = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
   let delayedRefresh;
   try {
@@ -54,12 +55,13 @@ async function main() {
       if (url.pathname === '/api/image-generation') return route.fulfill({ json: {
         settings: { enabled: false, model: 'gpt-image-1', size: '1024x1024', quality: 'low' },
         models: [], sizes: [], qualities: [], connection: { configured: false, baseUrlSource: '', keySource: '' },
-        fullBody: { present: Boolean(fullPhoto), source: fullPhoto ? 'custom' : undefined },
+        fullBody: { present: Boolean(fullPhoto), unavailable: unreadable, source: unreadable || fullPhoto ? 'custom' : undefined },
         reference: { present: current.characterName === 'Лев', source: 'custom' },
       } });
       if (url.pathname === '/api/image-generation/reference') {
         if (url.searchParams.get('slot') !== 'full') return route.fulfill({ contentType: 'image/png', body: sample });
         if (route.request().method() === 'GET') return route.fulfill({ contentType: 'image/png', body: fullPhoto });
+        unreadable = false;
         fullPhoto = route.request().method() === 'DELETE' ? undefined : route.request().postDataBuffer();
         return route.fulfill({ json: { success: true } });
       }
@@ -88,6 +90,7 @@ async function main() {
     await page.getByRole('tab', { name: 'Внешность' }).click();
     for (const name of ['По пояс', 'В полный рост']) await page.getByRole('group', { name }).getByText('Фото не добавлено').waitFor();
     await page.getByRole('tab', { name: 'Характер' }).click();
+    unreadable = true;
     await page.getByLabel('Имя ассистента').fill('Лев');
     await page.getByRole('button', { name: 'Сохранить' }).click();
     await page.getByText('Лев', { exact: true }).first().waitFor();
@@ -112,6 +115,10 @@ async function main() {
       return image && image.complete && image.naturalWidth > 0;
     });
     const fullSlot = page.getByRole('group', { name: 'В полный рост' });
+    await fullSlot.getByText('Фото недоступно').waitFor();
+    await fullSlot.getByText('Заменить фото').waitFor();
+    await fullSlot.getByRole('button', { name: 'Удалить фото' }).waitFor();
+    await page.getByRole('group', { name: 'По пояс' }).getByRole('img').waitFor();
     await fullSlot.locator('input[type=file]').setInputFiles({ name: 'body.png', mimeType: 'image/png', buffer: sample });
     await fullSlot.getByRole('img').waitFor();
     assert.deepEqual(fullPhoto, sample);

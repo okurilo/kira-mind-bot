@@ -32,6 +32,7 @@ function fixture(t: TestContext) {
     }
     const rows = new Map<string, any>();
     const settings = { findOneBy: ({ key }: any) => rows.get(key), upsert: (row: any) => rows.set(row.key, row) };
+    t.mock.method(AppDataSource, 'getRepository', () => settings as any);
     t.mock.method(AppDataSource, 'transaction', async (work: any) => work({ query: async () => {}, getRepository: () => settings }));
     t.mock.method(ReminderRepository, 'findById', async (id: string) => data.get(id));
     const notify = t.mock.fn(() => {});
@@ -85,9 +86,11 @@ test('stale entries cannot resurface completed, deleted or rescheduled tasks', a
 test('an uncertain send cannot trigger another batch on restart the same day', async t => {
     const { add, bot, tick } = fixture(t);
     add('a');
-    bot.api.sendMessage = bot.api.sendRichMessage = async () => { throw Error('timeout'); };
+    let attempts = 0;
+    bot.api.sendMessage = bot.api.sendRichMessage = async () => { attempts++; throw Error('timeout'); };
     await assert.rejects(tick(at(6)), /timeout/);
     assert.equal(await tick(at(6, 15)), false);
+    assert.equal(attempts, 1);
 });
 
 test('daily repeats are opt-in and disabled ticks do not consume the daily receipt', async t => {
@@ -130,4 +133,43 @@ test('disabled repeats preserve the initial expiry signal after long downtime', 
     restore('grouped');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(sent.length, 1);
+});
+
+test('a failed database read leaves the same day available for another poll', async t => {
+    const { add, tick, sent, data } = fixture(t);
+    add('a');
+    let fail = true;
+    t.mock.method(ReminderRepository, 'findById', async (id: string) => {
+        if (fail) throw Error('database unavailable');
+        return data.get(id);
+    });
+    await assert.rejects(tick(at(6)), /database unavailable/);
+    assert.equal(sent.length, 0);
+    fail = false;
+    assert.equal(await tick(at(6, 11)), true);
+    assert.equal(sent.length, 1);
+});
+
+test('a fully stale page does not consume the day and later valid items fill all slots', async t => {
+    const { add, tick, sent, data } = fixture(t);
+    add('closed'); add('deleted'); add('postponed');
+    data.get('closed')!.status = ReminderStatus.Completed;
+    data.delete('deleted');
+    data.get('postponed')!.status = ReminderStatus.Postponed;
+    assert.equal(await tick(at(6)), false);
+    add('a'); add('b'); add('c'); add('d');
+    assert.equal(await tick(at(6, 12)), true);
+    assert.match(sent[0].text, /&lt;a&gt;[\s\S]*&lt;b&gt;[\s\S]*&lt;c&gt;/);
+    assert.doesNotMatch(sent[0].text, /closed|deleted|postponed|&lt;d&gt;/);
+    assert.equal(await tick(at(7)), true);
+    assert.match(sent[1].text, /&lt;d&gt;/);
+});
+
+test('a definitive Telegram rejection still allows HTML delivery', async t => {
+    const { add, tick, sent, bot } = fixture(t);
+    add('a');
+    bot.api.sendRichMessage = async () => { throw { error_code: 400, description: 'Bad Request: invalid rich message' }; };
+    assert.equal(await tick(at(6)), true);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].options.parse_mode, 'HTML');
 });

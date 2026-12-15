@@ -115,11 +115,12 @@ export class TelegramReminderProposals {
             .map(({ anchorMessageId, text, remindAt, status }) => ({ anchorMessageId, text, remindAt, status }));
     }
     /** Called with grounded output of the existing reflection prescreen, never a per-message model call. */
-    async applyReview(bot: Bot<BotContext>, chatId: string, chatTitle: string, reviewedThroughId: number, review: TelegramReminderReview): Promise<boolean> {
+    async applyReview(bot: Bot<BotContext>, chatId: string, chatTitle: string, reviewedThroughId: number, review: TelegramReminderReview,
+        stillAllowed: () => Promise<boolean> = async () => true, attemptedSources?: Set<number>): Promise<boolean> {
         if (!await this.deps.enabled('reflection') || !isValidRuntimeOwnerId(config.allowedUserId)) return false;
         const proposals = (review.candidates.length > 0 || review.invalidated.length > 0) && await this.deps.enabled('reminderProposals');
         const adviceEnabled = review.opinion && await this.deps.enabled('personalAssistant');
-        if (!proposals && !adviceEnabled) return false;
+        if ((!proposals && !adviceEnabled) || !await stillAllowed()) return false;
         const now = this.deps.now();
         const { deliver, opinion } = await this.store.update(state => {
             state.proposals = state.proposals.filter(p => now - p.createdAt < 95 * 86400_000);
@@ -161,24 +162,36 @@ export class TelegramReminderProposals {
         });
         // A suppressed or declined proposal must not reappear as unsolicited advice.
         const matching = deliver.find(p => p.anchorMessageId === opinion?.anchorMessageId);
-        const includeOpinion = opinion && (!review.candidates.length || matching)
-            && !this.deps.newerMessages(chatId, reviewedThroughId)
+        const reservation = opinion && (!review.candidates.length || matching)
+            && await stillAllowed().catch(() => false) && !this.deps.newerMessages(chatId, reviewedThroughId)
             && await this.deps.reserveOpinion(chatId, opinion.evidence.map(e => e.messageId), new Date(now), 'personalAssistant').catch(() => false);
-        const feedback = includeOpinion ? { id: randomUUID(), owner: config.allowedUserId, chat: chatId, kind: opinion.kind ?? 'other', sent: now } : undefined;
-        if (feedback && opinion && !deliver.length && await this.deps.enabled('personalAssistant') && !this.deps.newerMessages(chatId, reviewedThroughId)) {
-            const sent = await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, opinion.text),
-                { replyMarkup: feedbackButtons(feedback.id) }) as { message_id: number };
-            await this.store.update(state => bindAdvice(state, { ...feedback, message: sent.message_id }));
-        }
-        for (const p of deliver) {
+        const feedback = reservation ? { id: randomUUID(), owner: config.allowedUserId, chat: chatId, kind: opinion.kind ?? 'other', sent: now } : undefined;
+        const canSend = async () => await stillAllowed().catch(() => false) && !this.deps.newerMessages(chatId, reviewedThroughId);
+        let adviceAttempted = false;
+        if (feedback && opinion && !deliver.length && await this.deps.enabled('personalAssistant').catch(() => false) && await canSend()) {
             try {
-                if (!await this.deps.enabled('reminderProposals') || this.deps.newerMessages(chatId, reviewedThroughId)) {
-                    await this.mark(p.id, 'superseded'); continue;
-                }
+                attemptedSources?.add(opinion.anchorMessageId);
+                const sent = await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, opinion.text),
+                    { fallbackOnlyOnRejection: true, replyMarkup: feedbackButtons(feedback.id) }) as { message_id: number };
+                await this.store.update(state => bindAdvice(state, { ...feedback, message: sent.message_id }));
+            } catch {
+                // Transport or receipt failure is ambiguous. Keep the durable daytime reservation.
+                console.warn('[telegram-reminders] Advice delivery unconfirmed');
+            }
+            return true;
+        }
+        let attempted = false;
+        for (const p of deliver) {
+            let sending = false;
+            try {
                 const keyboard = new InlineKeyboard().text('⏰ Да, создать', `tgrem:y:${p.id}`).text('Не нужно', `tgrem:n:${p.id}`);
                 const advice = p === matching && await this.deps.enabled('personalAssistant') ? feedback : undefined;
+                if (!await this.deps.enabled('reminderProposals') || !await canSend()) continue;
+                attemptedSources?.add(p.anchorMessageId);
+                sending = attempted = true;
+                if (advice) adviceAttempted = true;
                 const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, advice ? opinion?.text : undefined),
-                    { replyMarkup: advice ? feedbackButtons(advice.id, keyboard) : keyboard }) as any;
+                    { fallbackOnlyOnRejection: true, replyMarkup: advice ? feedbackButtons(advice.id, keyboard) : keyboard }) as any;
                 if (!Number.isSafeInteger(sent?.message_id)) throw Error('Missing proposal delivery receipt');
                 await this.store.update(state => {
                     const current = state.proposals.find(item => item.id === p.id)!;
@@ -187,10 +200,24 @@ export class TelegramReminderProposals {
                 });
             } catch {
                 // Unknown delivery must not cause duplicate notifications on the next batch/restart.
-                await this.mark(p.id, 'delivery_unknown').catch(() => {});
+                if (sending) await this.mark(p.id, 'delivery_unknown').catch(() => {});
+            } finally {
+                if (!sending) await this.cancelUnsent(p).catch(() => console.warn('[telegram-reminders] Cannot release reservation'));
             }
         }
-        return deliver.length > 0 || Boolean(includeOpinion);
+        if (!adviceAttempted && typeof reservation === 'function') {
+            await reservation().catch(() => console.warn('[telegram-reminders] Cannot release advice reservation'));
+        }
+        return attempted;
+    }
+    private async cancelUnsent(p: TelegramReminderProposal) {
+        await this.store.update(state => {
+            const index = state.proposals.findIndex(item => item.id === p.id && item.status === 'delivering');
+            if (index < 0) return;
+            state.proposals.splice(index, 1);
+            const slot = state.sentAt.indexOf(p.createdAt);
+            if (slot >= 0) state.sentAt.splice(slot, 1);
+        });
     }
     async feedback(ctx: BotContext, data: string): Promise<string> {
         const owner = config.allowedUserId;
@@ -281,7 +308,12 @@ export async function handleTelegramReminderProposalCallback(ctx: BotContext, da
         : result.status === 'rejected' ? 'Хорошо, напоминание не создаю.'
         : `✅ Напоминание ${result.status === 'already_created' ? 'уже создано' : 'создано'}: <b>${esc(p!.text)}</b><br/>${esc(formatProposalTime(p!.remindAt))} (${esc(USER_TIMEZONE)}).`;
     const message = ctx.callbackQuery!.message!.message_id;
-    const unvoted = await service.unvotedAdvice(message).catch(() => undefined);
+    const unvoted = await service.unvotedAdvice(message).catch(() => null);
+    if (unvoted === null) {
+        // An unavailable receipt does not mean the owner has already rated this card.
+        await ctx.reply(text.replace('<br/>', '\n'), { parse_mode: 'HTML' });
+        return true;
+    }
     if (unvoted) {
         // Leave the original advice visible while removing only consent controls.
         await ctx.api.editMessageReplyMarkup(ctx.chat.id, message, { reply_markup: feedbackButtons(unvoted) }).catch(() => {});

@@ -10,15 +10,24 @@ const INTERVAL_MS = 5 * 60 * 1000;
 
 let timer: NodeJS.Timeout | undefined;
 let isRunning = false;
+let recoveryPending = false;
+
+// Rebinding may succeed before the history RPC fails. Keep the recovery request
+// until its own checkpoint commits, even inside the normal seven-minute window.
+export async function syncPersonalSubscription(startup: boolean, now = Date.now()): Promise<void> {
+    recoveryPending ||= startup || !hasActivePersonalSubscription();
+    await subscribeToNewMessages();
+    if (hasActivePersonalSubscription() && await tickTelegramCatchup(queueMessage, recoveryPending, now)) {
+        recoveryPending = false;
+    }
+}
 
 async function tick(bot: Bot<BotContext>, startup: boolean): Promise<void> {
     if (isRunning) return;
     isRunning = true;
     try {
         try {
-            const restored = startup || !hasActivePersonalSubscription();
-            await subscribeToNewMessages();
-            if (hasActivePersonalSubscription()) await tickTelegramCatchup(queueMessage, restored);
+            await syncPersonalSubscription(startup);
         } catch {
             console.warn('[reflectionScheduler] Telegram subscription or recovery unavailable');
         }

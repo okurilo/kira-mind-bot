@@ -458,21 +458,37 @@ async function loadDaytimeReflectionState(): Promise<DaytimeReflectionState> {
 // Both forms of daytime advice share the same daily budget and evening exclusions.
 // Claim before transport so an ambiguous send cannot be replayed after a restart.
 export async function reserveDaytimeObservation(chatId: string, ids: number[], now = new Date(),
-    feature: 'daytimeReflection' | 'personalAssistant' = 'daytimeReflection'): Promise<boolean> {
+    feature: 'daytimeReflection' | 'personalAssistant' = 'daytimeReflection'): Promise<boolean | (() => Promise<void>)> {
     if (!ids.length || !isValidRuntimeOwnerId(config.allowedUserId) || inProactiveQuietHours(now)
         || !await isBackgroundFeatureEnabled(feature)) return false;
     const key = scopedBotKey(DAYTIME_STATE_SETTING_KEY);
-    return AppDataSource.transaction(async manager => {
+    const sources = new Set(ids.map(id => sourceKey(chatId, id)));
+    const change = (reserve: boolean) => AppDataSource.transaction(async manager => {
         await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
         const settings = manager.getRepository(BotSettingEntity);
         const state = parseDaytimeState((await settings.findOneBy({ key }))?.value, now);
-        if (!shouldRunDaytimeReflection(true, state.sentCount)
-            || hasDaytimeSourceOverlap({ chatId, sourceMessageIds: ids }, new Set(state.sentSourceKeys))) return false;
-        state.sentCount++;
-        state.sentSourceKeys.push(...new Set(ids.map(id => sourceKey(chatId, id))));
+        // Under the lock each source belongs to at most one reservation on this day.
+        if (reserve) {
+            if (!shouldRunDaytimeReflection(true, state.sentCount) || state.sentSourceKeys.some(k => sources.has(k))) return false;
+            state.sentCount++;
+            state.sentSourceKeys.push(...sources);
+        } else {
+            if (!state.sentCount || ![...sources].every(k => state.sentSourceKeys.includes(k))) return false;
+            state.sentCount--;
+            state.sentSourceKeys = state.sentSourceKeys.filter(k => !sources.has(k));
+        }
         await settings.upsert({ key, value: JSON.stringify(state) }, ['key']);
         return true;
     });
+    if (!await change(true)) return false;
+    if (feature === 'daytimeReflection') return true;
+    // One-shot cancellation belongs to this caller only. Never retry an ambiguous release.
+    let released = false;
+    return async () => {
+        if (released) return;
+        released = true;
+        await change(false);
+    };
 }
 
 async function daytimeSourceKeys(): Promise<Set<string>> {
@@ -550,7 +566,7 @@ export async function sendDaytimeReflection(
         heading(getBotGenderedText("💭 Что я заметила", "💭 Что я заметил"), 3),
         paragraph(`<b>${esc(item.senderName)}${username}</b><br/><i>Что произошло:</i> ${esc(item.observation)}`),
         paragraph(`<i>Почему это важно:</i> ${esc(item.whyImportant)}<br/><i>Моё мнение:</i> ${esc(item.kiraView)}<br/><i>Следующий шаг:</i> ${esc(item.suggestedAction)}`),
-    ]);
+    ], { fallbackOnlyOnRejection: true });
     console.info(`[daytime-reflection] sent grounded observation for chat ${input.chatId}`);
     return true;
 }
@@ -625,7 +641,7 @@ export async function runGuardian(bot: Bot<BotContext>): Promise<void> {
             if (!isValidRuntimeOwnerId(config.allowedUserId) || !await isBackgroundFeatureEnabled('inboxGuardian')) return;
             const chatId = config.allowedUserId;
             const blocks = buildGuardianReportBlocks(items);
-            await sendStructured(bot.api as any, chatId, blocks);
+            await sendStructured(bot.api as any, chatId, blocks, { fallbackOnlyOnRejection: true });
             console.info(`[inbox-guardian] sent ${items.length} unresolved item(s)`);
         } else {
             console.info("[inbox-guardian] no unresolved inbox items");

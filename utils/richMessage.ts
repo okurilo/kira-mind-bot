@@ -404,6 +404,8 @@ interface ApiLike {
 }
 
 export interface SendStructuredOptions {
+    /** Не дублировать доставку через HTML после неопределённого результата rich-отправки. */
+    fallbackOnlyOnRejection?: boolean;
     /** reply_markup: InlineKeyboard / объект клавиатуры */
     replyMarkup?: unknown;
     /** reply_parameters для ответа на сообщение */
@@ -445,14 +447,19 @@ export async function sendStructured(
     blocks: RichBlock[],
     opts: SendStructuredOptions = {},
 ): Promise<unknown> {
-    const useRich = isRichEnabled() && !richUnsupported && blocks.length > 0;
+    const useRich = isRichEnabled() && !richUnsupported && blocks.length > 0 && typeof api.sendRichMessage === 'function';
 
     if (useRich) {
         try {
             const html = renderRichHtml(blocks);
             return await api.sendRichMessage(chatId, { html }, buildSendOther(opts));
         } catch (error) {
-            if (isRichDisabledByError(error)) {
+            const rejection = error as { error_code?: number; code?: string; status?: number };
+            const unsupported = isRichDisabledByError(error);
+            const apiOnly = rejection?.status === 409 && rejection.code === 'telegram_not_connected';
+            if (opts.fallbackOnlyOnRejection && !apiOnly && rejection?.error_code !== 400 &&
+                rejection?.error_code !== 404 && !(unsupported && rejection?.error_code === undefined)) throw error;
+            if (unsupported) {
                 markRichUnsupported();
             } else {
                 devLogRich("sendRichMessage failed, fallback to HTML", error);
@@ -464,7 +471,7 @@ export async function sendStructured(
     try {
         return await sendFallbackBlocks(api, chatId, blocks, { ...other, parse_mode: "HTML" });
     } catch (error) {
-        if (!shouldRetryWithoutHtml(error)) throw error;
+        if (!shouldRetryWithoutHtml(error) || opts.fallbackOnlyOnRejection && (error as { error_code?: number })?.error_code !== 400) throw error;
         console.warn("[richMessage] HTML fallback отклонён Telegram, повторяем без форматирования");
         return sendPlainFallbackBlocks(api, chatId, blocks, other);
     }

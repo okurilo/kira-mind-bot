@@ -51,6 +51,10 @@ export function acceptsAdvice(state: FeedbackState, owner: number, chat: string,
 
 export function bindAdvice(state: FeedbackState, receipt: AdviceReceipt) {
     if (!valid(state) || !Number.isSafeInteger(receipt.message) || receipt.message <= 0) return;
+    // A vote on another card can commit while Telegram is delivering this one.
+    // Do not reopen feedback for a muted pair or for an older card.
+    if (state.advice?.some(r => r.owner === receipt.owner && r.chat === receipt.chat && r.kind === receipt.kind
+        && r.vote && (r.message >= receipt.message || (r.vote === 'mute' && receipt.sent - r.votedAt! < preferenceWindow)))) return;
     state.advice = [...(state.advice ?? []).filter(r => receipt.sent - (r.votedAt ?? r.sent) <
         (r.vote ? preferenceWindow : voteWindow)), receipt].slice(-100);
 }

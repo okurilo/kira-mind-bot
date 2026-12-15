@@ -42,7 +42,7 @@ export async function getBackgroundFeaturePreference(feature: BackgroundFeature)
 export async function setBackgroundFeatureEnabled(feature: BackgroundFeature, enabled: boolean): Promise<void> {
     await AppDataSource.getRepository(BotSettingEntity).upsert({
         key: backgroundFeatureSettingKey(feature), value: String(enabled),
-    }, ['key']);
+    }, { conflictPaths: ['key'], skipUpdateIfNoValuesChanged: true });
     cacheBackgroundFeaturePreferences({ [feature]: enabled });
 }
 

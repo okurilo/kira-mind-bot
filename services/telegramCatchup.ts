@@ -30,14 +30,17 @@ export async function catchupPermissionEpoch(): Promise<number | null> {
         if (saved !== undefined && saved !== 'true') return null;
     }
     if (resolveBudgetMode(values.get(BUDGET_MODE_SETTING_KEY)) === 'maximum') return null;
-    const epoch = Math.max(0, ...settings.map(row => row.updatedAt.getTime()));
+    // A legacy mirror write is not a new consent when the primary preference exists.
+    const primary = values.has(backgroundFeatureSettingKey('reflection'));
+    const epoch = Math.max(0, ...settings.filter(row => !primary || row.key !== legacyKey)
+        .map(row => row.updatedAt.getTime()));
     return Number.isFinite(epoch) ? epoch : null;
 }
 
-/** One scheduler per owner. The checkpoint describes subscription health, not AI delivery. */
-export async function tickTelegramCatchup(queue: typeof queueMessage, restored: boolean, now = Date.now()): Promise<void> {
+/** One scheduler per owner. Returns true only after a subscription checkpoint was written, not after AI delivery. */
+export async function tickTelegramCatchup(queue: typeof queueMessage, restored: boolean, now = Date.now()): Promise<boolean> {
     const owner = config.allowedUserId;
-    if (!owner || !await isBackgroundFeatureEnabled('telegramCatchup')) return;
+    if (!owner || !await isBackgroundFeatureEnabled('telegramCatchup')) return false;
     const repo = AppDataSource.getRepository(BotSettingEntity);
     const key = scopedBotKey(`telegram_catchup:${owner}`);
     const previous = Number((await repo.findOneBy({ key }))?.value);
@@ -45,13 +48,13 @@ export async function tickTelegramCatchup(queue: typeof queueMessage, restored: 
     if (!Number.isSafeInteger(previous) || previous <= 0 || previous >= now ||
         (!restored && now - previous <= 7 * 60_000)) {
         await checkpoint();
-        return;
+        return true;
     }
     const epoch = await catchupPermissionEpoch();
-    if (epoch === null) return;
+    if (epoch === null) return false;
     const since = Math.max(now - MAX_CATCHUP_AGE_MS, previous, epoch);
     const client = await initTelegramClient({ preloadContacts: false });
-    if (!client) return;
+    if (!client) return false;
     const dialogs = await client.getDialogs({ limit: 50 });
     let reads = 0;
     for (const dialog of dialogs.sort((a, b) => (b.message?.date ?? 0) - (a.message?.date ?? 0))) {
@@ -60,14 +63,14 @@ export async function tickTelegramCatchup(queue: typeof queueMessage, restored: 
         if (telegramDialogScope(dialog) !== 'private' || !(peer instanceof Api.User) ||
             !dialog.id || !peer.id.equals(dialog.id) || peer.id.equals(owner) ||
             !dialog.message?.date || dialog.message.date * 1000 <= since) continue;
-        if (await catchupPermissionEpoch() !== epoch) return;
+        if (await catchupPermissionEpoch() !== epoch) return false;
         const id = String(peer.id);
         const watermark = await repo.findOneBy({ key: scopedBotKey(`reflection_last_analyzed:${id}`) });
         const after = Math.max(since, Number(watermark?.value ?? 0));
         if (!Number.isFinite(after) || dialog.message.date * 1000 <= after) continue;
         reads++;
         const history = await client.getMessages(dialog.inputEntity, { limit: MAX_MESSAGES });
-        if (await catchupPermissionEpoch() !== epoch) return;
+        if (await catchupPermissionEpoch() !== epoch) return false;
         const name = [peer.firstName, peer.lastName].filter(Boolean).join(' ') || peer.username || 'Собеседник';
         for (const m of history.slice(0, MAX_MESSAGES).reverse()) {
             if (!(m instanceof Api.Message) || !(m.peerId instanceof Api.PeerUser) || !m.peerId.userId.equals(peer.id)
@@ -78,4 +81,5 @@ export async function tickTelegramCatchup(queue: typeof queueMessage, restored: 
         }
     }
     await checkpoint();
+    return true;
 }

@@ -360,7 +360,7 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
         if (watchState) delete ctx.session.chatPromptWatchState;
 
         const state = ctx.session.chatGroupState;
-        if (!state) return next();
+        if (!state || !isOwnerChat(ctx)) return next();
 
         const text = ctx.message.text.trim();
         const chatId = ctx.chat?.id;
@@ -377,12 +377,13 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
                 // Переименование существующей группы
                 const groups = await ChatGroupRepository.findAll(chatId);
                 const group = groups.find(g => g.id === state.editGroupId);
-                if (group) {
-                    await ChatGroupRepository.save(chatId, text, group.chatNames);
-                    await ChatGroupRepository.delete(group.id);
+                if (groups.some(g => g.id !== state.editGroupId && g.name.toLowerCase() === text.toLowerCase())) {
+                    await ctx.reply('Подборка с таким названием уже есть. Введи другое название.');
+                    return;
                 }
+                const renamed = group && await ChatGroupRepository.rename(group.id, chatId, text);
                 delete ctx.session.chatGroupState;
-                await ctx.reply(`✅ Группа переименована в «${text}».`);
+                await ctx.reply(renamed ? `✅ Группа переименована в «${text}».` : 'Подборка больше недоступна.');
             } else if (state.pendingChatNames?.length) {
                 // Quick-save: имя группы получено, чаты уже известны
                 const saved = await ChatGroupRepository.save(chatId, text, state.pendingChatNames);

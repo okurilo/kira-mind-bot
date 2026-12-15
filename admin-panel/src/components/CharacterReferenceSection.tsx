@@ -73,8 +73,10 @@ function PhotoSlot({ slot, reference, busy, setError, onUpload, onDelete }: Phot
   const waist = slot === 'waist';
   const label = waist ? 'По пояс' : 'В полный рост';
   const [preview, setPreview] = useState('');
+  const [previewFailed, setPreviewFailed] = useState(false);
   useEffect(() => {
     setPreview('');
+    setPreviewFailed(false);
     if (!reference?.present) return;
     const controller = new AbortController();
     let objectUrl = '';
@@ -87,26 +89,29 @@ function PhotoSlot({ slot, reference, busy, setError, onUpload, onDelete }: Phot
         objectUrl = URL.createObjectURL(blob);
         setPreview(objectUrl);
       }
-    })().catch(() => { if (!controller.signal.aborted) setError('Не удалось показать референс.'); });
+    })().catch(() => { if (!controller.signal.aborted) setPreviewFailed(true); });
     return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [reference, slot, setError]);
+  }, [reference, slot]);
 
   return <Stack spacing={1.5} role="group" aria-label={label}>
     <Typography variant="subtitle2" component="h3">{label}</Typography>
     <Box sx={{ height: 280, display: 'grid', placeItems: 'center', bgcolor: 'background.default', borderRadius: 1, overflow: 'hidden' }}>
       {preview ? <Box component="img" src={preview} alt={waist ? 'Текущий эталон внешности персонажа' : 'Персонаж в полный рост'}
-        onError={() => { setPreview(''); setError('Не удалось показать референс.'); }}
+        onError={() => { setPreview(''); setPreviewFailed(true); }}
         sx={{ display: 'block', maxHeight: 280, maxWidth: '100%', objectFit: 'contain' }} />
         : <Typography variant="body2" color="text.secondary" sx={{ px: 2, textAlign: 'center' }}>
-          {reference?.present ? 'Загрузка изображения…' : waist ? 'Выберите фото, где хорошо видно лицо' : 'Выберите фото от головы до ступней'}
+          {reference?.unavailable && reference.source === 'default' ? 'Стандартный образ недоступен. Загрузите своё фото.'
+            : reference?.unavailable ? 'Не удалось прочитать фото. Замените или удалите его.'
+            : previewFailed ? 'Не удалось показать фото. Обновите страницу или замените файл.'
+            : reference?.present ? 'Загрузка изображения…' : waist ? 'Выберите фото, где хорошо видно лицо' : 'Выберите фото от головы до ступней'}
         </Typography>}
     </Box>
     <Typography variant="body2" color="text.secondary">
-      {!reference?.present ? 'Фото не добавлено' : reference.source === 'custom' ? 'Ваш референс' : 'Стандартный образ'}
+      {reference?.unavailable ? 'Фото недоступно' : !reference?.present ? 'Фото не добавлено' : reference.source === 'custom' ? 'Ваш референс' : 'Стандартный образ'}
     </Typography>
     <Stack direction="row" flexWrap="wrap" useFlexGap gap={1}>
       <Button component="label" variant="outlined" disabled={busy}>
-        {reference?.present ? 'Заменить фото' : 'Загрузить фото'}
+        {reference?.present || reference?.unavailable ? 'Заменить фото' : 'Загрузить фото'}
         <input hidden disabled={busy} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => {
           const file = event.target.files?.[0];
           event.target.value = '';

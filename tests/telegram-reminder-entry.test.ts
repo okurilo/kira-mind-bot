@@ -14,6 +14,7 @@ import { ReminderEntity } from '../entity/ReminderEntity';
 import { BotSettingsTelegramReminderStore, TelegramReminderProposals, telegramReminderProposals,
     type TelegramReminderProposalState, type TelegramReminderProposalStore } from '../services/telegramReminderProposals';
 import * as completion from '../ai/chatCompletion';
+import * as daytime from '../services/inboxGuardianScheduler';
 import * as triage from '../ai/reflectionTriage';
 import * as settings from '../services/botSettingsService';
 import * as features from '../services/backgroundFeatureService';
@@ -32,7 +33,8 @@ for (const outcome of ['accept', 'decline', 'cancelled', 'changed_source'] as co
     const messageStore = MessageStore.getInstance(); messageStore.clear();
     let enabled = true; const memorySettings = new Map<string, string>();
     t.mock.method(features, 'isBackgroundFeatureEnabled', async () => enabled);
-    t.mock.method(triage, 'needsPriorityReflection', async () => false);
+    const urgent = t.mock.method(daytime, 'sendDaytimeReflection', async () => true);
+    t.mock.method(triage, 'needsPriorityReflection', async () => outcome === 'accept');
     t.mock.method(settings, 'getSetting', async (key: string, fallback: string) => memorySettings.get(key) ?? fallback);
     t.mock.method(settings, 'setSetting', async (key: string, value: string) => { memorySettings.set(key, value); });
     const store = new Store(), saved: Reminder[] = [], timers: Reminder[] = [];
@@ -43,6 +45,7 @@ for (const outcome of ['accept', 'decline', 'cancelled', 'changed_source'] as co
     t.mock.method(telegramReminderProposals, 'context', (...args: Parameters<TelegramReminderProposals['context']>) => service.context(...args));
     t.mock.method(telegramReminderProposals, 'applyReview', (...args: Parameters<TelegramReminderProposals['applyReview']>) => service.applyReview(...args));
     t.mock.method(telegramReminderProposals, 'respond', (...args: Parameters<TelegramReminderProposals['respond']>) => service.respond(...args));
+    t.mock.method(telegramReminderProposals, 'unvotedAdvice', (message: number) => service.unvotedAdvice(message));
     t.mock.method(telegram, 'initTelegramClient', async () => ({ getMessages: async (_chat: number, options: any) =>
         messageStore.getMessages(chat).filter(m => options.ids ? options.ids.includes(m.id) : true).slice(0, options.limit ?? 100)
             .map(m => ({ id: m.id, message: m.text, fwdFrom: m.isForwarded ? {} : undefined })) }) as any);
@@ -74,12 +77,19 @@ for (const outcome of ['accept', 'decline', 'cancelled', 'changed_source'] as co
     }
     const before = getReflectionStats().totalAnalyses;
     await append('Захвати завтра утром', 1, false); await append('Что именно?', 2, true); await append('Учебный макет', 3, false);
-    await append('08:00', 4, false); await append('Да', 5, true);
+    await append(outcome === 'accept' ? 'Срочно, в квартире прорвало трубу' : '08:00', 4, false);
+    await append('Да', 5, true);
+    await new Promise(resolve => setImmediate(resolve));
     await processBuffers(bot);
     assert.equal(getReflectionStats().totalAnalyses, before + 1);
     assert.ok(getReflectionStats().lastActivityAt);
     assert.equal(ai.mock.callCount(), 1, 'The existing prescreen evaluates the whole series once');
     assert.equal(replies.length, 1); assert.equal(saved.length, 0); assert.equal(timers.length, 0);
+    if (outcome === 'accept') {
+        assert.equal(urgent.mock.callCount(), 1);
+        assert.deepEqual(urgent.mock.calls[0].arguments[1], {chatId: chat, currentMessageIds: [3, 4]},
+            'A proposal for message 1 must not hide a different urgent incoming event');
+    }
     const original = store.state.proposals[0];
     assert.equal(original.reviewedThroughId, 5); assert.equal(original.status, 'pending');
     async function click(accept: boolean, id: number) {
@@ -208,13 +218,22 @@ test('private settings change only the requested feature and cannot enable paren
     });
     registerCommandHandlers(bot);
     const edit = t.mock.fn(async (_text: string, _args: any) => {});
-    const invoke = (key: string, id = owner) => click({ from: { id }, chat: { id, type: 'private' },
-        match: ['', key, '1'], answerCallbackQuery: async () => {}, editMessageText: edit });
+    const answer = t.mock.fn(async (_value: unknown) => {});
+    const invoke = (key: string, id = owner, value = '1') => click({ from: { id }, chat: { id, type: 'private' },
+        match: ['', key, value], answerCallbackQuery: answer, editMessageText: edit });
     await invoke('telegramReading'); await invoke('personalAssistant', owner + 1);
     assert.equal(change.mock.callCount(), 0);
     await invoke('personalAssistant'); await invoke('personalAssistant');
-    assert.equal(change.mock.callCount(), 1);
+    assert.equal(change.mock.callCount(), 2);
     assert.deepEqual([...saved], ['reflection', 'personalAssistant']);
+    // A cached false (including a failed read) must not confirm an opt-out without writing.
+    await invoke('telegramCatchup', owner, '0');
+    assert.deepEqual(change.mock.calls.at(-1)?.arguments, ['telegramCatchup', false]);
+    change.mock.mockImplementationOnce(async () => { throw Error('DB unavailable'); });
+    await invoke('telegramCatchup', owner, '0');
+    assert.deepEqual(answer.mock.calls.at(-1)?.arguments[0], {
+        text: 'Не удалось сохранить настройку. Повтори попытку.', show_alert: true,
+    });
     const rows = edit.mock.calls[0].arguments[1].reply_markup.inline_keyboard.flat();
     assert.ok(rows.some((b: any) => b.text === '⏸ Личный ассистент' && b.callback_data === 'reflection_set:personalAssistant:0'));
 });
