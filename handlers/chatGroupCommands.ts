@@ -3,12 +3,75 @@ import { BotContext } from '../types';
 import { ChatGroupRepository } from '../services/ChatGroupRepository';
 import { ChatGroupEntity } from '../entity/ChatGroupEntity';
 import { notifyChatGroupTrackerChange } from '../services/chatGroupTracker';
+import { getGroupSummarySettings, setGroupSummaryMode, listSummaryGroups, toggleSummaryGroup } from '../services/groupSummarySettings';
+import { isBackgroundFeatureEnabled } from '../services/backgroundFeatureService';
 import { config } from '../config';
 import { getBotGenderedText } from '../persona';
 import { esc, heading, list, paragraph, footer, RichBlock, sendStructured, editStructuredCtx } from '../utils/richMessage';
 
 const ITEMS_PER_PAGE = 5;
-const TRACKING_SCOPE = 'Для сводок добавь точное название группы друзей и включи отслеживание. Учитываются группы до 999 участников. Каналы, форумы, группы с неизвестным размером или совпадающими названиями пропускаются. Личные диалоги обрабатываются отдельно.';
+const TRACKING_SCOPE = 'В режиме «Выбранные» учитываются и отмеченные подборки. Для подборки нужно точное уникальное название чата. Сводки доступны для групп до 999 участников.';
+const MODE_LABELS = { off: 'Выкл', selected: 'Выбранные', all: 'Все подходящие' } as const;
+
+function isOwnerChat(ctx: BotContext) {
+    return ctx.chat?.type === 'private' && ctx.chat.id === config.allowedUserId && ctx.from?.id === ctx.chat.id;
+}
+
+async function summaryMenu(owner: number) {
+    const [{ mode, ids }, reading] = await Promise.all([
+        getGroupSummarySettings(owner), isBackgroundFeatureEnabled('telegramReading'),
+    ]);
+    const blocks: RichBlock[] = [
+        heading('Сводки из групп', 3),
+        paragraph(`Режим · <b>${MODE_LABELS[mode]}</b>`),
+        paragraph('Важные новости и планы из групп до 999 участников приходят сюда. Каналы, форумы и личные диалоги в эти сводки не входят.'),
+        paragraph('«Выбранные» включает отмеченные здесь группы и сохранённые подборки с включённым отслеживанием. «Все подходящие» охватывает и новые группы.'),
+    ];
+    if (!reading) blocks.push(paragraph('⚠️ Для доставки подключи личный Telegram и включи «Фоновое чтение Telegram».'));
+    else if (mode !== 'off' && !await isBackgroundFeatureEnabled('chatGroupTracking')) {
+        blocks.push(paragraph('⚠️ Сводки приостановлены. Проверь настройки самостоятельности и экономии.'));
+    }
+    blocks.push(footer('Отдельные темы форумов — /topics'));
+    const keyboard = new InlineKeyboard();
+    for (const key of ['off', 'selected', 'all'] as const) {
+        keyboard.text(`${mode === key ? '✓ ' : ''}${MODE_LABELS[key]}`, mode === key ? 'cg:noop' : `cg:mode:${key}`);
+        if (key === 'selected') keyboard.row();
+    }
+    keyboard.row().text(`Выбрать группы · ${ids.length}`, 'cg:pick:0').row()
+        .text('Подборки чатов', 'cg:page:0');
+    return { blocks, keyboard };
+}
+
+type Catalogue = Awaited<ReturnType<typeof listSummaryGroups>>;
+function picker(groups: Catalogue, requested: number, settings: Awaited<ReturnType<typeof getGroupSummarySettings>>, unavailable: boolean) {
+    const pages = Math.max(1, Math.ceil(groups.length / ITEMS_PER_PAGE));
+    const page = Math.min(requested, pages - 1);
+    const start = page * ITEMS_PER_PAGE;
+    const visible = groups.slice(start, start + ITEMS_PER_PAGE);
+    const blocks: RichBlock[] = [
+        heading('Группы для сводок', 3),
+        paragraph(`Режим · <b>${MODE_LABELS[settings.mode]}</b>. Выбор сохраняется сразу и действует в режиме «Выбранные». Подборки с отслеживанием учитываются отдельно.`),
+    ];
+    if (unavailable) blocks.push(paragraph('Эта группа больше недоступна. Список обновлён.'));
+    if (!visible.length) blocks.push(paragraph('Подходящих групп пока нет.'));
+    if (visible.some(group => group.unknownSize)) blocks.push(footer('◷ Размер уточняется перед чтением. Группы от 1 000 участников пропускаются.'));
+    const keyboard = new InlineKeyboard();
+    for (const group of visible) {
+        const selected = settings.ids.includes(group.id);
+        const title = group.title.replace(/\s+/gu, ' ').trim();
+        const suffix = groups.some(other => other.id !== group.id && other.title === group.title) ? ` · ${group.id}` : '';
+        keyboard.text(`${selected ? '✅' : '▫️'} ${group.unknownSize ? '◷ ' : ''}${title}${suffix}`,
+            `cg:choose:${page}:${group.id}:${selected ? 0 : 1}`).row();
+    }
+    if (pages > 1) {
+        if (page > 0) keyboard.text('◀️', `cg:pick:${page - 1}`);
+        keyboard.text(`${page + 1}/${pages}`, 'cg:noop');
+        if (page + 1 < pages) keyboard.text('▶️', `cg:pick:${page + 1}`);
+        keyboard.row();
+    }
+    keyboard.text('Назад к режимам', 'cg:summary');
+    return { blocks, keyboard };
+}
 
 function buildMainMenu(groups: ChatGroupEntity[], page = 0): { blocks: RichBlock[]; keyboard: InlineKeyboard } {
     const total = groups.length;
@@ -43,7 +106,7 @@ function buildMainMenu(groups: ChatGroupEntity[], page = 0): { blocks: RichBlock
         kb.row();
     }
 
-    kb.text('➕ Новая группа', 'cg:new').row();
+    kb.text('➕ Новая группа', 'cg:new').row().text('Назад к режимам', 'cg:summary');
 
     return { blocks, keyboard: kb };
 }
@@ -60,7 +123,7 @@ function buildGroupDetailMenu(group: ChatGroupEntity): { blocks: RichBlock[]; ke
         blocks.push(paragraph('В группе пока нет чатов.'));
     }
     blocks.push(footer(group.isTracking
-        ? '📡 Сводки выбраны. Для доставки включи фоновое чтение Telegram и отслеживание групп.'
+        ? '📡 Подборка входит в режим «Выбранные». Изменить режим можно в /chatgroups.'
         : TRACKING_SCOPE));
     blocks.push(paragraph('Что сделать?'));
 
@@ -78,14 +141,53 @@ function buildGroupDetailMenu(group: ChatGroupEntity): { blocks: RichBlock[]; ke
 export function registerChatGroupCommands(bot: Bot<BotContext>) {
 
     // ── Команда /chatgroups ────────────────────────────────────────────────────
-    bot.command('chatgroups', async (ctx) => {
-        const chatId = ctx.chat?.id;
-        if (!chatId) return;
+    bot.command('chatgroups', async ctx => {
+        if (!isOwnerChat(ctx)) return;
         delete ctx.session.chatGroupState;
+        const { blocks, keyboard } = await summaryMenu(ctx.chat.id);
+        await sendStructured(ctx.api as any, ctx.chat.id, blocks, { replyMarkup: keyboard });
+    });
 
-        const groups = await ChatGroupRepository.findAll(chatId);
-        const { blocks, keyboard } = buildMainMenu(groups);
-        await sendStructured(ctx.api as any, chatId, blocks, { replyMarkup: keyboard });
+    bot.callbackQuery(/^cg:/, async (ctx, next) => {
+        if (!isOwnerChat(ctx)) { await ctx.answerCallbackQuery(); return; }
+        return next();
+    });
+
+    bot.callbackQuery(/^cg:(?:summary|mode:(off|selected|all))$/, async ctx => {
+        await ctx.answerCallbackQuery();
+        const owner = config.allowedUserId;
+        const mode = ctx.match[1];
+        if (mode === 'off' || mode === 'selected' || mode === 'all') {
+            await setGroupSummaryMode(owner, mode);
+            notifyChatGroupTrackerChange();
+        }
+        const { blocks, keyboard } = await summaryMenu(owner);
+        await editStructuredCtx(ctx, blocks, { replyMarkup: keyboard });
+    });
+
+    bot.callbackQuery(/^cg:(?:pick:(\d{1,6})|choose:(\d{1,6}):(-?\d{1,16}):([01]))$/, async ctx => {
+        await ctx.answerCallbackQuery();
+        const owner = config.allowedUserId;
+        const page = Number(ctx.match[1] ?? ctx.match[2]);
+        let groups: Catalogue;
+        try {
+            groups = await listSummaryGroups();
+        } catch {
+            await editStructuredCtx(ctx, [paragraph('Не удалось получить группы. Проверь подключение личного Telegram.')], {
+                replyMarkup: new InlineKeyboard().text('Повторить', `cg:pick:${page}`).row().text('Назад к режимам', 'cg:summary'),
+            });
+            return;
+        }
+        let settings = await getGroupSummarySettings(owner);
+        const id = Number(ctx.match[3]);
+        const unavailable = !!ctx.match[3] && (!Number.isSafeInteger(id) || !groups.some(group => group.id === id));
+        if (ctx.match[3] && !unavailable && settings.ids.includes(id) !== (ctx.match[4] === '1')) {
+            await toggleSummaryGroup(owner, id, ctx.match[4] === '1');
+            notifyChatGroupTrackerChange(id);
+            settings = await getGroupSummarySettings(owner);
+        }
+        const { blocks, keyboard } = picker(groups, page, settings, unavailable);
+        await editStructuredCtx(ctx, blocks, { replyMarkup: keyboard });
     });
 
     // ── Callback: quick-save после inline-анализа нескольких чатов ───────────
@@ -225,10 +327,10 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
         const statusBlocks: RichBlock[] = isNowTracking
             ? [
                 paragraph(TRACKING_SCOPE),
-                paragraph(`✅ Умное отслеживание для группы «${esc(group.name)}» <b>включено</b>.`),
-                paragraph(`${esc(config.characterName)} пришлёт в личный чат короткую сводку, когда появятся важные новости или планы.`),
+                paragraph(`✅ Подборка «${esc(group.name)}» добавлена в режим «Выбранные».`),
+                paragraph('Проверь режим сводок в /chatgroups.'),
             ]
-            : [paragraph(`🔕 Отслеживание для группы «${esc(group.name)}» <b>выключено</b>.`)];
+            : [paragraph(`🔕 Подборка «${esc(group.name)}» исключена из режима «Выбранные». Отдельно выбранные группы сохраняются.`)];
 
         await sendStructured(ctx.api as any, chatId, statusBlocks);
 

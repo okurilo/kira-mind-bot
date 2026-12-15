@@ -49,3 +49,8 @@ test('disabled features do not request suggestions or opinions in the model prom
         assert.equal(system.content.includes('напомни [когда]'), assistant && proposals);
     }
 });
+
+test('only known advice categories can scope a feedback preference', () => {
+    assert.equal(review({ kind: 'obstacle' }).opinion?.kind, 'obstacle');
+    assert.equal(review({ kind: 'mute-all' }).opinion?.kind, undefined);
+});

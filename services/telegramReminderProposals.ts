@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { acceptsAdvice, bindAdvice, feedbackButtons, openAdvice, voteAdvice, type AdviceReceipt } from './adviceFeedback';
 import type { Bot } from 'grammy';
 import { InlineKeyboard } from 'grammy';
 import { AppDataSource } from '../data-source';
@@ -36,7 +37,7 @@ export interface TelegramReminderProposal {
     ownerId: number;
     messageId?: number;
 }
-export interface TelegramReminderProposalState { version: 1; proposals: TelegramReminderProposal[]; sentAt: number[] }
+export interface TelegramReminderProposalState { version: 1; proposals: TelegramReminderProposal[]; sentAt: number[]; advice?: AdviceReceipt[] }
 export interface TelegramReminderProposalStore {
     read(): Promise<TelegramReminderProposalState>;
     update<T>(work: (state: TelegramReminderProposalState) => T): Promise<T>;
@@ -151,7 +152,8 @@ export class TelegramReminderProposals {
                     createdAt: now, expiresAt, status: 'delivering' };
                 state.proposals.push(p); state.sentAt.push(now); fresh.push({ ...p });
             }
-            const advice = adviceEnabled ? review.opinion : undefined;
+            const advice = adviceEnabled && review.opinion && acceptsAdvice(state, config.allowedUserId, chatId, review.opinion, now)
+                ? review.opinion : undefined;
             const blocked = advice && state.proposals.some(p => p.chatId === chatId
                 && ['rejected', 'accepted', 'creating'].includes(p.status)
                 && advice.evidence.some(e => e.messageId === p.anchorMessageId));
@@ -162,20 +164,26 @@ export class TelegramReminderProposals {
         const includeOpinion = opinion && (!review.candidates.length || matching)
             && !this.deps.newerMessages(chatId, reviewedThroughId)
             && await this.deps.reserveOpinion(chatId, opinion.evidence.map(e => e.messageId), new Date(now), 'personalAssistant').catch(() => false);
-        if (includeOpinion && !deliver.length && await this.deps.enabled('personalAssistant') && !this.deps.newerMessages(chatId, reviewedThroughId)) {
-            await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, opinion.text));
+        const feedback = includeOpinion ? { id: randomUUID(), owner: config.allowedUserId, chat: chatId, kind: opinion.kind ?? 'other', sent: now } : undefined;
+        if (feedback && opinion && !deliver.length && await this.deps.enabled('personalAssistant') && !this.deps.newerMessages(chatId, reviewedThroughId)) {
+            const sent = await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, opinion.text),
+                { replyMarkup: feedbackButtons(feedback.id) }) as { message_id: number };
+            await this.store.update(state => bindAdvice(state, { ...feedback, message: sent.message_id }));
         }
         for (const p of deliver) {
             try {
                 if (!await this.deps.enabled('reminderProposals') || this.deps.newerMessages(chatId, reviewedThroughId)) {
                     await this.mark(p.id, 'superseded'); continue;
                 }
-                const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, includeOpinion && p === matching && await this.deps.enabled('personalAssistant') ? opinion.text : undefined), { replyMarkup: new InlineKeyboard()
-                    .text('⏰ Да, создать', `tgrem:y:${p.id}`).text('Не нужно', `tgrem:n:${p.id}`) }) as any;
+                const keyboard = new InlineKeyboard().text('⏰ Да, создать', `tgrem:y:${p.id}`).text('Не нужно', `tgrem:n:${p.id}`);
+                const advice = p === matching && await this.deps.enabled('personalAssistant') ? feedback : undefined;
+                const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, advice ? opinion?.text : undefined),
+                    { replyMarkup: advice ? feedbackButtons(advice.id, keyboard) : keyboard }) as any;
                 if (!Number.isSafeInteger(sent?.message_id)) throw Error('Missing proposal delivery receipt');
                 await this.store.update(state => {
                     const current = state.proposals.find(item => item.id === p.id)!;
                     current.status = 'pending'; current.messageId = sent.message_id;
+                    if (advice) bindAdvice(state, { ...advice, message: sent.message_id });
                 });
             } catch {
                 // Unknown delivery must not cause duplicate notifications on the next batch/restart.
@@ -183,6 +191,23 @@ export class TelegramReminderProposals {
             }
         }
         return deliver.length > 0 || Boolean(includeOpinion);
+    }
+    async feedback(ctx: BotContext, data: string): Promise<string> {
+        const owner = config.allowedUserId;
+        const message = ctx.callbackQuery?.message?.message_id;
+        const match = /^tgadv:(helpful|irrelevant|mute):([a-f0-9-]{36})$/.exec(data);
+        if (!match || !uuid.test(match[2]) || !message || ctx.chat?.type !== 'private'
+            || ctx.from?.id !== owner || ctx.chat.id !== owner) return 'Совет недоступен.';
+        return this.store.update(state => voteAdvice(state, owner, message, match[2],
+            match[1] as NonNullable<AdviceReceipt['vote']>, this.deps.now()));
+    }
+    async resetFeedback(ctx: BotContext) {
+        if (ctx.chat?.type !== 'private' || ctx.chat.id !== config.allowedUserId || ctx.from?.id !== config.allowedUserId) return false;
+        await this.store.update(state => { delete state.advice; });
+        return true;
+    }
+    async unvotedAdvice(message: number) {
+        return openAdvice(await this.store.read(), config.allowedUserId, message, this.deps.now())?.id;
     }
     private async mark(id: string, status: Status) {
         await this.store.update(state => { const p = state.proposals.find(item => item.id === id); if (p) p.status = status; });
@@ -223,7 +248,19 @@ export class TelegramReminderProposals {
 }
 export const telegramReminderProposals = new TelegramReminderProposals();
 
+export async function resetAdviceFeedback(ctx: BotContext): Promise<void> {
+    const cleared = await telegramReminderProposals.resetFeedback(ctx).catch(() => undefined);
+    await ctx.reply(cleared === undefined ? 'Не удалось сбросить оценки. Попробуй позже.'
+        : cleared ? 'Оценки советов сброшены. Старые кнопки оценок больше не действуют.'
+        : 'Сброс доступен только владельцу в личном чате.');
+}
+
 export async function handleTelegramReminderProposalCallback(ctx: BotContext, data: string, service = telegramReminderProposals): Promise<boolean> {
+    if (data.startsWith('tgadv:')) {
+        const text = await service.feedback(ctx, data).catch(() => 'Не удалось сохранить оценку. Попробуй позже.');
+        await ctx.answerCallbackQuery({ text, show_alert: true });
+        return true;
+    }
     if (!data.startsWith('tgrem:')) return false;
     if (ctx.from?.id !== config.allowedUserId || ctx.chat?.id !== config.allowedUserId || ctx.chat.type !== 'private') {
         await ctx.answerCallbackQuery({ text: 'Предложение доступно только владельцу в личном чате.' }); return true;
@@ -243,6 +280,14 @@ export async function handleTelegramReminderProposalCallback(ctx: BotContext, da
     const text = result.status === 'expired' ? 'Предложение устарело. Напоминание по этой кнопке не создаётся.'
         : result.status === 'rejected' ? 'Хорошо, напоминание не создаю.'
         : `✅ Напоминание ${result.status === 'already_created' ? 'уже создано' : 'создано'}: <b>${esc(p!.text)}</b><br/>${esc(formatProposalTime(p!.remindAt))} (${esc(USER_TIMEZONE)}).`;
-    await editStructured(ctx.api as any, ctx.chat.id, ctx.callbackQuery!.message!.message_id, [paragraph(text)], { replyMarkup: new InlineKeyboard() }).catch(() => {});
+    const message = ctx.callbackQuery!.message!.message_id;
+    const unvoted = await service.unvotedAdvice(message).catch(() => undefined);
+    if (unvoted) {
+        // Leave the original advice visible while removing only consent controls.
+        await ctx.api.editMessageReplyMarkup(ctx.chat.id, message, { reply_markup: feedbackButtons(unvoted) }).catch(() => {});
+        await ctx.reply(text.replace('<br/>', '\n'), { parse_mode: 'HTML' });
+    } else {
+        await editStructured(ctx.api as any, ctx.chat.id, message, [paragraph(text)], { replyMarkup: new InlineKeyboard() }).catch(() => {});
+    }
     return true;
 }

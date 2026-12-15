@@ -121,7 +121,7 @@ test('activity presets persist the complete selection atomically and actual runt
     const initial = await readUserSettings(); assert.equal(f.writes(),0); assert.deepEqual(initial.activityModes,activityModes());
     let saved = await updateUserSettings(parseSettingsPatch({ activityMode:'maximum' }));
     assert.equal(f.writes(),1);assert.equal(saved.activityMode,'maximum');
-    assert.ok(saved.features.every(feature=>feature.enabled));
+    assert.deepEqual(saved.features.filter(feature => !feature.enabled).map(feature => feature.key).sort(), ['telegramCatchup', 'telegramTopics']);
     assert.equal(saved.features.find(feature=>feature.key==='reflection')!.blockedBy,'telegram');
     assert.equal(await isBackgroundFeatureEnabled('reflection'),false);
     assert.equal(await isBackgroundFeatureEnabled('deferredFacts'),true);

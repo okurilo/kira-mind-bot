@@ -19,6 +19,8 @@ import { sendMessage, sendStructuredBlocks } from "../utils";
 import { esc, heading, table, list, paragraph, footer, RichBlock, renderFallbackHtml } from "../utils/richMessage";
 import { addToHistory } from "../utils/history";
 import { registerMemoryCommands } from "./memoryCommands";
+import { registerTopicCommands } from "./topicCommands";
+import { resetAdviceFeedback } from "../services/telegramReminderProposals";
 import { registerChatGroupCommands } from "./chatGroupCommands";
 import { registerChatPromptWatchCommands } from "./chatPromptWatchCommands";
 import { registerHealthCommands } from "./healthCommands";
@@ -73,6 +75,8 @@ export function registerCommandHandlers(bot: Bot<BotContext>) {
     registerMemoryCommands(bot);
     registerChatPromptWatchCommands(bot);
     registerChatGroupCommands(bot);
+    registerTopicCommands(bot);
+    bot.command('advice_reset', resetAdviceFeedback);
     registerHealthCommands(bot);
     bot.command("tasks", async (ctx) => {
         await sendRecurringTasksMenu(ctx);
@@ -564,6 +568,7 @@ bot.callbackQuery("reflection_refresh", async (ctx) => {
 
 const options = {
     personalAssistant: 'Личный ассистент',
+    telegramCatchup: 'Разобрать пропущенное после перерыва',
     reminderProposals: 'Предлагать напоминания',
     daytimeReflection: 'Срочные события',
     inboxGuardian: 'Вечерний обзор',
@@ -617,7 +622,9 @@ async function buildReflectionStatusMessage(
         `• Дневные советы — ${advice ? 'включены' : 'выключены или на паузе'}`,
         `• Уведомления о непрочитанных — ${unread ? 'включены' : 'выключены или на паузе'}`,
         'Отключение уведомлений о непрочитанных не останавливает анализ.',
-        'Для сводок из групп друзей открой /chatgroups.',
+        'После перерыва можно разобрать до часа пропущенной личной переписки. При первом включении старые сообщения не загружаются.',
+        'Сводки групп — /chatgroups · Темы форумов — /topics',
+        'Сброс оценок советов — /advice\\_reset',
         '✓ включено  ·  ○ выключено  ·  ⏸ на паузе',
         '',
         '*Разбор переписок*',

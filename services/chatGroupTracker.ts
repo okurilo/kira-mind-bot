@@ -3,6 +3,7 @@ import { Bot } from 'grammy';
 import { Api } from 'telegram';
 import { telegramDialogScope } from '../utils/telegramDialogScope';
 import { BotContext } from '../types';
+import { getGroupSummarySettings } from './groupSummarySettings';
 import { ChatGroupRepository } from './ChatGroupRepository';
 import { initTelegramClient } from './telegram';
 import { analyzeTrackedMessages, TrackedMessage } from '../agents/trackingAnalysisAgent';
@@ -18,34 +19,51 @@ const HISTORY_LIMIT = 20;
 const MAX_GROUPS_PER_POLL = 3;
 
 const normalizeTitle = (name: string) => name.trim().toLowerCase();
-type Cursor = { seen: number; reviewedAt: number; groupId: number };
+type Cursor = { seen: number; reviewedAt: number };
+let cursorEpoch: number | undefined;
+let cursorOwner: number | undefined;
 const cursors = new Map<number, Cursor>();
 let nextDelivery = 0;
-let timer: NodeJS.Timeout | undefined;
+let selectionRevision = 0;
 let botRef: Bot<BotContext> | undefined;
 
-export function notifyChatGroupTrackerChange(): void {
-    if (timer) {
-        clearTimeout(timer);
-        scheduleNext();
-    }
+export function notifyChatGroupTrackerChange(id?: number): void {
+    // Even an off/on pair between polls must invalidate the old read and its baseline.
+    selectionRevision++;
+    if (id === undefined) cursors.clear();
+    else cursors.delete(id);
 }
 
-async function stillSelected(owner: number, groupId: number, title: string) {
-    return owner === config.allowedUserId && await isBackgroundFeatureEnabled('chatGroupTracking') &&
-        (await ChatGroupRepository.findAll(owner)).some(g => g.id === groupId && g.isTracking &&
-            g.chatNames.some(name => normalizeTitle(name) === normalizeTitle(title)));
+async function stillSelected(owner: number, id: number, title: string, groupId?: number) {
+    if (owner !== config.allowedUserId || !await isBackgroundFeatureEnabled('chatGroupTracking')) return false;
+    const settings = await getGroupSummarySettings(owner);
+    if (settings.mode === 'off' || settings.epoch !== cursorEpoch) return false;
+    if (settings.mode === 'all' || settings.ids.includes(id)) return true;
+    return groupId !== undefined && (await ChatGroupRepository.findAll(owner)).some(g =>
+        g.id === groupId && g.isTracking && g.chatNames.some(name => normalizeTitle(name) === normalizeTitle(title)));
 }
 
 /** The first snapshot is a baseline. Never replay a backlog after restart or loss of eligibility. */
 export async function pollTrackedGroups(bot: Bot<BotContext>, now = Date.now()): Promise<void> {
     const owner = config.allowedUserId;
+    const revision = selectionRevision;
+    if (owner !== cursorOwner) {
+        cursors.clear();
+        cursorOwner = owner;
+        nextDelivery = 0;
+    }
     if (!owner || !await isBackgroundFeatureEnabled('chatGroupTracking')) {
         cursors.clear();
         return;
     }
-    const groups = (await ChatGroupRepository.findAll(owner)).filter(group => group.isTracking);
-    if (!groups.length) {
+    const settings = await getGroupSummarySettings(owner);
+    if (settings.epoch !== cursorEpoch) {
+        cursors.clear();
+        cursorEpoch = settings.epoch;
+    }
+    const groups = settings.mode === 'selected' ? (await ChatGroupRepository.findAll(owner)).filter(group => group.isTracking) : [];
+    const ids = new Set(settings.ids);
+    if (settings.mode === 'off' || (settings.mode === 'selected' && !ids.size && !groups.length)) {
         cursors.clear();
         return;
     }
@@ -53,45 +71,59 @@ export async function pollTrackedGroups(bot: Bot<BotContext>, now = Date.now()):
     const client = await initTelegramClient({ preloadContacts: false });
     if (!client) return;
     const dialogs = await client.getDialogs({});
-    const selected = new Set<number>();
-    const pending: Array<{ id: number; title: string; groupName: string; cursor: Cursor; checkSize?: Api.TypeInputPeer }> = [];
+    if (revision !== selectionRevision || owner !== config.allowedUserId) return;
+    const legacy = new Map<string, typeof groups[number]>();
     for (const group of groups) {
-        for (const chatName of group.chatNames) {
-            const title = normalizeTitle(chatName);
-            if (!title) continue;
-            const matches = dialogs.filter(d => !d.isUser && normalizeTitle(d.title || d.name || '') === title);
-            if (matches.length !== 1) continue;
-            const dialog = matches[0];
-            const id = Number(dialog.id), latest = dialog.message?.id;
-            if (!Number.isSafeInteger(id) || id >= 0 || !latest || selected.has(id)) continue;
-            const scope = telegramDialogScope(dialog);
-            const checkSize = scope === 'unknownGroup' && dialog.isChannel ? dialog.inputEntity : undefined;
-            if (scope !== 'smallGroup' && !checkSize) continue;
-            selected.add(id);
-            const cursor = cursors.get(id);
-            if (!cursor || cursor.groupId !== group.id) {
-                cursors.set(id, { seen: latest, reviewedAt: 0, groupId: group.id });
-            } else if (latest > cursor.seen && now - cursor.reviewedAt >= REVIEW_INTERVAL_MS) {
-                pending.push({ id, title: dialog.title || dialog.name || chatName, groupName: group.name, cursor, checkSize });
-            }
+        for (const name of group.chatNames) {
+            const key = normalizeTitle(name);
+            if (key && !legacy.has(key)) legacy.set(key, group);
+        }
+    }
+    // A legacy title is safe only when unique. Explicit IDs survive renames and duplicate titles.
+    const counts = new Map<string, number>();
+    if (legacy.size) for (const dialog of dialogs) {
+        if (dialog.isUser) continue;
+        const key = normalizeTitle(dialog.title || dialog.name || '');
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const selected = new Set<number>();
+    const pending: Array<{ id: number; title: string; groupName: string; groupId?: number; snapshot: number; cursor: Cursor; checkSize?: Api.TypeInputPeer }> = [];
+    for (const dialog of dialogs) {
+        const id = Number(dialog.id), latest = dialog.message?.id;
+        if (!Number.isSafeInteger(id) || id >= 0 || !latest || selected.has(id)) continue;
+        const title = dialog.title || dialog.name || '';
+        const key = normalizeTitle(title);
+        const group = counts.get(key) === 1 ? legacy.get(key) : undefined;
+        if (settings.mode !== 'all' && !ids.has(id) && !group) continue;
+        const scope = telegramDialogScope(dialog);
+        const checkSize = scope === 'unknownGroup' && dialog.isChannel ? dialog.inputEntity : undefined;
+        if (scope !== 'smallGroup' && !checkSize) continue;
+        selected.add(id);
+        const cursor = cursors.get(id);
+        if (!cursor) {
+            cursors.set(id, { seen: latest, reviewedAt: 0 });
+        } else if (latest > cursor.seen && now - cursor.reviewedAt >= REVIEW_INTERVAL_MS) {
+            pending.push({ id, title: title || 'Без названия', groupName: group?.name || 'Сводка группы', groupId: group?.id, snapshot: latest, cursor, checkSize });
         }
     }
     for (const id of cursors.keys()) if (!selected.has(id)) cursors.delete(id);
     pending.sort((a, b) => a.cursor.reviewedAt - b.cursor.reviewedAt);
-    for (const { id, title, groupName, cursor, checkSize } of pending.slice(0, MAX_GROUPS_PER_POLL)) {
+    for (const { id, title, groupName, groupId, snapshot, cursor, checkSize } of pending.slice(0, MAX_GROUPS_PER_POLL)) {
+        // A failing lookup consumes its slot as well; let untried groups go first on the next poll.
+        cursor.reviewedAt = now;
         try {
-            if (!await stillSelected(owner, cursor.groupId, title)) continue;
+            if (!await stillSelected(owner, id, title, groupId) || revision !== selectionRevision) continue;
             // Api.Channel may omit participantsCount. Only request the full metadata for
             // an active selected supergroup. Do not fetch history if size remains unknown.
             if (checkSize) {
-                cursor.reviewedAt = now;
                 const { fullChat } = await client.invoke(new Api.channels.GetFullChannel({ channel: checkSize }));
                 if (!(fullChat instanceof Api.ChannelFull) ||
                     telegramDialogScope({ isGroup: true, entity: fullChat }) !== 'smallGroup') {
-                    cursors.delete(id);
+                    cursor.seen = snapshot;
                     continue;
                 }
             }
+            if (revision !== selectionRevision) return;
             const messages = await client.getMessages(id, { limit: HISTORY_LIMIT, minId: cursor.seen });
             const fresh = [...messages].filter(m => m.id > cursor.seen)
                 .sort((a, b) => a.id - b.id).slice(-HISTORY_LIMIT);
@@ -110,13 +142,13 @@ export async function pollTrackedGroups(bot: Bot<BotContext>, now = Date.now()):
                 continue;
             }
             const result = await withBackgroundAiTask('tracked-chat', `${owner}:${id}:${cursor.seen}:${latest}`, async () => {
-                if (!await stillSelected(owner, cursor.groupId, title)) return null;
-                cursor.reviewedAt = now;
+                if (!await stillSelected(owner, id, title, groupId) || revision !== selectionRevision) return null;
                 return analyzeTrackedMessages(title, groupName, incoming);
             });
+            if (revision !== selectionRevision) return;
             if (!result) continue;
             cursor.seen = latest;
-            if (!result.isImportant || !await stillSelected(owner, cursor.groupId, title)) continue;
+            if (!result.isImportant || !await stillSelected(owner, id, title, groupId) || revision !== selectionRevision) continue;
             const blocks: RichBlock[] = [
                 heading(`📡 ${esc(groupName.slice(0, 80))} · ${esc(title.slice(0, 100))}`, 3),
                 blockquote(esc(result.notificationText)),
@@ -133,8 +165,7 @@ export async function pollTrackedGroups(bot: Bot<BotContext>, now = Date.now()):
 }
 
 function scheduleNext(): void {
-    timer = setTimeout(async () => {
-        timer = undefined;
+    setTimeout(async () => {
         try {
             await pollTrackedGroups(botRef!);
         } catch {

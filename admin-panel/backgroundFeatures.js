@@ -12,7 +12,7 @@ function resolvePreferences(rows, vars) {
     const value = stored.get(settingKey(key)) ?? (key === 'reflection' ? stored.get('KiraMindBot:reflection_mode_enabled') : undefined);
     const raw = vars[definition.envKey];
     const enabled = value === undefined
-      ? (vars.KIRA_PUBLIC_ACCOUNT === 'true' ? false : raw == null || raw === '' ? !['personalAssistant', 'overdueReminders'].includes(key) && !(key === 'telegramReading' && vars.KIRA_TENANT_ID)
+      ? (vars.KIRA_PUBLIC_ACCOUNT === 'true' ? false : raw == null || raw === '' ? !['personalAssistant', 'overdueReminders', 'telegramCatchup', 'telegramTopics'].includes(key) && !(key === 'telegramReading' && vars.KIRA_TENANT_ID)
         : ['true', '1', 'yes', 'on'].includes(String(raw).trim().toLowerCase()))
       : value === 'true';
     return [key, enabled];

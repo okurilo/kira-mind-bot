@@ -133,7 +133,9 @@ docker compose -f docker-compose.server.yml -f docker-compose.accounts.yml up -d
 | `overdueReminders` | Ежедневный обзор личных просрочек без AI |
 | `inboxGuardian` | Вечерний обзор незакрытых вопросов в переписке |
 | `dmReport` | Напоминания о непрочитанных |
-| `chatGroupTracking` | Сводки по выбранным небольшим группам |
+| `chatGroupTracking` | Сводки групп по режиму из /chatgroups |
+| `telegramCatchup` | Разбор пропущенных личных сообщений после перерыва, требует `reflection` |
+| `telegramTopics` | Сводки отдельных тем из /topics, требует `telegramReading` |
 | `chatPromptWatchers` | Наблюдение за чатами по сохранённым условиям |
 | `deferredFacts` | Память из прямых разговоров с Кирой |
 | `memoryConsolidation` | Упорядочивание памяти |

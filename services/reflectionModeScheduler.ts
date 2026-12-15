@@ -1,7 +1,8 @@
 import { Bot } from 'grammy';
 import { BotContext } from '../types';
-import { processBuffers } from './reflectionModeService';
-import { subscribeToNewMessages } from '../agents/readMessagesAgent';
+import { processBuffers, queueMessage } from './reflectionModeService';
+import { tickTelegramCatchup } from './telegramCatchup';
+import { hasActivePersonalSubscription, subscribeToNewMessages } from '../agents/readMessagesAgent';
 import { devLog } from '../utils';
 
 /** Интервал запуска цикла обработки буферов — каждые 5 минут */
@@ -10,26 +11,29 @@ const INTERVAL_MS = 5 * 60 * 1000;
 let timer: NodeJS.Timeout | undefined;
 let isRunning = false;
 
-function ensureSubscription(): void {
-    void subscribeToNewMessages().catch(() => console.warn('[reflectionScheduler] Telegram subscription unavailable'));
+async function tick(bot: Bot<BotContext>, startup: boolean): Promise<void> {
+    if (isRunning) return;
+    isRunning = true;
+    try {
+        try {
+            const restored = startup || !hasActivePersonalSubscription();
+            await subscribeToNewMessages();
+            if (hasActivePersonalSubscription()) await tickTelegramCatchup(queueMessage, restored);
+        } catch {
+            console.warn('[reflectionScheduler] Telegram subscription or recovery unavailable');
+        }
+        if (!startup) await processBuffers(bot);
+    } catch (e) {
+        console.error('[reflectionScheduler] Unhandled error:', e);
+    } finally {
+        isRunning = false;
+    }
 }
 
 export function startReflectionModeScheduler(bot: Bot<BotContext>): void {
     if (timer) return;
-
-    ensureSubscription();
-    timer = setInterval(async () => {
-        ensureSubscription();
-        if (isRunning) return;
-        isRunning = true;
-        try {
-            await processBuffers(bot);
-        } catch (e) {
-            console.error('[reflectionScheduler] Unhandled error:', e);
-        } finally {
-            isRunning = false;
-        }
-    }, INTERVAL_MS);
+    void tick(bot, true);
+    timer = setInterval(() => void tick(bot, false), INTERVAL_MS);
 
     devLog('[reflectionScheduler] Started (interval: 5 min)');
 }

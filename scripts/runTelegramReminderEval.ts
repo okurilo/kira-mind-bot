@@ -21,6 +21,8 @@ async function main() {
             assert.ok(parsed?.reminderReview, 'Missing prescreen review');
             assert.equal(review.candidates.length, item.expected);
             if (item.opinion instanceof RegExp) assert.match(review.opinion?.text ?? '', item.opinion);
+            if (item.id === 'secretary-undated') assert.equal(review.opinion?.kind, 'commitment');
+            if (item.id === 'secretary-obstacle') assert.equal(review.opinion?.kind, 'obstacle');
             if (item.opinion === false) assert.equal(review.opinion, undefined);
             if ('text' in item && item.text) assert.match(review.candidates[0].text, item.text);
             if ('day' in item && item.day) assert.equal(review.candidates[0].remindAt.slice(0, 10), item.day);

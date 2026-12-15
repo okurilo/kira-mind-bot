@@ -622,6 +622,12 @@
                       "dmReport": {
                         "type": "boolean"
                       },
+                      "telegramCatchup": {
+                        "type": "boolean"
+                      },
+                      "telegramTopics": {
+                        "type": "boolean"
+                      },
                       "chatGroupTracking": {
                         "type": "boolean"
                       },
@@ -2814,6 +2820,8 @@
                     "overdueReminders",
                     "inboxGuardian",
                     "dmReport",
+                    "telegramCatchup",
+                    "telegramTopics",
                     "chatGroupTracking",
                     "chatPromptWatchers",
                     "deferredFacts",
@@ -2857,6 +2865,8 @@
                     "overdueReminders",
                     "inboxGuardian",
                     "dmReport",
+                    "telegramCatchup",
+                    "telegramTopics",
                     "chatGroupTracking",
                     "chatPromptWatchers",
                     "deferredFacts",
@@ -3697,6 +3707,8 @@
                 "overdueReminders",
                 "inboxGuardian",
                 "dmReport",
+                "telegramCatchup",
+                "telegramTopics",
                 "chatGroupTracking",
                 "chatPromptWatchers",
                 "deferredFacts",
