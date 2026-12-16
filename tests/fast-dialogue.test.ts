@@ -31,7 +31,7 @@ import { UiService } from '../generative-ui/service';
 import { MemoryUiStore } from './helpers/generativeUi';
 import { ApiActionTokens } from '../api/actionTokens';
 import { UI_CATALOG_V2 } from '../generative-ui/contracts';
-import { buildCurrentCharacterScene } from '../utils/assistantSelfPhoto';
+import * as life from '../services/kiraLifeScheduler';
 import { formatPromptDateTime } from '../utils/time';
 
 const OWNER = 740001;
@@ -62,45 +62,42 @@ function foreground(t: TestContext, value = classification()) {
 }
 
 test('self-contained question returns the answer in the routing call, without memory or a second model', async t => {
+    const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
     const calls = foreground(t);
     const stage = t.mock.method(DialogueJobRepository, 'stage', async () => { throw new Error('No background work needed'); });
     const result = await processMessage(ctx(), 'Объясни рекурсию', false, '', [], undefined, { fastDialogue: true });
+    assert.equal(lifeRead.mock.callCount(), 0);
     assert.match(result.responseText, /Рекурсия/); assert.equal(result.fastResponse, true);
     assert.equal(result.skipOptionalFollowups, true); assert.equal(result.dialogueJobId, undefined);
     assert.equal(calls.ai.mock.callCount(), 1); assert.equal(calls.recall.mock.callCount(), 0); assert.equal(calls.answer.mock.callCount(), 0); assert.equal(stage.mock.callCount(), 0);
 });
 
-test('the same local period has one scene, including the night across midnight', () => {
-    const timeZone = 'America/New_York';
-    const sceneAt = (value: string) => buildCurrentCharacterScene(new Date(value), timeZone);
-    const night = sceneAt('2026-12-03T03:00:00Z');
-    assert.match(night.prompt, /\(ночь\).*Одежда:/u);
-    assert.ok(night.prompt.includes(night.activity));
-    assert.deepEqual(sceneAt('2026-12-03T10:59:59Z'), night);
-    const morning = sceneAt('2026-12-03T11:00:00Z');
-    assert.match(morning.prompt, /\(утро\)/u);
-    assert.notEqual(morning.activity, night.activity);
-    assert.deepEqual(sceneAt('2026-12-03T16:59:59Z'), morning);
-    assert.notEqual(sceneAt('2026-12-04T11:00:00Z').activity, morning.activity);
-    assert.notEqual(sceneAt('2026-12-06T11:00:00Z').activity, morning.activity);
-    assert.match(buildCurrentCharacterScene(new Date('2026-12-03T11:00:00Z'), 'Asia/Tokyo').prompt, /\(вечер\)/u);
+test('a missing current activity routes to the personal conversation without trusting an invented draft', async t => {
+    const read = t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
+    const calls = foreground(t);
+    const result = await processMessage(ctx(), 'Что ты сейчас делаешь?', false, '', [], undefined, { fastDialogue: true });
+    assert.equal(result.responseText, 'Полный синхронный ответ.');
+    assert.equal(calls.answer.mock.callCount(), 1);
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(read.mock.calls[0].arguments[1], false);
 });
 
 test('a current activity question can be answered in the fast call using the shared local scene', async t => {
     const now = new Date('2026-12-03T16:10:00Z');
     t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
-    const scene = buildCurrentCharacterScene(now);
+    const scene = 'Я на репетиции в студии. Испытываю новый микрофон.';
+    t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
     const value = classification();
-    value.fastReply!.answer = `Сейчас ${scene.activity}.`;
+    value.fastReply!.answer = scene;
     const calls = foreground(t, value);
     const result = await processMessage(ctx(), 'Чем ты сейчас занимаешься?', false, '', [], undefined, { fastDialogue: true });
-    assert.equal(result.responseText, `Сейчас ${scene.activity}.`);
+    assert.equal(result.responseText, scene);
     assert.equal(result.fastResponse, true);
     assert.equal(calls.ai.mock.callCount(), 1);
     assert.equal(calls.recall.mock.callCount(), 0);
     assert.equal(calls.answer.mock.callCount(), 0);
     const [, { messages }] = calls.ai.mock.calls[0].arguments as any[];
-    assert.ok(messages[0].content.includes(scene.prompt));
+    assert.ok(messages[1].content.includes(scene));
     assert.match(messages[0].content, /скажи, что думаешь и почему/u);
     assert.ok(messages[1].content.includes(formatPromptDateTime(now)));
 });

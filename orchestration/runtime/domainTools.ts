@@ -222,7 +222,7 @@ export function domainTools(): ToolDefinition[] {
             name: 'images.generate', skill: 'image-creation', effect: 'state', ownerOnly: false,
             description: 'Сгенерировать изображение. Использует существующие настройки и обязательный референс персонажа.',
             inputSchema: objectSchema({ prompt: textSchema('Описание изображения') }),
-            async execute(args, context) { return processingOutput(await imageGenerationAgent(String(args.prompt), context.isForwarded, context.forwardFrom, context.messageHistory, context.memoryContext)); },
+            async execute(args, context) { return processingOutput(await imageGenerationAgent(String(args.prompt), context.isForwarded, context.forwardFrom, context.messageHistory, context.memoryContext, context.recurringTaskRun ? undefined : context.ctx)); },
         },
         {
             name: 'health.request', skill: 'health-diary', effect: 'state', ownerOnly: true,

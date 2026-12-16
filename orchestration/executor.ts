@@ -700,7 +700,7 @@ export async function executePlan(params: ExecutePlanParams): Promise<Processing
             case 'imageGeneration': {
                 await notifyProgress('imageGeneration');
                 const imgRes = await safeStep('imageGeneration', () => imageGenerationAgent(
-                    message, isForwarded, forwardFrom, messageHistory, enrichedContextFromMemory || ''
+                    message, isForwarded, forwardFrom, messageHistory, enrichedContextFromMemory || '', ctx
                 ));
                 if (imgRes === null) return { responseText: 'Не удалось сгенерировать изображение. Попробуй ещё раз 🙏', botReaction: classification.details?.botReaction };
                 imgRes.botReaction = classification.details?.botReaction;

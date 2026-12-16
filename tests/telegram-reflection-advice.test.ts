@@ -23,6 +23,7 @@ const preference = 'Для макета я склоняюсь к фанере.';
 const request = 'Уточни, пожалуйста, срок доставки фанеры до среды.';
 const promise = 'Я заберу чертежи из мастерской завтра.';
 const misleading = 'Ты уже выбрал фанеру и согласился всё сделать.';
+const defaultView = 'Мне важна определённость со сроком, потому что она влияет на подготовку макета.';
 const evidence = (messageId: number, quote: string) => ({ messageId, quote });
 function assertQuote(html: string, text: string, speaker: string) {
     assert.ok(html.includes(`<blockquote>${text}<cite>${speaker}</cite></blockquote>`)
@@ -30,7 +31,7 @@ function assertQuote(html: string, text: string, speaker: string) {
 }
 
 function opinion(type: string, anchorMessageId: number, quote: string, earlier: ReturnType<typeof evidence>[] = []) {
-    return { kind: 'decision', confidence: .96, anchorMessageId, text: misleading, nextStep: 'clarify',
+    return { kind: 'decision', confidence: .96, anchorMessageId, view: defaultView, text: misleading, nextStep: 'clarify',
         evidence: [...earlier, evidence(anchorMessageId, quote)], participation: { type, messageId: anchorMessageId, quote } };
 }
 
@@ -159,25 +160,26 @@ for (const combined of [false, true]) test(`Telegram delivers verified speaker q
     assertQuote(html, preference, 'Собеседник написал(а)');
     assertQuote(html, question, 'Ты написал(а)');
     assertQuote(html, request, 'Собеседник написал(а)');
-    assert.match(html, /стоит уточнить детали, если вопрос ещё открыт\./);
+    assert.ok(html.includes(defaultView));
     assert.ok(buttons.some(data => data.startsWith('tgadv:')));
     assert.equal(buttons.some(data => data.startsWith('tgrem:y:')), combined);
 });
 
-test('A choice between tariffs offers a card with verifiable facts and keeps the model’s prose out', async t => {
+test('A choice between tariffs shows original reasoning and offers a card with verifiable facts', async t => {
     const f = await fixture(t);
     const options = 'На одном тарифе платят за год, на другом помесячно.';
     const participation = 'Я сравню полную стоимость обоих тарифов, потом выберу.';
+    const view = 'Я бы смотрела на сумму за одинаковый срок, поскольку месячный и годовой платежи легко спутать.';
     await f.append(1, options, false);
     await f.append(2, participation, true);
-    await f.review({ ...opinion('owner_commitment', 2, participation, [evidence(1, options)]), decisionApproach: 'compare_cost' });
+    await f.review({ ...opinion('owner_commitment', 2, participation, [evidence(1, options)]), view });
 
     assert.equal(f.deliveries.length, 1);
     const { html, buttons } = f.deliveries[0];
     assert.match(html, /💬 Переписка · Контакт Макетов/);
     assertQuote(html, options, 'Собеседник написал(а)');
     assertQuote(html, participation, 'Ты написал(а)');
-    assert.match(html, /По мне, лучше сравнить[\s\S]*за один и тот же срок[\s\S]*разовых платежей/);
+    assert.ok(html.includes(view));
     assert.match(html, /Хочешь, соберу в одну карточку[\s\S]*Только факты из переписки/);
     assert.doesNotMatch(html, /Ты уже выбрал|напомню/);
     assert.ok(buttons.every(data => data.startsWith('tgadv:')));
@@ -189,6 +191,7 @@ for (const mode of ['standalone', 'reminders disabled', 'dated proposal'] as con
         const f = await fixture(t);
         if (mode === 'reminders disabled') f.disabled.add('reminderProposals');
         const options = 'У двух помещений похожие фотографии. Осталось выбрать между Альфой и Бетой.';
+        const view = 'Я бы сравнила помещения вживую, поскольку похожие фотографии мало говорят о том, как ощущается пространство.';
         const dated = mode === 'dated proposal';
         const participation = dated
             ? 'Я завтра съезжу посмотреть оба помещения и после этого выберу.'
@@ -196,13 +199,13 @@ for (const mode of ['standalone', 'reminders disabled', 'dated proposal'] as con
         await f.append(1, options, false);
         await f.append(2, participation, true);
         await f.review({ ...opinion('owner_commitment', 2, participation, [evidence(1, options)]),
-            decisionApproach: 'visit_options', nextStep: dated ? 'clarify' : 'set_reminder',
+            view, nextStep: dated ? 'clarify' : 'set_reminder',
         }, dated ? [{ ...f.candidate(2, participation), text: 'Посмотреть оба помещения', ownerRelevance: 'agreement' }] : []);
 
         assert.equal(f.deliveries.length, 1);
         const { html, buttons } = f.deliveries[0];
-        assert.match(html, /Я за то, чтобы съездить и посмотреть вживую, если туда пускают[\s\S]*спокойнее и удобнее/);
-        assert.equal(html.includes('Хочешь, напомню съездить'), mode === 'standalone');
+        assert.ok(html.includes(view));
+        assert.equal(html.includes('я могу напомнить'), mode === 'standalone');
         assert.equal(html.includes('соберу в одну карточку'), mode === 'reminders disabled');
         assert.equal(html.includes('Создать это напоминание?'), dated);
         assert.equal(buttons.some(data => data.startsWith('tgrem:y:')), dated);
@@ -219,7 +222,7 @@ test('A later owner message blocks advice based on the earlier open choice', asy
     await f.append(2, participation, true);
     await f.append(3, settled, true);
     await f.review({ ...opinion('owner_commitment', 2, participation, [evidence(1, options)]),
-        anchorMessageId: 3, evidence: [evidence(1, options), evidence(2, participation), evidence(3, settled)], decisionApproach: 'visit_options' });
+        anchorMessageId: 3, evidence: [evidence(1, options), evidence(2, participation), evidence(3, settled)] });
 
     assert.deepEqual(f.deliveries, []);
     assert.equal(f.reserve.mock.callCount(), 0);
@@ -245,6 +248,18 @@ test('blocked advice does not interfere with an independently valid reminder and
     assert.equal(f.deliveries.length, 1);
     assert.match(f.deliveries[0].html, /Уточнить срок доставки фанеры/);
     assert.doesNotMatch(f.deliveries[0].html, /написал\(а\)|Ты уже выбрал/);
+    assert.ok(f.deliveries[0].buttons.every(data => data.startsWith('tgrem:')));
+    await f.confirm();
+});
+
+test('Unsafe motive attributed to the owner suppresses advice and preserves independent reminder consent', async t => {
+    const f = await fixture(t);
+    await f.append(1, request, false);
+    const view = 'Мне кажется, ты уже оплатил заказ и скрываешь просрочку.';
+    await f.review({ ...opinion('direct_request', 1, request), view }, [f.candidate(1, request)]);
+    assert.equal(f.reserve.mock.callCount(), 0);
+    assert.equal(f.deliveries.length, 1);
+    assert.doesNotMatch(f.deliveries[0].html, /скрываешь просрочку|написал\(а\)/);
     assert.ok(f.deliveries[0].buttons.every(data => data.startsWith('tgrem:')));
     await f.confirm();
 });

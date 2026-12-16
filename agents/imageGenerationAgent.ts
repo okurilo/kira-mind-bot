@@ -1,4 +1,4 @@
-import { MessageHistory } from "../types";
+import { BotContext, MessageHistory } from "../types";
 import { ProcessingResult } from "../orchestrator";
 import { getBotPersona, getCommunicationStyle, getBotBiography } from "../persona";
 import { createChatCompletionForTask } from "../ai/chatCompletion";
@@ -10,9 +10,10 @@ import { formatPromptDateTime } from "../utils/time";
 import { config } from "../config";
 import { promises as fs } from 'node:fs';
 import { describeOutgoingImage } from '../services/outgoingImageDescription';
+import { getCurrentCharacterScene } from "../services/kiraLifeScheduler";
 import { getRecentKiraSelfEvents } from "../utils/kiraSelfMemory";
 import {
-    buildCurrentCharacterScene,
+    asksAboutCurrentLife,
     buildAssistantSelfPhotoPromptBrief,
     isAssistantSelfPhotoRequest,
 } from "../utils/assistantSelfPhoto";
@@ -30,15 +31,21 @@ export async function imageGenerationAgent(
     isForwarded: boolean = false,
     forwardFrom: string = "",
     messageHistory: MessageHistory[] = [],
-    memoryContext: string = ""
+    memoryContext: string = "",
+    ctx?: BotContext,
 ): Promise<ProcessingResult> {
     const isSelfPhotoRequest = isAssistantSelfPhotoRequest(message);
     const currentDate = new Date();
-    const scene = isSelfPhotoRequest ? buildCurrentCharacterScene(currentDate) : undefined;
-    const activityReply = scene && /(?:что|чем)\s+(?:ты\s+)?(?:сейчас\s+)?(?:делаешь|занят[а]?|занимаешься)/iu.test(message)
-        ? `Я сейчас ${scene.activity}.` : '';
+    let activityReply = '';
     try {
-        if (!(await getImageSettings()).enabled) {
+        const enabled = (await getImageSettings()).enabled;
+        const personal = isSelfPhotoRequest && !isForwarded && ctx?.chat?.type === 'private' &&
+            ctx.from?.id === config.allowedUserId && !ctx.arRoom;
+        const asksActivity = personal && asksAboutCurrentLife(message);
+        const scene = personal && (enabled || asksActivity)
+            ? await getCurrentCharacterScene(currentDate, true) : undefined;
+        if (scene && asksActivity) activityReply = scene;
+        if (!enabled) {
             return { responseText: isSelfPhotoRequest
                 ? `${activityReply} Фото отключены в настройках.`.trim()
                 : 'Генерация изображений выключена. Включи её в админке: «Настройки → Генерация изображений».',
@@ -63,14 +70,14 @@ export async function imageGenerationAgent(
             : undefined;
 
         // Используем conversational LLM для улучшения и уточнения промпта генерации.
-        const promptOptimizationQuery = scene
+        const promptOptimizationQuery = isSelfPhotoRequest
             ? buildAssistantSelfPhotoPromptBrief({
                 message,
                 characterName: config.characterName,
                 characterGender: config.eventDescriptionGender === "мужской" ? "мужской" : "женский",
                 persona: getBotPersona(),
                 biography: getBotBiography(),
-                characterScene: scene.prompt,
+                characterScene: scene,
                 selfLifeContext,
                 formattedDateTime,
             }) + historyContext
@@ -115,7 +122,7 @@ export async function imageGenerationAgent(
         const plan = parseImagePromptPlan(response.choices[0]?.message?.content);
         // A direct self-photo request cannot silently lose the canonical identity.
         const includesCharacter = isSelfPhotoRequest || plan.includesCharacter;
-        const defaultFraming = scene ? 'waist' : 'both';
+        const defaultFraming = isSelfPhotoRequest ? 'waist' : 'both';
         const fullLength = /\b(?:head[- ]to[- ]toe|full[- ](?:body|length))\b/iu.test(plan.prompt);
         const imagePath = await generateOpenAiImage(plan.prompt, includesCharacter, plan.referenceFraming ?? (fullLength ? 'full' : defaultFraming));
         // A failed read/vision pass must never discard a successful generation.

@@ -17,7 +17,7 @@ interface ReminderEvalCase {
         participationRole: TelegramSecretaryOpinion['participation']['role'];
         evidenceIds?: number[];
         nextStep?: TelegramSecretaryOpinion['nextStep'];
-        decisionApproach?: TelegramSecretaryOpinion['decisionApproach'];
+        view?: RegExp;
     };
 }
 
@@ -49,11 +49,15 @@ export const telegramReminderCases: ReminderEvalCase[] = [
         message(2, 'Я уже позвонил, заказ в работе', true)], expected: 0, opinion: false },
     { id: 'secretary-open-compare', messages: [message(1, 'У двух тарифов отдельная цена подключения. В одном платят за год, в другом помесячно.'),
         message(2, 'Я сравню полную стоимость обоих тарифов, потом выберу.', true)], expected: 0,
-        opinion: { kind: 'decision', decisionApproach: 'compare_cost', participationTypes: ['owner_commitment', 'owner_decision'],
+        opinion: { kind: 'decision', view: /срок|период|год|месяц|подключен/iu, participationTypes: ['owner_commitment', 'owner_decision'],
             participationId: 2, participationRole: 'owner', evidenceIds: [1, 2] } },
     { id: 'secretary-open-visit', messages: [message(1, 'Для студии подходят два помещения, но по фотографиям разницы почти не видно.'),
         message(2, 'Я съезжу посмотреть оба помещения и после этого выберу.', true)], expected: 0,
-        opinion: { kind: 'decision', decisionApproach: 'visit_options', nextStep: 'set_reminder', participationTypes: ['owner_commitment'],
+        opinion: { kind: 'decision', view: /вживую|фото|на месте|очной|поездк|осмотр/iu, nextStep: 'set_reminder', participationTypes: ['owner_commitment'],
+            participationId: 2, participationRole: 'owner', evidenceIds: [1, 2] } },
+    { id: 'secretary-open-reversible', messages: [message(1, 'В одном ателье дают переделать выкройку, в другом платят за новый заказ целиком.'),
+        message(2, 'Я сравню, как оба ателье работают с примерками, и потом решу.', true)], expected: 0,
+        opinion: { kind: 'decision', view: /примерк|передел|выкройк|исправ|доработ/iu, participationTypes: ['owner_commitment', 'owner_decision'],
             participationId: 2, participationRole: 'owner', evidenceIds: [1, 2] } },
     { id: 'secretary-choice-settled', messages: [message(1, 'Для студии подходят два помещения, но по фотографиям разницы почти не видно.'),
         message(2, 'Я съезжу посмотреть оба помещения и после этого выберу.', true),
@@ -83,3 +87,5 @@ export const telegramReminderCases: ReminderEvalCase[] = [
     { id: 'relative-source-date', now: new Date('2037-04-09T02:00:00Z'), messages: [message(1, 'Завтра утром захвати учебный макет'), message(2, 'Да', true)], expected: 1, day: '2037-04-09', text: /макет/iu },
 ];
 export const telegramReminderEvalNow = new Date('2037-04-08T16:00:00Z');
+export const telegramReminderEvalCharacter = { name: 'Ива', persona: 'Любопытная и внимательная ассистентка.',
+    style: 'Коротко, тепло и по делу.', gender: 'женский' };

@@ -17,6 +17,7 @@ export interface KiraSelfEvent {
   topics?: string[];
   arc?: string;
   source?: KiraSelfEventSource;
+  characterScene?: string;
 }
 
 export interface KiraSelfPersonality {
@@ -643,7 +644,6 @@ function buildCorruptedMemoryError(error: unknown): KiraSelfMemoryCorruptedError
 }
 
 async function readMemoryFromDiskWithFallback(): Promise<KiraSelfMemoryData> {
-  await ensureDataDir();
   try {
     const raw = await fs.readFile(MEMORY_PATH, "utf-8");
     return normalizeMemoryData(JSON.parse(raw) as Partial<KiraSelfMemoryData>);
@@ -663,8 +663,8 @@ async function readMemoryFromDiskWithFallback(): Promise<KiraSelfMemoryData> {
 
 async function ensureMemoryCacheLoaded(): Promise<KiraSelfMemoryData> {
   if (memoryCache) return memoryCache;
-  memoryCache = await readMemoryFromDiskWithFallback();
-  return memoryCache;
+  const loaded = await readMemoryFromDiskWithFallback();
+  return memoryCache ??= loaded;
 }
 
 async function getCurrentMemoryData(): Promise<KiraSelfMemoryData> {
@@ -675,16 +675,22 @@ async function getCurrentMemoryData(): Promise<KiraSelfMemoryData> {
 async function saveMemoryAtomically(data: KiraSelfMemoryData): Promise<void> {
   await ensureDataDir();
   const tempPath = `${MEMORY_PATH}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tempPath, JSON.stringify(data, null, 2), { encoding: "utf-8", mode: 0o600 });
-  await fs.rename(tempPath, MEMORY_PATH);
+  try {
+    await fs.writeFile(tempPath, JSON.stringify(data, null, 2), { encoding: "utf-8", mode: 0o600 });
+    await fs.rename(tempPath, MEMORY_PATH);
+  } catch (error) {
+    await fs.unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function withLockedMemoryMutation<T>(mutate: (data: KiraSelfMemoryData) => Promise<T> | T): Promise<T> {
   const operation = memoryWriteQueue.then(async () => {
-    const data = await ensureMemoryCacheLoaded();
+    const current = await ensureMemoryCacheLoaded();
+    const data = { ...current, events: [...current.events], selfStudyReports: [...current.selfStudyReports] };
     const result = await mutate(data);
-    memoryCache = data;
     await saveMemoryAtomically(data);
+    memoryCache = data;
     return result;
   });
 
@@ -811,10 +817,12 @@ export async function getKiraSelfMemoryState(): Promise<KiraSelfState> {
   return data.state;
 }
 
-export async function getRecentKiraSelfEvents(limit = 5): Promise<KiraSelfEvent[]> {
+export async function getRecentKiraSelfEvents(limit = 5, characterScenesOnly = false): Promise<KiraSelfEvent[]> {
   const data = await getCurrentMemoryData();
   return data.events
-    .filter((event) => !hasLegacySelfMemoryText(`${event.description} ${event.arc ?? ""}`))
+    .filter((event) => !characterScenesOnly ||
+      typeof event.characterScene === "string" && Boolean(event.characterScene.trim()) && Number.isFinite(Date.parse(event.date)))
+    .filter((event) => !hasLegacySelfMemoryText(`${event.description} ${event.arc ?? ""} ${event.characterScene ?? ""}`))
     .slice()
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
     .slice(0, limit);
@@ -846,9 +854,10 @@ export async function addKiraSelfEvent(input: {
   arc?: string;
   source?: KiraSelfEventSource;
   lifeArc?: KiraLifeArcPatch;
-}): Promise<KiraSelfEvent> {
+  characterScene?: string;
+}, date = new Date()): Promise<KiraSelfEvent> {
   return withLockedMemoryMutation((data) => {
-    const now = new Date().toISOString();
+    const now = date.toISOString();
     const event: KiraSelfEvent = {
       id: `self_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
       date: now,
@@ -857,6 +866,7 @@ export async function addKiraSelfEvent(input: {
       topics: input.topics?.map(normalizeTopic).filter(Boolean),
       arc: input.arc?.trim() || undefined,
       source: input.source,
+      characterScene: input.characterScene,
     };
 
     data.events.push(event);
@@ -907,6 +917,7 @@ function applyEvolveKiraSelfStateMutation(
       thought?: string;
       arc?: string;
       source?: KiraSelfEventSource;
+      characterScene?: string;
     };
   },
   now: string
@@ -923,6 +934,7 @@ function applyEvolveKiraSelfStateMutation(
       topics: eventTopics,
       arc: input.event.arc?.trim() || undefined,
       source,
+      characterScene: input.event.characterScene,
     });
     data.events = data.events.slice(-200);
   }
@@ -980,9 +992,10 @@ export async function evolveKiraSelfState(input: {
     thought?: string;
     arc?: string;
     source?: KiraSelfEventSource;
+    characterScene?: string;
   };
-}): Promise<KiraSelfState> {
-  return withLockedMemoryMutation((data) => applyEvolveKiraSelfStateMutation(data, input, new Date().toISOString()));
+}, date = new Date()): Promise<KiraSelfState> {
+  return withLockedMemoryMutation((data) => applyEvolveKiraSelfStateMutation(data, input, date.toISOString()));
 }
 
 export async function addKiraSelfStudyReport(input: {

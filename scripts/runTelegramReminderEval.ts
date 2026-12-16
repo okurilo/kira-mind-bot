@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createChatCompletionForTask } from '../ai/chatCompletion';
 import { reflectionPrescreenMessages, normalizeReminderReview } from '../ai/telegramReminderReview';
 import { parseLLMJson } from '../utils';
-import { telegramReminderCases, telegramReminderEvalNow } from '../tests/fixtures/telegramReminderCases';
+import { telegramReminderCases, telegramReminderEvalCharacter, telegramReminderEvalNow } from '../tests/fixtures/telegramReminderCases';
 
 /** Synthetic data only. No Telegram, runtime initialization, history or memory writes. */
 async function main() {
@@ -13,7 +13,8 @@ async function main() {
         const context = item.context ?? [];
         const now = item.now ?? telegramReminderEvalNow;
         const reply = await createChatCompletionForTask('lightweightText', { messages: reflectionPrescreenMessages({ now, timeZone: 'Europe/Moscow',
-            messages: item.messages, context, pending: item.pending ?? [] }, 'Контакт Альфа', 'Владелец'),
+            messages: item.messages, context, pending: item.pending ?? [] }, 'Контакт Альфа', 'Владелец',
+        { assistant: true, proposals: true, character: telegramReminderEvalCharacter }),
             temperature: 0, max_completion_tokens: 1200 });
         const parsed = parseLLMJson<{ reminderReview?: { opinion?: unknown } }>(reply.choices[0]?.message?.content || '');
         const rawReview = parsed?.reminderReview;
@@ -30,7 +31,7 @@ async function main() {
                 assert.equal(opinion.participation.messageId, item.opinion.participationId);
                 assert.equal(opinion.participation.role, item.opinion.participationRole);
                 if (item.opinion.nextStep) assert.equal(opinion.nextStep, item.opinion.nextStep);
-                if (item.opinion.decisionApproach) assert.equal(opinion.decisionApproach, item.opinion.decisionApproach);
+                if (item.opinion.view) assert.match(opinion.view, item.opinion.view);
                 for (const id of item.opinion.evidenceIds ?? []) {
                     assert.ok(opinion.evidence.some(evidence => evidence.messageId === id), `Missing evidence from message ${id}`);
                 }

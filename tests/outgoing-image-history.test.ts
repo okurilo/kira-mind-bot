@@ -26,7 +26,7 @@ import { executeRecurringTask } from '../services/recurringTaskScheduler';
 import { RecurringTaskRepository } from '../services/RecurringTaskRepository';
 import { AppDataSource } from '../data-source';
 import { ChatGroupRepository } from '../services/ChatGroupRepository';
-import { buildCurrentCharacterScene } from '../utils/assistantSelfPhoto';
+import * as life from '../services/kiraLifeScheduler';
 import type { BotContext, MessageHistory, SentMessageContext, SessionData } from '../types';
 import type { RecurringTask } from '../types/recurringTaskTypes';
 
@@ -117,7 +117,9 @@ test('selfie details come from the photo rather than biography or the requested 
     t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
     t.mock.method(generation, 'generateOpenAiImage', async (_prompt: string, includesCharacter: boolean) => { assert.equal(includesCharacter, true); return filename; });
     t.mock.method(completion, 'createChatCompletionForTask', async (task: string) => answer(task === 'browserVision' ? selfie : '{"prompt":"An internal selfie scene", "includesCharacter":false}'));
+    const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => 'Личная сцена');
     const result = await imageGenerationAgent('Скинь фото, где ты сейчас');
+    assert.equal(lifeRead.mock.callCount(), 0);
     assert.equal(result.imageGenerated, true);
     assert.equal(result.responseText, 'Держи 🙂');
     assert.equal(result.generatedImageDescription, selfie);
@@ -140,6 +142,11 @@ test('direct selfie requests reach image delivery with shared presence, explicit
     t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => { throw new Error('synthetic unavailable past events'); });
     t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
     t.mock.method(completion, 'createJsonChatCompletionForTask', async () => { throw new Error('unexpected intent or planning inference'); });
+    const owner = config.allowedUserId;
+    config.allowedUserId = 730001;
+    t.after(() => { config.allowedUserId = owner; });
+    const scene = 'Я сижу у окна в мастерской. На мне синий свитер.';
+    const scenes = t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
     let fails = false;
     const prompts: string[] = [];
     const generate = t.mock.method(generation, 'generateOpenAiImage', async (prompt: string, includesCharacter: boolean, framing: string) => {
@@ -154,7 +161,7 @@ test('direct selfie requests reach image delivery with shared presence, explicit
         const prompt = String(params.messages[1].content);
         prompts.push(prompt);
         assert.match(String(params.messages[0].content), /"full" when the scene calls for head-to-toe framing/);
-        assert.ok(prompt.includes(buildCurrentCharacterScene(new Date()).prompt));
+        assert.ok(prompt.includes(scene));
         assert.ok(!prompt.includes('Память владельца для теста'));
         return answer(JSON.stringify(prompt.includes('в полный рост')
             ? { prompt: 'Head-to-toe portrait in red', includesCharacter: true }
@@ -183,7 +190,9 @@ test('direct selfie requests reach image delivery with shared presence, explicit
     const noPhoto = await orchestrator.processMessage(current.ctx, 'Скинь селфи, чем занимаешься?');
     await sendResultToUser(current.ctx, noPhoto);
     assert.deepEqual(current.deliveries.map(delivery => delivery.text),
-        [`Я сейчас ${buildCurrentCharacterScene(new Date()).activity}. А с фото не вышло.`]);
+        [`${scene} А с фото не вышло.`]);
+    assert.equal(scenes.mock.callCount(), 4);
+    assert.ok(scenes.mock.calls.every(call => call.arguments[1] === true));
     assert.equal(generate.mock.callCount(), 4);
     assert.equal(prompts.length, 4);
 });

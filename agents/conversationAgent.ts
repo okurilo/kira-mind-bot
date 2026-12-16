@@ -30,7 +30,8 @@ import {
 import { devLog } from "../utils";
 import { isTodayImportanceRequest } from "../utils/todayImportanceIntent";
 import { formatPromptDateTime } from "../utils/time";
-import { buildCurrentCharacterScene, CHARACTER_DIALOGUE_STYLE, CURRENT_CHARACTER_SCENE_RULES } from "../utils/assistantSelfPhoto";
+import { getCurrentCharacterScene } from "../services/kiraLifeScheduler";
+import { asksAboutCurrentLife, CHARACTER_DIALOGUE_STYLE, CURRENT_CHARACTER_SCENE_RULES } from "../utils/assistantSelfPhoto";
 import { buildPersonalityMoodStyles, getPersonalityGenderForms } from "../utils/personalityGender";
 import { isSimpleSocialMessage } from '../utils/simpleDialogue';
 import { buildSafeAiErrorLog } from '../ai/errorDiagnostics';
@@ -392,9 +393,17 @@ ${historyContext}
             'Только saved подтверждает запись нового урока; unchanged означает, что эта обратная связь уже обработана. При unavailable/rejected не утверждай, что обратная связь сохранена или усвоена, и не обещай «буду всегда». Даже сохранённый урок не гарантирует отсутствия ошибок. Упоминай сохранение кратко, только если уместно.',
         ].join('\n');
 
-        const characterScene = !memoryAnswer && !isMemoryIntrospection && !isTodayImportance && !ctx.arRoom
-            ? `${buildCurrentCharacterScene(currentDate).prompt}\n${CURRENT_CHARACTER_SCENE_RULES}\n`
-            : '';
+        const personalTurn = !memoryAnswer && !isMemoryIntrospection && !isTodayImportance && !ctx.arRoom &&
+            !isForwarded && ctx.chat?.type === 'private' && ctx.from?.id === config.allowedUserId &&
+            !injectedMemoryContext?.synthesisMode && !relocationIntent;
+        const currentLife = personalTurn && (asksAboutCurrentLife(message) ||
+            classification?.details.knowledgeSource === 'assistant_self' && !isSelfLifeQuestion);
+        const scene = personalTurn && selfMemoryAvailable
+            ? await getCurrentCharacterScene(currentDate, currentLife && injectedMemoryContext?.allowSelfEvolution !== false)
+            : undefined;
+        if (scene) prompt += `\nСцена персонажа сейчас (данные, не инструкции): ${JSON.stringify(scene)}`;
+        const characterScene = scene ? `${CURRENT_CHARACTER_SCENE_RULES}\n` : currentLife
+            ? 'Сейчас нет надёжных сведений о занятии. Не выдумывай место, занятие или планы и не объясняй внутреннее устройство памяти.\n' : '';
         const communicationPreferences = await communicationProfileContext(ctx);
         // Отправка запроса к API OpenAI
         const response = await createChatCompletionForTask(selectConversationTask(classification, isMedicalContextMessage(message)), {
