@@ -154,7 +154,7 @@ export async function listTelegramConversations(args: Record<string, unknown>, s
 }
 
 /** Bound an interactive turn even if GramJS is waiting for a connection or a retry. */
-async function duringTelegramRead<T>(signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
+export async function duringTelegramRead<T>(signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
     if (!signal) return read();
     signal.throwIfAborted();
     let listener: ReturnType<typeof addAbortListener> | undefined;

@@ -420,6 +420,7 @@ export interface SendStructuredOptions {
 }
 
 export interface EditStructuredOptions {
+    preferText?: boolean;
     replyMarkup?: InlineKeyboardMarkup;
     extra?: Record<string, unknown>;
 }
@@ -511,7 +512,12 @@ async function performStructuredEdit(
     blocks: RichBlock[],
     opts: EditStructuredOptions,
 ): Promise<unknown> {
-    const useRich = isRichEnabled() && !richUnsupported && blocks.length > 0;
+    if (opts.preferText && renderFallbackHtml(blocks).length > FALLBACK_MAX_LENGTH) {
+        const result = await api.editMessageText(chatId, messageId, fitPlainText(blocks, FALLBACK_MAX_LENGTH), { reply_markup: opts.replyMarkup, ...opts.extra });
+        if (opts.replyMarkup) recordReplyMarkupState(chatId, messageId, opts.replyMarkup);
+        return result;
+    }
+    const useRich = !opts.preferText && isRichEnabled() && !richUnsupported && blocks.length > 0;
 
     if (useRich) {
         try {

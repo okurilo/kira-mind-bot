@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import bigInt from "big-integer";
 import { Api, TelegramClient } from "telegram";
 import { RPCError } from "telegram/errors";
+import { getZonedDateKey } from "../utils/time";
 import { USER_TIMEZONE } from "../constants";
 import { config } from "../config";
 import { dmMessageKey, selectAgedUnreadMessages, syncUnreadMessagesFromTelegram } from "../services/dmReportScheduler";
@@ -172,6 +173,31 @@ describe("Inbox Guardian reflection", () => {
 
         assert.equal(result.length, 3);
         assert.ok(result.every(item => item.kiraView && item.sourceMessageIds[0] === 101));
+    });
+
+    test("a useful suggestion is not an outstanding action without matching evidence and authorship", () => {
+        const messages = [
+            { ...message(100, 65), isOwn: true, text: "Участие подтверждаю, пришлю программу." },
+            { ...message(101, 60), text: "Хорошо." },
+        ];
+        const advice = { chatId: "42", observation: "Участие согласовано", signalType: "commitment",
+            whyImportant: "Дату уже выбрали", kiraView: "Я бы заранее обсудила формат",
+            suggestedAction: "Уточнить формат", sourceMessageIds: [100, 101], confidence: .93 };
+        const normalize = (item: Parameters<typeof normalizeLLMItems>[0]) =>
+            normalizeLLMItems(item, [{ ...thread, messages }])[0];
+        assert.equal(normalize({ items: [advice] }).openAction, undefined);
+        const pending = { messageId: 100, quote: "пришлю программу", action: "Прислать программу" };
+        const task = normalize({ items: [{ ...advice, pending }] });
+        assert.equal(task.openAction, pending.action);
+        assert.notEqual(task.openAction, advice.suggestedAction);
+        for (const invalid of [{ ...pending, quote: "пришлю билеты" }, { ...pending, messageId: 101, quote: "Хорошо" },
+            { ...pending, messageId: 999 }, { ...pending, quote: " " }]) {
+            assert.equal(normalize({ items: [{ ...advice, pending: invalid }] }).openAction, undefined);
+        }
+        const request = { ...advice, signalType: "request", pending: { ...pending, messageId: 101, quote: "Пришли программу" } };
+        messages[1].text = "Пришли программу";
+        assert.equal(normalize({ items: [request] }).openAction, pending.action);
+        assert.equal(normalize({ items: [{ ...request, sourceMessageIds: [100] }] }).openAction, undefined);
     });
 
     test("suppresses unread-only and ungrounded AI output", () => {
@@ -357,7 +383,8 @@ test("evening report reads personal history after restart without dmReport and r
             assert.equal(target, peer);
             assert.equal(currentAccountAiOperation()?.background, true);
             assert.deepEqual(opts, { limit: 12 });
-            return [new Api.Message({ id: 73, peerId: peer, date, message: 'Я уже отправила файл',
+            return [...(rejectAction ? [new Api.Message({ id: 74, peerId: peer, date, message: 'Документ больше не нужен' })] : []),
+                new Api.Message({ id: 73, peerId: peer, date, message: 'Я уже отправила файл',
                     fwdFrom: new Api.MessageFwdHeader({ fromName: 'Тестовый автор', date }) }),
                 new Api.Message({ id: 72, peerId: peer, date, message: 'Да, пришлю завтра', out: true,
                     replyTo: new Api.MessageReplyHeader({ replyToMsgId: 71 }) }),
@@ -365,22 +392,33 @@ test("evening report reads personal history after restart without dmReport and r
         },
     }));
     let analyses = 0;
+    let rejectAction = false;
+    let sawCancellation = false;
     t.mock.method(completion, 'createChatCompletionForTask', async (_task: unknown, req: any) => {
+        if (_task === 'lightweightText') {
+            assert.match(req.messages[1].content, /Прислать документ.*anchorId.*72.*dialog/);
+            if (rejectAction) sawCancellation = req.messages[1].content.includes('Документ больше не нужен');
+            return { choices: [{ message: { content: JSON.stringify({ approved: rejectAction ? [] : [0] }) } }] };
+        }
         assert.match(req.messages[0].content, /кому адресована просьба и кто явно взялся её выполнить/);
         assert.match(req.messages[0].content, /Цитата и пересылка передают чужие слова/);
         const transcript = req.messages[1].content.replace(/\n/g, " ");
         assert.match(transcript, /"messageId":71.*"author":"Контакт".*"isOwn":false.*Пришли документ.*"messageId":72.*"author":"Владелец".*"isOwn":true.*"replyToMessageId":71.*пришлю завтра/);
         assert.match(transcript, /"messageId":73.*"isForwarded":true.*"forwardSource":"Тестовый автор".*уже отправила файл/);
+        assert.match(transcript, /pending=null/);
         if (++analyses === 1) throw Error('Temporary outage');
         const items = [{ chatId: "42", observation: "Ты обещал прислать документ", whyImportant: "Документ ждут",
             kiraView: "Я бы подготовила заранее", suggestedAction: "Проверить файл", sourceMessageIds: [71, 72],
-            signalType: "commitment", confidence: .96 }];
+            signalType: "commitment", pending: { action: "Прислать документ", messageId: 72, quote: "Да, пришлю завтра" }, confidence: .96 }];
         return { choices: [{ message: { content: JSON.stringify({ items }) } }] };
     });
     const deliveries: number[] = [];
-    t.mock.method(rich, 'sendStructured', async (_api: any, recipient: number, blocks: unknown) => {
-        assert.match(JSON.stringify(blocks), /Контакт.*Ты обещал прислать документ/);
+    t.mock.method(rich, 'sendStructured', async (_api: any, recipient: number, blocks: unknown, options: rich.SendStructuredOptions) => {
+        assert.match(JSON.stringify(blocks), /Требует внимания.*Контакт.*Ты обещал прислать документ.*Прислать документ/);
+        assert.doesNotMatch(JSON.stringify(blocks), /чекбокс|хвост|Проверить файл/);
+        assert.match(JSON.stringify(options.replyMarkup), /Закрыть.*Отложить.*Напомнить/);
         deliveries.push(recipient);
+        return { message_id: 500 };
     });
     const bot = { api: {} } as never;
     for (let failure = 0; failure < 3; failure++) {
@@ -395,6 +433,14 @@ test("evening report reads personal history after restart without dmReport and r
     assert.equal(reads, 4);
     assert.equal(skipped, 4);
     assert.equal(analyses, 2);
+    data.clear();
+    rejectAction = true;
+    data.set('KiraMindBot:KiraMindBot:inboxGuardian:daytimeState',
+        JSON.stringify({ dateKey: getZonedDateKey(new Date()), sentCount: 1, sentSourceKeys: ['42:74'] }));
+    await runGuardian(bot);
+    assert.equal(analyses, 3);
+    assert.ok(sawCancellation, "The verifier must see a cancellation already shown during the day");
+    assert.deepEqual(deliveries, [config.allowedUserId], 'A rejected action cannot be delivered as a task');
     assert.deepEqual(MessageStore.getInstance().getMessages("42"), []);
 });
 

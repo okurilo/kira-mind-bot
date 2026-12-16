@@ -36,13 +36,19 @@ export class ReminderService {
     constructor(private readonly dependencies: ReminderServiceDependencies = defaultDependencies()) {}
 
     async createReminder(ctx: BotContext, details: ReminderCreationDetails): Promise<Reminder> {
+        const reminder = this.prepareReminder(ctx, details);
+        await this.dependencies.save(reminder);
+        return this.publishReminder(ctx, reminder);
+    }
+
+    prepareReminder(ctx: BotContext, details: ReminderCreationDetails): Reminder {
         if (!ctx.chat) throw new Error('ReminderService: chat is unavailable');
 
         const chatType = ctx.chat.type;
         const chatTitle = chatType === 'group' || chatType === 'supergroup'
             ? `👥 ${(ctx.chat as { title?: string }).title ?? 'Группа'}`
             : undefined;
-        const reminder: Reminder = {
+        return {
             id: details.id,
             text: details.text,
             displayText: details.reminderMessage,
@@ -57,9 +63,10 @@ export class ReminderService {
             chatTitle,
             recurrence: details.recurrence,
         };
+    }
 
-        await this.dependencies.save(reminder);
-
+    /** Call once, after the reminder has been committed to PostgreSQL. */
+    async publishReminder(ctx: BotContext, reminder: Reminder): Promise<Reminder> {
         if (!Array.isArray(ctx.session.reminders)) ctx.session.reminders = [];
         ctx.session.reminders.push(reminder);
         this.dependencies.register(reminder);
@@ -71,8 +78,8 @@ export class ReminderService {
 
         console.info(
             `[reminder] event=created id=${reminder.id} chatId=${reminder.chatId} due=${new Date(reminder.dueDate).toISOString()}`
-            + (chatTitle ? ` chat="${chatTitle}"` : '')
-            + (details.targetChat ? ` target=${details.targetChat.type}` : ''),
+            + (reminder.chatTitle ? ` chat="${reminder.chatTitle}"` : '')
+            + (reminder.targetChat ? ` target=${reminder.targetChat.type}` : ''),
         );
         return reminder;
     }
