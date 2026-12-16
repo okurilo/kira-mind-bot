@@ -6,8 +6,9 @@ const IMPORTANT_RE = /(?:важн|план|дел[ао]?|задач|событ|�
 // Questions about history need no imperative verb such as «прочитай».
 const CHAT_SOURCE_RE = new RegExp(`${WORD_START}(?:переписк\\p{L}*|сообщен\\p{L}*|чат\\p{L}*|групп(?:а|е|у|ы|ой|ам|ами|ах)?|телеграм\\p{L}*|telegram|chats?|messages?)${WORD_END}`, 'iu');
 
-export function isTodayImportanceRequest(message: string, classification?: { intent: string; details?: { messagesCheckType?: unknown; memoryTask?: unknown }; subIntents?: unknown[] }): boolean {
-    if (classification && (classification.intent !== 'РАЗГОВОР' || classification.subIntents?.length || classification.details?.messagesCheckType || classification.details?.memoryTask === 'lookup')) return false;
+export function isTodayImportanceRequest(message: string, classification?: { intent: string; details?: { messagesCheckType?: unknown; memoryTask?: unknown; characterMoment?: unknown }; subIntents?: unknown[] }): boolean {
+    if (classification && (classification.intent !== 'РАЗГОВОР' || classification.subIntents?.length ||
+        classification.details?.messagesCheckType || classification.details?.memoryTask === 'lookup' || classification.details?.characterMoment === 'talk')) return false;
     const normalized = message.toLowerCase().replace(/\s+/g, ' ').trim();
     if (!normalized) return false;
     if (!TODAY_RE.test(normalized)) return false;

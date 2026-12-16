@@ -19,9 +19,10 @@ const advice: TelegramSecretaryOpinion = {
     evidence: [ownerQuote, requestQuote],
     participation: { ...requestQuote, type: 'direct_request' },
     nextStep: 'clarify',
+    view: 'Для меня определённость с датой важнее выбора между утром & вечером.',
 };
 
-test('Both cards attribute escaped source quotes and use the same server template', () => {
+test('Both cards attribute escaped source quotes and render only the checked view', () => {
     const withFreeText = { ...advice, text: 'Ты выбрал утро.' };
     for (const render of [renderRichHtml, renderFallbackHtml]) {
         const adviceOnly = render(secretaryBlocks(proposal.chatTitle, withFreeText));
@@ -30,7 +31,7 @@ test('Both cards attribute escaped source quotes and use the same server templat
             assert.match(card, /Лена &lt;Альфа&gt;/);
             assert.match(card, /А если &lt;макет&gt; &amp; ключ не готовы, можно приехать завтра\?[^\n]*Ты написал\(а\)/);
             assert.match(card, /Я предпочитаю утро\. Уточни, пожалуйста, срок\.[^\n]*Собеседник написал\(а\)/);
-            assert.match(card, /Уточни детали, если вопрос ещё открыт\./);
+            assert.match(card, /Для меня определённость с датой важнее выбора между утром &amp; вечером\./);
             assert.doesNotMatch(card, /Приватная цитата/);
             assert.doesNotMatch(card, /Ты выбрал/);
         }
@@ -54,4 +55,25 @@ test('Plain fallback keeps the action and agreed time separate from optional adv
     assert.ok(plainAdvice.includes('Личная переписка'));
     assert.ok(plainAdvice.includes(ownerQuote.quote));
     assert.ok(plainAdvice.includes(requestQuote.quote));
+});
+
+test('The server offers only one voluntary next step and asks for timed consent once', () => {
+    const decision = renderPlainText(secretaryBlocks('', { ...advice, nextStep: 'confirm' }));
+    assert.match(decision, /соберу в одну карточку.*Только факты из переписки/);
+    assert.doesNotMatch(renderPlainText(secretaryBlocks('', { ...advice, kind: 'obstacle', nextStep: 'plan' })), /Хочешь|напомнить/);
+    const reminderAdvice = { ...advice, nextStep: 'set_reminder' as const };
+    const untimed = renderPlainText(secretaryBlocks('', reminderAdvice));
+    assert.match(untimed, /Если хочешь, я могу напомнить/);
+    assert.doesNotMatch(untimed, /соберу в одну карточку/);
+    const combined = renderPlainText(proposalBlocks(proposal, reminderAdvice));
+    assert.doesNotMatch(combined, /я могу напомнить|соберу в одну карточку/);
+    assert.match(combined, /Создать это напоминание\?/);
+});
+
+test('different reasoning on the same kind of decision appears without template substitution', () => {
+    const views = ['Мой критерий — время в пути, потому что расстояние почти одинаковое.',
+        'У меня в приоритете предсказуемая оплата, когда срок заранее неизвестен.'];
+    const cards = views.map(view => renderPlainText(secretaryBlocks('', { ...advice, view })));
+    assert.ok(cards[0].includes(views[0]) && !cards[0].includes(views[1]));
+    assert.ok(cards[1].includes(views[1]) && !cards[1].includes(views[0]));
 });

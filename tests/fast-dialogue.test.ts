@@ -31,6 +31,8 @@ import { UiService } from '../generative-ui/service';
 import { MemoryUiStore } from './helpers/generativeUi';
 import { ApiActionTokens } from '../api/actionTokens';
 import { UI_CATALOG_V2 } from '../generative-ui/contracts';
+import * as life from '../services/kiraLifeScheduler';
+import { formatPromptDateTime } from '../utils/time';
 
 const OWNER = 740001;
 const classification = (): MessageClassification => ({ intent: 'РАЗГОВОР', confidenceLevel: 'ВЫСОКИЙ',
@@ -60,12 +62,47 @@ function foreground(t: TestContext, value = classification()) {
 }
 
 test('self-contained question returns the answer in the routing call, without memory or a second model', async t => {
+    const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
     const calls = foreground(t);
     const stage = t.mock.method(DialogueJobRepository, 'stage', async () => { throw new Error('No background work needed'); });
     const result = await processMessage(ctx(), 'Объясни рекурсию', false, '', [], undefined, { fastDialogue: true });
+    assert.equal(lifeRead.mock.callCount(), 0);
     assert.match(result.responseText, /Рекурсия/); assert.equal(result.fastResponse, true);
     assert.equal(result.skipOptionalFollowups, true); assert.equal(result.dialogueJobId, undefined);
     assert.equal(calls.ai.mock.callCount(), 1); assert.equal(calls.recall.mock.callCount(), 0); assert.equal(calls.answer.mock.callCount(), 0); assert.equal(stage.mock.callCount(), 0);
+});
+
+test('a missing current activity routes to the personal conversation without trusting an invented draft', async t => {
+    const read = t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
+    const value = classification();
+    value.details.characterMoment = 'talk';
+    const calls = foreground(t, value);
+    const result = await processMessage(ctx(), 'Что ты сейчас делаешь?', false, '', [], undefined, { fastDialogue: true });
+    assert.equal(result.responseText, 'Полный синхронный ответ.');
+    assert.equal(calls.answer.mock.callCount(), 1);
+    assert.equal(read.mock.callCount(), 0);
+});
+
+test('a current activity question routes without exposing private data to the classifier', async t => {
+    const now = new Date('2026-12-03T16:10:00Z');
+    t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
+    const scene = 'Я на репетиции в студии. Испытываю новый микрофон.';
+    t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
+    const value = classification();
+    value.details.characterMoment = 'talk';
+    value.fastReply!.answer = scene;
+    const calls = foreground(t, value);
+    const result = await processMessage(ctx(), 'Чем ты сейчас занимаешься?', false, '', [], undefined, { fastDialogue: true });
+    assert.equal(result.responseText, 'Полный синхронный ответ.');
+    assert.ok(!result.fastResponse);
+    assert.equal(calls.ai.mock.callCount(), 1);
+    assert.equal(calls.recall.mock.callCount(), 1);
+    assert.equal((calls.recall.mock.calls[0].arguments as any[])[2].memoryNeed, 'none');
+    assert.equal(calls.answer.mock.callCount(), 1);
+    const [, { messages }] = calls.ai.mock.calls[0].arguments as any[];
+    assert.ok(!messages[1].content.includes(scene));
+    assert.match(messages[0].content, /скажи, что думаешь и почему/u);
+    assert.ok(messages[1].content.includes(formatPromptDateTime(now)));
 });
 
 test('fast answers receive fresh canonical communication settings in their existing model call', async t => {
@@ -461,6 +498,7 @@ test('a room turn talks like the chat: the same single quick answer, which knows
     const result = await processMessage(room, 'Как настроение?', false, '', [], undefined, { fastDialogue: true });
     assert.equal(result.fastResponse, true); assert.equal(result.skipOptionalFollowups, true);
     assert.equal(calls.ai.mock.callCount(), 1); assert.equal(calls.answer.mock.callCount(), 0);
+    assert.doesNotMatch((calls.ai.mock.calls[0].arguments as any[])[1].messages[0].content, /Сцена персонажа сейчас/u);
     const asked = (calls.ai.mock.calls[0].arguments as any[])[1].messages[1].content as string;
     assert.match(asked, /Где идёт разговор \(контекст, не просьба\):\nЭта реплика сказана в AR-комнате приложения\. В комнате есть: Синтетический стол\./);
     // the chat gets no room in its quick answer

@@ -10,6 +10,8 @@ import type { BotContext } from '../types';
 import { buildConversationFailureReply } from '../utils/conversationFailureReply';
 import { AI_CONTENT_SAFETY_REPLY, AiContentSafetyError } from '../ai/contentSafety';
 import { ApiError } from '../api/contracts';
+import { config } from '../config';
+import * as life from '../services/kiraLifeScheduler';
 
 test('conversation reports context overflow safely and recovers on the next turn', async t => {
     t.mock.method(groupSettings, 'isGroupChatContextEnabled', async () => false);
@@ -80,4 +82,71 @@ test('conversation preserves account policy refusal for the common turn boundary
     const ctx = { from: { id: -100 }, chat: { id: -100, type: 'private' }, session: { messageHistory: [] } } as unknown as BotContext;
     await assert.rejects(conversationAgent(ctx, 'Объясни учебную теорему.', false, '', [], undefined, { domain: 'personal', context: '' }), error => error === refusal);
     assert.equal(completion.mock.callCount(), 1); assert.equal(evolve.mock.callCount(), 0);
+});
+
+const moment = { intent: 'РАЗГОВОР', confidenceLevel: 'ВЫСОКИЙ', details: { characterMoment: 'talk' } } as const;
+
+test('a corrupted memory cannot seed a made-up daily scene or leak into an AR room', async t => {
+    const now = new Date('2026-12-03T16:10:00Z');
+    t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
+    t.mock.method(groupSettings, 'isGroupChatContextEnabled', async () => false);
+    t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => []);
+    t.mock.method(selfMemory, 'searchKiraSelfEventsByQuery', async () => []);
+    t.mock.method(selfMemory, 'getKiraSelfMemoryState', async () => { throw new selfMemory.KiraSelfMemoryCorruptedError('synthetic-path'); });
+    t.mock.method(residence, 'getKiraResidence', async () => ({ city: 'Синтетический город' }) as any);
+    const evolve = t.mock.method(evolution, 'maybeEvolveKiraSelfFromConversation', async () => undefined);
+    const owner = config.allowedUserId;
+    config.allowedUserId = -100;
+    t.after(() => { config.allowedUserId = owner; });
+    const read = t.mock.method(life, 'getCurrentCharacterScene', async () => 'Личная сцена');
+    let systemPrompt = '';
+    t.mock.method(completions, 'createChatCompletionForTask', async (_task: unknown, args: any) => {
+        systemPrompt = args.messages[0].content;
+        return { choices: [{ message: { content: 'Пока не знаю, чем займусь дальше.' } }] } as any;
+    });
+    const ctx = { from: { id: -100 }, chat: { id: -100, type: 'private' }, session: { messageHistory: [] } } as unknown as BotContext;
+    const memory = { domain: 'personal', context: '' };
+
+    const result = await conversationAgent(ctx, 'И где ты теперь, чем занята?', false, '', [], moment, memory);
+    assert.equal(result.responseText, 'Пока не знаю, чем займусь дальше.');
+    assert.match(systemPrompt, /Не выдумывай место/);
+    assert.equal(read.mock.callCount(), 0);
+    assert.doesNotMatch(systemPrompt, /synthetic-path/u);
+    assert.equal(evolve.mock.callCount(), 0);
+
+    ctx.arRoom = { context: 'Вы вместе в комнате пользователя.', frame: false };
+    await conversationAgent(ctx, 'Чем занята?', false, '', [], moment, { ...memory, context: ctx.arRoom.context });
+    assert.doesNotMatch(systemPrompt, /Сцена персонажа сейчас/u);
+});
+
+test('a private question develops the current scene and passes it as data to the answer', async t => {
+    t.mock.method(groupSettings, 'isGroupChatContextEnabled', async () => false);
+    t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => []);
+    t.mock.method(selfMemory, 'searchKiraSelfEventsByQuery', async () => []);
+    t.mock.method(selfMemory, 'getKiraSelfMemoryState', async () => selfMemory.createDefaultKiraSelfState());
+    t.mock.method(residence, 'getKiraResidence', async () => ({ city: 'Синтетический город' }) as any);
+    t.mock.method(evolution, 'maybeEvolveKiraSelfFromConversation', async () => undefined);
+    const scene = 'Я возвращаюсь с репетиции и прокручиваю в голове новую мелодию.';
+    const read = t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
+    let prompt = '';
+    t.mock.method(completions, 'createChatCompletionForTask', async (_task: unknown, args: any) => {
+        prompt = args.messages[1].content;
+        return { choices: [{ message: { content: 'Иду домой с репетиции.' } }] } as any;
+    });
+    const ctx = { from: { id: config.allowedUserId }, chat: { id: 8, type: 'private' }, session: { messageHistory: [] } } as unknown as BotContext;
+    const memory = { domain: 'personal', context: '', allowSideEffects: false };
+    await conversationAgent(ctx, 'И где ты теперь, чем занята?', false, '', [], moment, memory);
+    assert.ok(prompt.includes(scene));
+    assert.equal(read.mock.calls[0].arguments[1], true);
+    await conversationAgent(ctx, 'Как устроен синтезатор?', false, '', [], undefined, memory);
+    for (const question of ['Что ты делаешь при ошибке подключения?', 'Что планируешь изменить в коде?', 'Кто ты?']) {
+        await conversationAgent(ctx, question, false, '', [], { ...moment, details: { knowledgeSource: 'assistant_self' } }, memory);
+        assert.ok(!prompt.includes(scene));
+    }
+    await conversationAgent(ctx, 'Где ты?', false, '', [], moment, { ...memory, allowSelfEvolution: false });
+    assert.equal(read.mock.callCount(), 1);
+    ctx.arRoom = { context: 'Здесь идёт беседа.', frame: false };
+    await conversationAgent(ctx, 'Чем занята?', false, '', [], moment, memory);
+    assert.equal(read.mock.callCount(), 1);
+    assert.ok(!prompt.includes(scene));
 });

@@ -398,6 +398,7 @@ export interface ExecutePlanParams {
     isForwarded: boolean;
     forwardFrom: string;
     messageHistory: MessageHistory[];
+    signal?: AbortSignal;
     classification: MessageClassification;
     lastLocation?: { latitude: number; longitude: number; address?: string };
     /** Контекст из долговременной памяти, уже донасыщенный оркестратором до классификации и плана. Если передан — не дублируем обогащение. */
@@ -422,6 +423,7 @@ export async function executePlan(params: ExecutePlanParams): Promise<Processing
         isForwarded,
         forwardFrom,
         messageHistory,
+        signal,
         classification,
         lastLocation,
         enrichedContextFromMemory: passedContext,
@@ -700,7 +702,7 @@ export async function executePlan(params: ExecutePlanParams): Promise<Processing
             case 'imageGeneration': {
                 await notifyProgress('imageGeneration');
                 const imgRes = await safeStep('imageGeneration', () => imageGenerationAgent(
-                    message, isForwarded, forwardFrom, messageHistory, enrichedContextFromMemory || ''
+                    message, isForwarded, forwardFrom, messageHistory, enrichedContextFromMemory || '', ctx, classification.details.characterMoment, signal
                 ));
                 if (imgRes === null) return { responseText: 'Не удалось сгенерировать изображение. Попробуй ещё раз 🙏', botReaction: classification.details?.botReaction };
                 imgRes.botReaction = classification.details?.botReaction;

@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { TestContext } from "node:test";
+import type { KiraResidence } from "../utils/kiraResidence";
+
+process.env.USER_TIMEZONE = "Europe/Moscow";
+process.env.KIRA_INNER_DEVELOPMENT_INTERVAL_MS = "10800000";
+process.env.KIRA_RUNTIME_DATA_DIR = tmpdir();
+
+const firstScene = "Я разбираю старые открытки у себя на кухне, в сером свитере. Мне хочется зарисовать одну из них, а потом, возможно, достану акварель.";
+const nextScene = "Я у кухонного окна, всё ещё в сером свитере, рисую открытку акварелью. Мне нравится, как бумага впитывает краску, и я хочу попробовать ещё один оттенок.";
+const start = new Date("2026-03-15T12:15:00Z");
+const openMemory = () => require("../utils/kiraSelfMemory") as typeof import("../utils/kiraSelfMemory");
+const openScheduler = () => require("../services/kiraLifeScheduler") as typeof import("../services/kiraLifeScheduler");
+
+function reloadMemory() {
+  delete require.cache[require.resolve("../utils/kiraSelfMemory")];
+  delete require.cache[require.resolve("../services/kiraLifeScheduler")];
+}
+
+async function setup(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "character-life-"));
+  const file = join(dir, "self-memory.json");
+  process.env.KIRA_SELF_MEMORY_PATH = file;
+  reloadMemory();
+  t.after(async () => {
+    reloadMemory();
+    delete process.env.KIRA_SELF_MEMORY_PATH;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const residence = t.mock.method(require("../services/kiraResidenceService"), "getKiraResidence",
+    async (): Promise<KiraResidence> => ({ city: "Тверь", source: "default" }));
+  const web = t.mock.method(require("../agents/webSearchAgent"), "performWebSearch", async () => assert.fail("Unexpected web search"));
+  return { dir, file, residence, web, ...openMemory(), ...openScheduler() };
+}
+
+function mockModel(t: TestContext, respond: (prompt: string) => unknown | Promise<unknown>) {
+  return t.mock.method(require("../ai/chatCompletion"), "createChatCompletionForTask", async (_task: unknown, request: { messages: { content: string }[] }) => ({
+    choices: [{ message: { content: JSON.stringify(await respond(request.messages[1].content)) } }],
+  }));
+}
+
+test("the scene survives restart and advances with elapsed local time", async (t) => {
+  const { dir, file, web, addKiraSelfEvent, getCurrentCharacterScene } = await setup(t);
+  const prompts: string[] = [];
+  mockModel(t, (prompt) => {
+    prompts.push(prompt);
+    return { characterScene: prompts.length === 1 ? firstScene : nextScene, biographyPatch: { origin: "Синтетическая биографическая подмена." } };
+  });
+  assert.equal(await getCurrentCharacterScene(start, false), undefined);
+  assert.deepEqual(await readdir(dir), []);
+  await addKiraSelfEvent({ description: "Вспоминаю прогулку.", source: "background" }, start);
+  assert.equal(await getCurrentCharacterScene(start, false), undefined);
+  assert.equal(prompts.length, 0);
+  const { state: { biography } } = JSON.parse(await readFile(file, "utf8"));
+
+  assert.equal(await getCurrentCharacterScene(start, true), firstScene);
+  const persisted = await readFile(file, "utf8");
+  reloadMemory();
+  const restarted = openScheduler();
+  const atInterval = start.getTime() + 3 * 60 * 60 * 1000;
+  assert.equal(await restarted.getCurrentCharacterScene(new Date(atInterval - 1), true), firstScene);
+  assert.equal(await readFile(file, "utf8"), persisted);
+  assert.equal(await restarted.getCurrentCharacterScene(new Date(atInterval), false), undefined);
+  assert.equal(await restarted.getCurrentCharacterScene(new Date(atInterval), true), nextScene);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /15:15/u);
+  assert.match(prompts[1], /18:15/u);
+  assert.match(prompts[1], /Тверь/u);
+  assert.ok(prompts[1].includes(firstScene));
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).state.biography, biography);
+  assert.equal(web.mock.callCount(), 0);
+});
+
+test("the scene stays fresh at local midnight and its next chapter uses the new date", async (t) => {
+  const { getCurrentCharacterScene } = await setup(t);
+  const prompts: string[] = [];
+  mockModel(t, (prompt) => {
+    prompts.push(prompt);
+    return { characterScene: prompts.length === 1 ? firstScene : nextScene };
+  });
+  assert.equal(await getCurrentCharacterScene(new Date("2026-03-15T20:55:00Z"), true), firstScene);
+  assert.equal(await getCurrentCharacterScene(new Date("2026-03-15T21:05:00Z"), true), firstScene);
+  assert.equal(await getCurrentCharacterScene(new Date("2026-03-15T23:55:00Z"), true), nextScene);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /16 марта .+02:55/u);
+  assert.match(prompts[1], /15 марта .+23:55/u);
+});
+
+test("simultaneous personal requests share one write while other memory writes can proceed", { timeout: 5000 }, async (t) => {
+  const { addKiraSelfEvent, getRecentKiraSelfEvents, getCurrentCharacterScene } = await setup(t);
+  const laterStart = new Date(start.getTime() + 1_000);
+  t.mock.timers.enable({ apis: ["Date"], now: laterStart });
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  let resolveModel!: (value: unknown) => void;
+  const response = new Promise<unknown>((resolve) => { resolveModel = resolve; });
+  const model = mockModel(t, () => {
+    markStarted();
+    return response;
+  });
+  const dialogue = getCurrentCharacterScene(laterStart, true);
+  const selfie = getCurrentCharacterScene(start, true);
+  await started;
+  try {
+    await addKiraSelfEvent({ description: "Независимая запись.", source: "manual" }, start);
+    assert.equal(await getCurrentCharacterScene(start, false), undefined);
+  } finally {
+    resolveModel({ characterScene: firstScene });
+  }
+  assert.deepEqual(await Promise.all([dialogue, selfie]), [firstScene, firstScene]);
+  assert.equal(await getCurrentCharacterScene(start, true), firstScene);
+  assert.equal(model.mock.callCount(), 1);
+  assert.equal((await getRecentKiraSelfEvents()).length, 2);
+});
+
+test("a move invalidates a still-fresh chapter and anchors the next one in the new city", async (t) => {
+  const { getCurrentCharacterScene, getRecentKiraSelfEvents, residence } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const relocatedScene = "Распаковываю коробки в новой квартире в Пскове. Примеряю, куда поставить лампу.";
+  const prompts: string[] = [];
+  mockModel(t, prompt => {
+    prompts.push(prompt);
+    return { characterScene: prompts.length === 1 ? firstScene : relocatedScene };
+  });
+  assert.equal(await getCurrentCharacterScene(start, true), firstScene);
+  const movedAt = new Date(start.getTime() + 2_000);
+  t.mock.timers.setTime(movedAt.getTime());
+  residence.mock.mockImplementation(async () => ({ city: "Псков", previousCity: "Тверь", movedAt: movedAt.toISOString(), source: "admin" }));
+  assert.equal(await getCurrentCharacterScene(movedAt, false), undefined);
+  assert.equal(await getCurrentCharacterScene(start, true), relocatedScene);
+  assert.equal(await getCurrentCharacterScene(movedAt, false), relocatedScene);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /Текущее место жизни: Псков/u);
+  assert.deepEqual((await getRecentKiraSelfEvents(2, true)).map(event => [event.date, event.characterScene]), [
+    [movedAt.toISOString(), relocatedScene], [start.toISOString(), firstScene],
+  ]);
+});
+
+test("failed persistence leaves no visible scene and a new request can retry", async (t) => {
+  const { dir, getRecentKiraSelfEvents, getCurrentCharacterScene } = await setup(t);
+  mockModel(t, () => ({ characterScene: firstScene }));
+  const rename = t.mock.method(require("fs/promises"), "rename", async () => { throw new Error("Synthetic write failure"); });
+  assert.equal(await getCurrentCharacterScene(start, true), undefined);
+  assert.equal(await getCurrentCharacterScene(start, false), undefined);
+  assert.deepEqual(await getRecentKiraSelfEvents(), []);
+  assert.deepEqual(await readdir(dir), []);
+  rename.mock.restore();
+  assert.equal(await getCurrentCharacterScene(start, true), firstScene);
+});
+
+test("malformed output and provider failure create no scene, account and safety refusals propagate", async (t) => {
+  const { getCurrentCharacterScene, getRecentKiraSelfEvents } = await setup(t);
+  const { ApiError } = require("../api/contracts");
+  const { AiContentSafetyError } = require("../ai/contentSafety");
+  const policyError = new ApiError(403, "consent_required", "Synthetic account refusal");
+  const safetyError = new AiContentSafetyError();
+  const replies = [{ characterScene: 17 }, { characterScene: "Ты обещал заплатить." }, new Error("Synthetic provider error"), policyError, safetyError];
+  mockModel(t, () => {
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return reply;
+  });
+  for (let count = 0; count < 3; count++) assert.equal(await getCurrentCharacterScene(start, true), undefined);
+  await assert.rejects(getCurrentCharacterScene(start, true), (error) => error === policyError);
+  await assert.rejects(getCurrentCharacterScene(start, true), (error) => error === safetyError);
+  assert.deepEqual(await getRecentKiraSelfEvents(), []);
+});
+
+test("the inner background cycle shares its scene with a concurrent personal request", { timeout: 5000 }, async (t) => {
+  const { getCurrentCharacterScene, getRecentKiraSelfEvents, startKiraLifeScheduler, web } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  t.mock.method(require("../services/backgroundFeatureService"), "isBackgroundFeatureEnabled", async () => true);
+  const settings = require("../services/botSettingsService");
+  t.mock.method(settings, "getSetting", async () => "0");
+  let markSaved!: () => void;
+  const saved = new Promise<void>((resolve) => { markSaved = resolve; });
+  t.mock.method(settings, "setSetting", async () => { markSaved(); });
+  const timers = new Map<number, () => void>();
+  const timeout = t.mock.method(global, "setTimeout", ((run: () => void, delay: number) => timers.set(delay, run)) as any);
+  const interval = t.mock.method(global, "setInterval", (() => undefined) as any);
+  startKiraLifeScheduler({} as any);
+  timeout.mock.restore();
+  interval.mock.restore();
+
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  let resolveModel!: (value: unknown) => void;
+  const response = new Promise<unknown>((resolve) => { resolveModel = resolve; });
+  const model = mockModel(t, (prompt) => {
+    assert.match(prompt, /приватный внутренний цикл/u);
+    assert.equal(require("../ai/accountPolicy").currentAccountAiOperation()?.background, true);
+    markStarted();
+    return response;
+  });
+  timers.get(60_000)!();
+  await started;
+  const dialogue = getCurrentCharacterScene(new Date(start.getTime() - 1_000), true);
+  resolveModel({ characterScene: firstScene });
+
+  assert.equal(await dialogue, firstScene);
+  await saved;
+  assert.equal(model.mock.callCount(), 1);
+  assert.deepEqual((await getRecentKiraSelfEvents()).map(({ description, source }) => ({ description, source })), [
+    { description: firstScene, source: "background" },
+  ]);
+  assert.equal(web.mock.callCount(), 0);
+});
+
+test("the private conversation and a later selfie use one persisted chapter", async t => {
+  const { file } = await setup(t);
+  const { config } = require("../config");
+  const ctx = { chat: { id: 8, type: "private" }, from: { id: config.allowedUserId }, session: { messageHistory: [] } };
+  t.mock.method(require("../services/groupChatFeatureSettings"), "isGroupChatContextEnabled", async () => false);
+  t.mock.method(require("../services/kiraSelfEvolutionService"), "maybeEvolveKiraSelfFromConversation", async () => false);
+  const images = require("../services/imageGenerationService");
+  t.mock.method(images, "getImageSettings", async () => ({ enabled: true }));
+  t.mock.method(images, "generateOpenAiImage", async () => join(tmpdir(), "synthetic-no-vision.png"));
+  const prompts: string[] = [];
+  t.mock.method(require("../ai/chatCompletion"), "createChatCompletionForTask", async (_task: string, request: any) => {
+    prompts.push(request.messages[1].content);
+    const content = prompts.length === 1 ? JSON.stringify({ characterScene: firstScene })
+      : prompts.length === 2 ? "Перебираю открытки на кухне."
+      : JSON.stringify({ prompt: "Selfie with postcards", includesCharacter: true, photoReply: "Смотри, какую открытку нашла!" });
+    return { choices: [{ message: { content } }] };
+  });
+  const { conversationAgent } = require("../agents/conversationAgent");
+  const { imageGenerationAgent } = require("../agents/imageGenerationAgent");
+  const reply = await conversationAgent(ctx, "Чем ты сегодня занята и какие у тебя планы на вечер?", false, "", [], { intent: 'РАЗГОВОР', confidenceLevel: 'ВЫСОКИЙ', details: { characterMoment: 'talk' } }, { domain: "personal", context: "", allowSideEffects: false });
+  assert.equal(reply.responseText, "Перебираю открытки на кухне.");
+  const selfie = await imageGenerationAgent("Пришли селфи", false, "", [], "", ctx, "selfie");
+  assert.equal(selfie.responseText, "Смотри, какую открытку нашла!");
+  assert.equal(prompts.length, 3);
+  assert.ok(prompts[1].includes(firstScene));
+  assert.ok(prompts[2].includes(firstScene));
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).events.map((e: { characterScene: string }) => e.characterScene), [firstScene]);
+});

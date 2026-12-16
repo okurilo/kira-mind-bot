@@ -110,7 +110,7 @@ async function requestImage({ settings, prompt, reference, fullBody, env = proce
   let response;
   try { response = await fetchImpl(`${baseURL}/images/${references.length ? 'edits' : 'generations'}`, {
     method: 'POST', headers, body: payload, signal: AbortSignal.timeout(240000), redirect: 'error',
-  }); } catch { throw new Error('Нет ответа от OpenAI Image через настроенный gateway'); }
+  }); } catch (cause) { throw new Error('Нет ответа от OpenAI Image через настроенный gateway', { cause }); }
   if (!response.ok) throw new Error(`OpenAI Image: HTTP ${response.status}`);
   const result = await response.json();
   const encoded = result.data?.[0]?.b64_json;

@@ -288,7 +288,7 @@ async function answerTelegramOverviewFollowup(
 async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: RuntimeDependencies): Promise<ProcessingResult> {
     await continueAnalyticsTask(input.ctx, dependencies.continuation?.analyticsTaskId);
     await observeClassification(input.ctx, input.classification);
-    const respond = dependencies.respond ?? (async (value, memoryContext, synthesisMode) => conversationAgent(value.ctx, value.message, value.isForwarded, value.forwardFrom, value.messageHistory, value.classification, { domain: 'personal', context: memoryContext, recall: value.memoryRecall, allowSideEffects: false, allowSelfEvolution: !synthesisMode && !value.readOnly, synthesisMode }));
+    const respond = dependencies.respond ?? (async (value, memoryContext, synthesisMode) => conversationAgent(value.ctx, value.message, value.isForwarded, value.forwardFrom, value.messageHistory, value.classification, { domain: 'personal', context: memoryContext, recall: value.memoryRecall, allowSideEffects: false, allowSelfEvolution: !synthesisMode && !value.readOnly && !value.recurringTaskRun, synthesisMode }));
     const classification = input.classification;
     if (!dependencies.continuation && !input.readOnly && !input.recurringTaskRun && !input.images?.length && !input.isForwarded &&
         requestsTelegramOverviewFollowup(classification)) {
@@ -542,7 +542,7 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
                         const literalReminder = call.tool === 'reminders.create' && typeof call.args.text === 'string' && input.message.toLocaleLowerCase().includes(call.args.text.toLocaleLowerCase());
                         const requiresCurrentEvidence = requiresWeb && classification.intent !== 'БРАУЗЕР_ЗАДАЧА' && !independentMaintenance && !literalReminder;
                         const isResearch = call.tool === 'agents.start' && call.args.kind === 'research';
-                        if (requiresCurrentEvidence && !isResearch && !hasCurrentEvidence()) return { status: 'failed' as const, summary: 'Сначала получи проверенный веб-контекст; зависящее от него действие ещё не выполнено.' };
+                        if (requiresCurrentEvidence && !isResearch && !hasCurrentEvidence()) return { status: 'failed' as const, summary: 'Пока нет подтверждения, это действие пришлось отложить.' };
                         if (state.status === 'waiting') return { status: 'needs_input' as const, summary: 'Сначала требуется ответ на уже заданный вопрос.' };
                         if (input.recurringTaskRun && call.tool.startsWith('reminders.') && call.tool !== 'reminders.list' && !/(?:напомни|напоминани)/iu.test(input.message)) return { status: 'failed' as const, summary: 'Неявное напоминание в фоновом запуске запрещено.' };
                         state.receipts.push({ key, tool: call.tool, status: 'running' });
@@ -603,7 +603,14 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
             if (stopped || state.status === 'waiting' || (wasFast && !continuation && !continueAfterInspection)) { exhausted = false; break; }
         }
         if (exhausted && !context.signal.aborted) observations.push({ id: 'round_limit', tool: 'kernel', status: 'failed', summary: 'Достигнут лимит шагов. Оставшаяся часть задачи не выполнена.' });
-        if (context.signal.aborted) { state.status = 'failed'; results.push({ responseText: 'Задача остановлена. Уже выполненные действия сохранены.' }); }
+        if (context.signal.aborted) {
+            state.status = 'failed';
+            // Generation receipts stay durable. Delivery has not happened yet.
+            for (let i = results.length - 1; i >= 0; i--) {
+                if (results[i].imageGenerated) results.splice(i, 1);
+            }
+            results.push({ responseText: 'Задача остановлена. Уже выполненные действия сохранены.' });
+        }
         const failures = observations.filter(observation => observation.status === 'failed' || observation.status === 'unknown');
         // MCP evidence is already in memoryContext. Repeating raw results and
         // discovery schemas here can evict the first issuer's facts at synthesis.
@@ -632,9 +639,16 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
         if (telegramCoverage) context.memoryContext += `\n${telegramCoverage} Не называй выжимку полной; перечисли только прочитанное.`;
         const missingRequiredWeb = requiresWeb && !hasCurrentEvidence();
         const hasTelegramPages = observations.some(isTelegramHistoryObservation);
+        // Availability reviews can rule out a candidate even when none is safe to recommend.
+        const exclusions = missingRequiredWeb && classification.details.externalVerification === 'availability'
+            ? failures.filter(f => f.tool === 'web.search' && f.status === 'failed').flatMap(f => f.summary.split('\n\n'))
+                .filter(block => block.includes(': по найденным сведениям недоступно; исключено из рекомендаций.\nИсточники: '))
+            : [];
         if (missingRequiredWeb) results.push({ responseText: mcpRequested
-            ? 'Не удалось получить запрошенные актуальные данные из MCP-сервиса. Зависящие от них действия не подтверждены.'
-            : 'Не удалось проверить актуальные сведения в интернете. Зависящие от них действия не подтверждены.' });
+            ? 'Сейчас не получается получить свежие данные из MCP-сервиса.'
+            : classification.details.externalVerification === 'availability'
+                ? [...new Set(exclusions)].join('\n\n') || 'Не удалось проверить в интернете, доступно ли это сейчас. Хочешь, поищу другие варианты?'
+                : 'Не удалось проверить это в интернете. Не хочу гадать.' });
         const inspectionAnswered = input.images?.length && results.length && !hasCompoundActionRequest(input.message) && !classification.subIntents?.length && classification.intent === 'РАЗГОВОР';
         if (privateOverviewReply && !context.signal.aborted) {
             results.unshift({ responseText: privateOverviewReply });
@@ -645,7 +659,19 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
             results.unshift(answer);
         }
         if (!requiresTelegramHistory && failures.length && results.length && !results.some(result => result.keyboard)) {
-            results.push({ responseText: `Не завершены некоторые шаги:\n${failures.map(failure => `• ${failure.summary}`).slice(0, 4).join('\n')}` });
+            // Keep receipts intact for recovery, but don't echo a tool's own reply or unverified search results.
+            const reported = new Set(results.map(result => result.responseText.trim()));
+            let added = 0;
+            for (const failure of failures) {
+                if (missingRequiredWeb && failure.status === 'failed' &&
+                    (failure.tool === 'web.search' || failure.id === 'missing_mcp_evidence')) continue;
+                const summary = failure.summary.trim();
+                if (summary && !reported.has(summary)) {
+                    results.push({ responseText: summary });
+                    reported.add(summary);
+                    if (++added === 4) break;
+                }
+            }
         }
         if (state.status !== 'waiting' && state.status !== 'failed') state.status = failures.length || stopped || missingRequiredWeb ? 'failed' : 'completed';
         const result = mergeRuntimeResults(results);

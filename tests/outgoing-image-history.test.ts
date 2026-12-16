@@ -8,6 +8,7 @@ import { config } from '../config';
 import * as completion from '../ai/chatCompletion';
 import * as generation from '../services/imageGenerationService';
 import * as selfMemory from '../utils/kiraSelfMemory';
+import * as agentMemory from '../utils/agentMemoryContext';
 import * as episodes from '../services/MemoryEpisodeService';
 import * as orchestrator from '../orchestrator';
 import * as storage from '../services/SessionStorage';
@@ -18,12 +19,15 @@ import { describeOutgoingImage } from '../services/outgoingImageDescription';
 import { generatedImageHistoryText, normalizeImageDescription } from '../utils/generatedImage';
 import { sendResultToUser, resolveReplyTo, replyWithPhotoAndStore } from '../handlers/shared';
 import { mergeProcessingResults } from '../orchestration/executor';
-import { mergeRuntimeResults } from '../orchestration/runtime/kernel';
+import { domainTools } from '../orchestration/runtime/domainTools';
+import { mergeRuntimeResults, runKiraRuntime } from '../orchestration/runtime/kernel';
 import { extractAndSaveFactsFromConversation } from '../utils/enhancedFactExtraction';
 import { FactExtractionService, type DialoguePair } from '../services/FactExtractionService';
 import { executeRecurringTask } from '../services/recurringTaskScheduler';
 import { RecurringTaskRepository } from '../services/RecurringTaskRepository';
 import { AppDataSource } from '../data-source';
+import { ChatGroupRepository } from '../services/ChatGroupRepository';
+import * as life from '../services/kiraLifeScheduler';
 import type { BotContext, MessageHistory, SentMessageContext, SessionData } from '../types';
 import type { RecurringTask } from '../types/recurringTaskTypes';
 
@@ -32,6 +36,10 @@ const selfie = 'Я сижу у окна в кафе в зелёном свите
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j/NkAAAAASUVORK5CYII=', 'base64');
 const answer = (content: string): any => ({ choices: [{ message: { content } }] });
 const session = (): SessionData => ({ reminders: [], messageHistory: [], dialogueSummary: '', lastSummarizedIndex: -1, domains: {} });
+const characterImageClassification = (characterMoment: 'selfie' | 'photo') => ({
+    intent: 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ', confidenceLevel: 'ВЫСОКИЙ',
+    details: { characterMoment, knowledgeSource: 'assistant_self', memoryNeed: 'none' }, fastReply: { mode: 'route' },
+} as const);
 
 function context() {
     const deliveries: any[] = [];
@@ -113,13 +121,213 @@ test('selfie details come from the photo rather than biography or the requested 
     await fs.writeFile(filename, png);
     t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
     t.mock.method(generation, 'generateOpenAiImage', async (_prompt: string, includesCharacter: boolean) => { assert.equal(includesCharacter, true); return filename; });
-    t.mock.method(selfMemory, 'getKiraSelfMemoryState', async () => { throw new Error('no self-memory in test'); });
-    t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => []);
-    t.mock.method(selfMemory, 'searchKiraSelfEventsByQuery', async () => []);
     t.mock.method(completion, 'createChatCompletionForTask', async (task: string) => answer(task === 'browserVision' ? selfie : '{"prompt":"An internal selfie scene", "includesCharacter":false}'));
-    const result = await imageGenerationAgent('Скинь фото, где ты сейчас');
+    const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => 'Личная сцена');
+    const result = await imageGenerationAgent('Скинь фото, где ты сейчас', false, '', [], '', undefined, 'selfie');
+    assert.equal(lifeRead.mock.callCount(), 0);
     assert.equal(result.imageGenerated, true);
+    assert.equal(result.responseText, 'Держи 🙂');
     assert.equal(result.generatedImageDescription, selfie);
+});
+
+test('a forward, uncertain request or unrelated intent cannot inherit a personal photo decision', async t => {
+    const classify = t.mock.method(completion, 'createJsonChatCompletionForTask', async () => ({
+        ...characterImageClassification('selfie'), subIntents: [{ intent: 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ' }],
+    }) as any);
+    const message = 'Сфотографируйся на фоне модели маяка';
+    const own = await orchestrator.classifyMessage(message, false, '', []);
+    assert.equal(own.details.characterMoment, 'selfie');
+    const forwarded = await orchestrator.classifyMessage(message, true, 'Учебный чат', []);
+    assert.notEqual(forwarded.intent, own.intent);
+    assert.equal(forwarded.subIntents?.length, 0);
+    assert.equal(forwarded.details.characterMoment, undefined);
+    assert.equal(classify.mock.callCount(), 2);
+    classify.mock.mockImplementation(async () => ({ ...characterImageClassification('photo'), confidenceLevel: 'СРЕДНИЙ' }) as any);
+    const uncertain = await orchestrator.classifyMessage('А может, покажешь?', false, '', []);
+    assert.notEqual(uncertain.intent, own.intent);
+    assert.equal(uncertain.details.characterMoment, undefined);
+    classify.mock.mockImplementation(async () => ({ ...characterImageClassification('selfie'), intent: 'РАЗГОВОР' }) as any);
+    const translation = await orchestrator.classifyMessage('Переведи на английский: скинь селфи', false, '', []);
+    assert.equal(translation.details.characterMoment, undefined);
+    const generate = t.mock.method(generation, 'getImageSettings', async () => { throw new Error('unexpected access'); });
+    await imageGenerationAgent(message, true, 'Учебный чат', [], '', context().ctx, 'selfie');
+    assert.equal(generate.mock.callCount(), 0);
+});
+
+test('classified personal photos reach delivery with the current scene, requested perspective, and a single failure reply', async t => {
+    const originalMode = process.env.KIRA_ORCHESTRATION_MODE;
+    const originalFast = process.env.KIRA_FAST_DIALOGUE_ENABLED;
+    process.env.KIRA_ORCHESTRATION_MODE = 'skills';
+    process.env.KIRA_FAST_DIALOGUE_ENABLED = 'true';
+    t.after(() => {
+        if (originalMode === undefined) delete process.env.KIRA_ORCHESTRATION_MODE;
+        else process.env.KIRA_ORCHESTRATION_MODE = originalMode;
+        if (originalFast === undefined) delete process.env.KIRA_FAST_DIALOGUE_ENABLED;
+        else process.env.KIRA_FAST_DIALOGUE_ENABLED = originalFast;
+    });
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'kira-selfie-turn-'));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const filename = path.join(directory, 'scene.png');
+    await fs.writeFile(filename, png);
+    t.mock.method(ChatGroupRepository, 'findAll', async () => []);
+    t.mock.method(storage, 'persistAgentRuntime', async () => {});
+    t.mock.method(agentMemory, 'fetchAgentMemoryContext', async () => ({ domain: 'personal', context: 'Память владельца для теста' }));
+    t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => { throw new Error('synthetic unavailable past events'); });
+    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    let characterMoment: 'selfie' | 'photo' = 'selfie';
+    const classify = t.mock.method(completion, 'createJsonChatCompletionForTask', async (task: string) => {
+        assert.ok(task === 'fastDialogue' || task === 'intentClassification', task);
+        return characterImageClassification(characterMoment);
+    });
+    const owner = config.allowedUserId;
+    config.allowedUserId = 730001;
+    t.after(() => { config.allowedUserId = owner; });
+    const scene = 'Я сижу у окна в мастерской. На мне синий свитер.';
+    const scenes = t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
+    let fails = false;
+    const prompts: string[] = [];
+    const visionInstructions: string[] = [];
+    const generate = t.mock.method(generation, 'generateOpenAiImage', async () => {
+        if (fails) throw new Error('synthetic provider body');
+        return filename;
+    });
+    t.mock.method(completion, 'createChatCompletionForTask', async (...[task, params]: Parameters<typeof completion.createChatCompletionForTask>) => {
+        if (task === 'browserVision') {
+            visionInstructions.push(String(params.messages[0].content));
+            throw new Error('synthetic optional vision failure');
+        }
+        assert.equal(task, 'lightweightText');
+        const prompt = String(params.messages[1].content);
+        prompts.push(prompt);
+        assert.match(String(params.messages[0].content), /"full" when the scene calls for head-to-toe framing/);
+        assert.ok(prompt.includes(scene));
+        assert.ok(!prompt.includes('Память владельца для теста'));
+        if (prompt.includes('с полки сбоку')) return answer(JSON.stringify({ prompt: 'Portrait from the side', includesCharacter: true, referenceFraming: 'full' }));
+        if (prompt.includes('твоими глазами')) return answer(JSON.stringify({ prompt: 'View of the window from the chair', includesCharacter: false }));
+        return answer(JSON.stringify(prompt.includes('в полный рост')
+            ? { prompt: 'Head-to-toe portrait in red', includesCharacter: true }
+            : { prompt: 'Window-side selfie', includesCharacter: true, photoReply: 'Отвлеклась на минутку и сижу у окна.' }));
+    });
+    const first = context();
+    first.ctx.dialogueTurnId = 'synthetic-selfie-turn';
+    const result = await orchestrator.processMessage(first.ctx, 'скинь селфи что делаешь)', false, '', [], undefined, { fastDialogue: true });
+    await sendResultToUser(first.ctx, result);
+    assert.equal(first.deliveries.length, 2);
+    assert.equal(first.deliveries[0].text, 'Отвлеклась на минутку и сижу у окна.');
+    assert.ok(first.deliveries[1].photo instanceof InputFile);
+    assert.equal(first.ctx.session.messageHistory[0].kind, 'image');
+    const second = context();
+    const full = await orchestrator.processMessage(second.ctx, 'Пришли селфи в полный рост в красной куртке', false, '', first.ctx.session.messageHistory);
+    await sendResultToUser(second.ctx, full);
+    assert.equal(second.deliveries[0].text, 'Держи 🙂');
+    assert.ok(second.deliveries[1].photo instanceof InputFile);
+    assert.match(prompts[1], /в красной куртке/);
+    fails = true;
+    const error = context();
+    const failed = await orchestrator.processMessage(error.ctx, 'Пришли своё селфи');
+    await sendResultToUser(error.ctx, failed);
+    assert.equal(failed.operationStatus, 'failed');
+    assert.deepEqual(error.deliveries.map(delivery => delivery.text), [`${scene} А с фото не вышло.`]);
+    const current = context();
+    const noPhoto = await orchestrator.processMessage(current.ctx, 'Скинь селфи, чем занимаешься?');
+    await sendResultToUser(current.ctx, noPhoto);
+    assert.deepEqual(current.deliveries.map(delivery => delivery.text),
+        [`${scene} А с фото не вышло.`]);
+
+    fails = false;
+    characterMoment = 'photo';
+    const angled = context();
+    const side = await orchestrator.processMessage(angled.ctx, 'Пришли её', false, '', [
+        { role: 'bot', content: 'Хочешь фотографию с полки сбоку?', timestamp: new Date() },
+    ], undefined, { turn: { userText: 'Пришли её', replyContext: { messageId: 456, kind: 'plain', text: 'У окна лежит учебный макет.' } } });
+    await sendResultToUser(angled.ctx, side);
+    assert.equal(angled.deliveries[0].text, 'Держи 🙂');
+    assert.ok(angled.deliveries[1].photo instanceof InputFile);
+    assert.match(prompts[4], /с полки сбоку/u);
+    assert.match(prompts[4], /учебный макет/u);
+
+    const pointOfView = context();
+    const window = await orchestrator.processMessage(pointOfView.ctx, 'Хочу увидеть окно твоими глазами. Пришли кадр с твоего места, без тебя в кадре.');
+    await sendResultToUser(pointOfView.ctx, window);
+    assert.equal(pointOfView.deliveries[0].text, 'Держи 🙂');
+    assert.ok(pointOfView.deliveries[1].photo instanceof InputFile);
+    assert.match(prompts[5], /твоими глазами/u);
+
+    assert.deepEqual(classify.mock.calls.map(call => call.arguments[0]), ['fastDialogue', ...Array(5).fill('intentClassification')]);
+    assert.equal(scenes.mock.calls.filter(call => call.arguments[1] === true).length, 6);
+    assert.equal(prompts.length, 6);
+    assert.match(visionInstructions[0], /На этом селфи/u);
+    assert.doesNotMatch(visionInstructions.at(-1)!, /На этом селфи/u);
+    assert.deepEqual(generate.mock.calls.map(call => call.arguments.slice(0, 3)).slice(0, 5), [
+        ['Window-side selfie', true, 'waist'], ['Head-to-toe portrait in red', true, 'full'],
+        ['Window-side selfie', true, 'waist'], ['Window-side selfie', true, 'waist'], ['Portrait from the side', true, 'full'],
+    ]);
+    assert.deepEqual(generate.mock.calls[5].arguments.slice(0, 2), ['View of the window from the chair', false]);
+});
+
+test('a second independent drawing does not inherit the selfie or its identity', async t => {
+    const { ctx } = context();
+    const owner = config.allowedUserId;
+    config.allowedUserId = ctx.from!.id;
+    t.after(() => { config.allowedUserId = owner; });
+    const scenes = t.mock.method(life, 'getCurrentCharacterScene', async () => 'Я у окна.');
+    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    t.mock.method(completion, 'createChatCompletionForTask', async () => answer('{"prompt":"picture","includesCharacter":false}'));
+    const generate = t.mock.method(generation, 'generateOpenAiImage', async () => '/synthetic/photo.png');
+    const tool = domainTools().find(item => item.name === 'images.generate')!;
+    const classification = characterImageClassification('selfie');
+    const input = { ctx, message: 'Пришли селфи и нарисуй трамвай', isForwarded: false,
+        classification: { ...classification, details: { ...classification.details, imageDescription: 'Пришли селфи' } },
+        messageHistory: [], signal: new AbortController().signal } as any;
+    await tool.execute({ prompt: 'Пришли селфи' }, input);
+    await tool.execute({ prompt: 'нарисуй трамвай' }, input);
+    assert.deepEqual(generate.mock.calls.map(call => call.arguments[1]), [true, false]);
+    assert.equal(scenes.mock.callCount(), 1);
+});
+
+test('abort during receipt persistence keeps the receipt but suppresses photo delivery', async t => {
+    const { ctx } = context();
+    const controller = new AbortController();
+    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    t.mock.method(completion, 'createChatCompletionForTask', async () => answer('{"prompt":"portrait","includesCharacter":true}'));
+    t.mock.method(generation, 'generateOpenAiImage', async () => '/synthetic/photo.png');
+    const result = await runKiraRuntime({ ctx, message: 'Пришли селфи', classification: characterImageClassification('selfie'),
+        isForwarded: false, forwardFrom: '', messageHistory: [] }, { signal: controller.signal, persist: async () => {
+        if (ctx.session.agentRuntime?.receipts.some(r => r.tool === 'images.generate' && r.status === 'ok')) controller.abort();
+    } });
+    assert.ok(controller.signal.aborted);
+    assert.equal(result.generatedImagePath, undefined);
+    assert.ok(!result.imageGenerated);
+    assert.doesNotMatch(result.responseText, /Держи/u);
+    assert.match(result.responseText, /остановлена/u);
+});
+
+test('cancellation during a stalled scene read suppresses image generation and delivery', { timeout: 5000 }, async t => {
+    const { ctx, deliveries } = context();
+    const owner = config.allowedUserId;
+    config.allowedUserId = ctx.from!.id;
+    t.after(() => { config.allowedUserId = owner; });
+    const controller = new AbortController();
+    const scenes = t.mock.method(life, 'getCurrentCharacterScene', async () => {
+        await Promise.resolve();
+        controller.abort();
+        return new Promise<string>(() => {});
+    });
+    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    const plan = t.mock.method(completion, 'createChatCompletionForTask', async () => answer('{"prompt":"Window-side selfie","includesCharacter":true}'));
+    const generate = t.mock.method(generation, 'generateOpenAiImage', async () => '/synthetic/scene.png');
+    const result = await runKiraRuntime({ ctx, message: 'Можно взглянуть на тебя через камеру?',
+        classification: characterImageClassification('selfie'), isForwarded: false, forwardFrom: '', messageHistory: [],
+    }, { persist: async () => {}, signal: controller.signal });
+    await sendResultToUser(ctx, result);
+    assert.equal(scenes.mock.callCount(), 1);
+    assert.equal(plan.mock.callCount(), 0);
+    assert.equal(generate.mock.callCount(), 0);
+    assert.equal(result.operationStatus, 'failed');
+    assert.equal(deliveries.length, 1);
+    assert.match(deliveries[0].text, /Задача остановлена/u);
+    assert.doesNotMatch(deliveries[0].text, /Держи|Операция завершена/u);
+    assert.equal(deliveries[0].photo, undefined);
 });
 
 test('map history describes the actual marker without a provider URL or API key', async t => {

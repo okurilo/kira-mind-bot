@@ -50,7 +50,7 @@ import {
 import { isForwardOnlyEvidence, type ExtractedFactAboutUser } from '../utils/studyChatFlow';
 import { sendDaytimeReflection } from './inboxGuardianScheduler';
 import { USER_TIMEZONE } from '../constants';
-import { reflectionPrescreenMessages, normalizeReminderReview, type TelegramReminderReview } from '../ai/telegramReminderReview';
+import { reflectionPrescreenMessages, normalizeReminderReview, reviewSecretaryView, type TelegramReminderReview } from '../ai/telegramReminderReview';
 import { telegramReminderProposals } from './telegramReminderProposals';
 import { backgroundAiTaskId, withAccountAiTask, withBackgroundAiTask, accountPolicyError } from '../ai/accountPolicy';
 import type { TelegramAdviceSource } from '../utils/telegramAdviceSource';
@@ -529,7 +529,12 @@ async function prescreen(chatId: string, chatTitle: string, messages: BufferedMe
         const newIds = new Set(fresh.map(m => m.messageId).filter((id): id is number => id !== undefined && Number.isSafeInteger(id) && id > 0));
         const sources = { messages: [...context.slice(-CONTEXT_MAX_MESSAGES), ...fresh], newIds };
         const review = normalizeReminderReview(data.reminderReview, sources.messages, sources.newIds, Date.now());
-        if (!assistant) delete review.opinion;
+        if (review.opinion) {
+            const adviceAllowed = async () => assistant && await isBackgroundFeatureEnabled('reflection') &&
+                await isBackgroundFeatureEnabled('personalAssistant') && await allowed();
+            if (!await adviceAllowed().catch(() => false) || !await reviewSecretaryView(review.opinion, sources.messages)
+                || !await adviceAllowed().catch(() => false)) delete review.opinion;
+        }
         if (!proposals) {
             review.candidates = [];
             review.invalidated = [];

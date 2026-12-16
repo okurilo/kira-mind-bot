@@ -178,7 +178,8 @@ export class TelegramReminderProposals {
             try {
                 attemptedSources?.add(standalone.anchorMessageId);
                 const sent = await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, standalone),
-                    { fallbackOnlyOnRejection: true, replyMarkup: feedbackButtons(feedback.id) }) as { message_id: number };
+                    { fallbackOnlyOnRejection: true, replyMarkup: feedbackButtons(feedback.id),
+                        preferText: standalone.kind === 'decision' && standalone.nextStep !== 'set_reminder' }) as { message_id: number };
                 await this.store.update(state => bindAdvice(state, { ...feedback, message: sent.message_id }));
             } catch {
                 // Transport or receipt failure is ambiguous. Keep the durable daytime reservation.

@@ -406,6 +406,8 @@ interface ApiLike {
 export interface SendStructuredOptions {
     /** Не дублировать доставку через HTML после неопределённого результата rich-отправки. */
     fallbackOnlyOnRejection?: boolean;
+    /** Использовать sendMessage, чтобы текст пришёл в reply_to_message.text. */
+    preferText?: boolean;
     /** reply_markup: InlineKeyboard / объект клавиатуры */
     replyMarkup?: unknown;
     /** reply_parameters для ответа на сообщение */
@@ -447,7 +449,7 @@ export async function sendStructured(
     blocks: RichBlock[],
     opts: SendStructuredOptions = {},
 ): Promise<unknown> {
-    const useRich = isRichEnabled() && !richUnsupported && blocks.length > 0 && typeof api.sendRichMessage === 'function';
+    const useRich = !opts.preferText && isRichEnabled() && !richUnsupported && blocks.length > 0 && typeof api.sendRichMessage === 'function';
 
     if (useRich) {
         try {
@@ -468,6 +470,10 @@ export async function sendStructured(
     }
 
     const other = buildSendOther(opts);
+    if (opts.preferText && renderFallbackHtml(blocks).length > FALLBACK_MAX_LENGTH) {
+        const plain = renderPlainText(blocks);
+        if (plain.length <= FALLBACK_MAX_LENGTH) return api.sendMessage(chatId, plain, other);
+    }
     try {
         return await sendFallbackBlocks(api, chatId, blocks, { ...other, parse_mode: "HTML" });
     } catch (error) {

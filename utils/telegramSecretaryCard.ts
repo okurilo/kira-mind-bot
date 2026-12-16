@@ -14,18 +14,16 @@ function conversationTitle(chatTitle: string): string {
     return title ? `Переписка · ${esc(title)}` : 'Личная переписка';
 }
 
-const nextSteps: Record<TelegramSecretaryOpinion['nextStep'], string> = {
-    clarify: 'Уточни детали, если вопрос ещё открыт.',
-    confirm: 'Сверь детали в переписке.',
-    plan: 'Если нужно, наметь следующий шаг.',
-    set_reminder: 'Если нужно напоминание, напиши, о чём и когда напомнить.',
-};
-
-function adviceBlocks(opinion: TelegramSecretaryOpinion): RichBlock[] {
-    return [
-        ...opinion.evidence.map(({ role, quote }) => blockquote(esc(quote), role === 'owner' ? 'Ты написал(а)' : 'Собеседник написал(а)')),
-        paragraph(nextSteps[opinion.nextStep]),
-    ];
+function adviceBlocks(opinion: TelegramSecretaryOpinion, hasReminder = false): RichBlock[] {
+    const blocks: RichBlock[] = opinion.evidence.map(({ role, quote }) =>
+        blockquote(esc(quote), role === 'owner' ? 'Ты написал(а)' : 'Собеседник написал(а)'));
+    blocks.push(paragraph(esc(opinion.view)));
+    if (!hasReminder && opinion.nextStep === 'set_reminder') {
+        blocks.push(paragraph('Если хочешь, я могу напомнить. Напиши, о чём и когда.'));
+    } else if (!hasReminder && opinion.kind === 'decision') {
+        blocks.push(paragraph('Хочешь, соберу в одну карточку, что уже известно о каждом варианте? Только факты из переписки.'));
+    }
+    return blocks;
 }
 
 export function secretaryBlocks(chatTitle: string, opinion: TelegramSecretaryOpinion): RichBlock[] {
@@ -35,7 +33,7 @@ export function secretaryBlocks(chatTitle: string, opinion: TelegramSecretaryOpi
 export function proposalBlocks(p: TelegramReminderProposal, opinion?: TelegramSecretaryOpinion): RichBlock[] {
     const timing = p.timing === 'suggested' ? 'Предлагаю напомнить' : 'Напомнить';
     const blocks: RichBlock[] = [heading(`⏰ ${conversationTitle(p.chatTitle)}`, 3)];
-    if (opinion) blocks.push(...adviceBlocks(opinion));
+    if (opinion) blocks.push(...adviceBlocks(opinion, true));
     blocks.push(
         paragraph(`<b>${esc(p.text)}</b>`),
         paragraph(`${timing}: <b>${esc(formatProposalTime(p.remindAt))}</b> (${esc(USER_TIMEZONE)}).`),

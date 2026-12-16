@@ -27,6 +27,10 @@ test('one planning response carries both the scene and character presence; ambig
   assert.equal(parseImagePromptPlan('```json\n{"prompt":"The assistant with a cat", "includesCharacter":true}\n```').includesCharacter, true);
   assert.throws(() => parseImagePromptPlan('{"prompt":"A portrait"}'));
   assert.throws(() => parseImagePromptPlan('{"prompt":"", "includesCharacter":true}'));
+  assert.deepEqual(parseImagePromptPlan('{"prompt":"Full-length photo in a library","includesCharacter":true,"referenceFraming":"full","photoReply":"  Листаю книгу.  "}'),
+    { prompt: 'Full-length photo in a library', includesCharacter: true, referenceFraming: 'full', photoReply: 'Листаю книгу.' });
+  assert.deepEqual(parseImagePromptPlan('{"prompt":"Portrait","includesCharacter":true,"referenceFraming":"unknown","photoReply":"A private English prompt"}'),
+    { prompt: 'Portrait', includesCharacter: true });
 });
 
 test('generic image uses generations with base64 output and never sends a character reference', async () => {
@@ -61,6 +65,14 @@ test('character images upload the actual reference bytes to edits and keep face,
   await requestImage({ settings, prompt: 'The assistant and another adult at a cafe', reference, env, fetchImpl });
   assert.equal(buildImageRequest({ ...settings, model: 'gpt-image-1.5' }, 'scene', reference).input_fidelity, 'high');
   assert.equal(buildImageRequest({ ...settings, model: 'gpt-image-2' }, 'scene', reference).input_fidelity, undefined);
+});
+
+test('the gateway keeps trusted quota errors available without exposing request data', async () => {
+  const { ApiError } = await import('../api/contracts');
+  const { accountPolicyError } = await import('../ai/accountPolicy');
+  const denial = new ApiError(429, 'operation_limit_exceeded', 'synthetic private data');
+  await assert.rejects(requestImage({ settings, prompt: 'scene', env, fetchImpl: async () => { throw denial; } }),
+    (error: Error) => accountPolicyError(error) === denial && !error.message.includes('private'));
 });
 
 test('failed image requests do not retry, change provider, download URLs or expose response bodies', async () => {
@@ -157,18 +169,88 @@ test('runtime requires a reference for character scenes and transports generated
     return new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
   }) as typeof fetch;
   await saveReference(directory, fullBody, 'full');
-  await service.generateOpenAiImage('The character in the park', true);
+  await service.generateOpenAiImage('The character in the park', true, 'waist');
   const single = requests[0].body as FormData;
   assert.deepEqual(Buffer.from(await (single.get('image') as Blob).arrayBuffer()), fullBody);
   await saveReference(directory, png);
-  await service.generateOpenAiImage('The character walking', true);
+  await service.generateOpenAiImage('The character walking', true, 'both');
   const pair = requests[1].body as FormData;
   assert.match(String(pair.get('prompt')), /same character.*waist-up.*full-length/);
   assert.deepEqual(await Promise.all(pair.getAll('image[]').map(async photo => Buffer.from(await (photo as Blob).arrayBuffer()))), [png, fullBody]);
-  await service.generateOpenAiImage('Forest', false);
-  assert.equal(JSON.parse(requests[2].body as string).prompt, 'Forest');
-  assert.equal(requests.length, 3);
+  await service.generateOpenAiImage('An ordinary selfie', true, 'waist');
+  await service.generateOpenAiImage('A head-to-toe portrait', true, 'full');
+  for (const [index, bytes] of [[2, png], [3, fullBody]] as const) {
+    const body = requests[index].body as FormData;
+    assert.deepEqual(Buffer.from(await (body.get('image') as Blob).arrayBuffer()), bytes);
+    assert.equal(body.getAll('image[]').length, 0);
+  }
+  await deleteReference(directory, 'full');
+  await service.generateOpenAiImage('The character at the park, full length', true, 'full');
+  assert.deepEqual(Buffer.from(await ((requests[4].body as FormData).get('image') as Blob).arrayBuffer()), png);
+  await service.generateOpenAiImage('Forest', false, 'full');
+  assert.equal(JSON.parse(requests[5].body as string).prompt, 'Forest');
+  assert.equal(requests.length, 6);
   assert.equal(generatedImageInput({ generatedImageUrl: 'https://maps.invalid/static' }), 'https://maps.invalid/static');
+
+  const generated = path.dirname(filename);
+  const originalFiles = (await fs.readdir(generated)).sort();
+  const reply = () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
+  const reason = new Error('Image generation cancelled');
+  await t.test('pre-aborted generation does not reach the image gateway', async () => {
+    await assert.rejects(service.generateOpenAiImage('Forest', false, undefined, AbortSignal.abort(reason)), reason);
+    assert.equal(requests.length, 6);
+  });
+  await t.test('the gateway request stops on cancellation and retains its own timeout', async t => {
+    const deadline = new AbortController();
+    const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+    let requestStarted: () => void;
+    let started: Promise<void>;
+    const gateway = t.mock.method(globalThis, 'fetch', (_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+      assert.ok(init.signal);
+      const requestSignal = init.signal;
+      requestSignal.addEventListener('abort', () => reject(requestSignal.reason), { once: true });
+      requestStarted();
+    }));
+    const cancelled = new AbortController();
+    started = new Promise(resolve => { requestStarted = resolve; });
+    const pending = service.generateOpenAiImage('Forest', false, undefined, cancelled.signal);
+    await Promise.race([started, pending]);
+    cancelled.abort(reason);
+    await assert.rejects(pending, reason);
+    assert.equal(gateway.mock.callCount(), 1);
+    assert.equal(deadline.signal.aborted, false);
+
+    const active = new AbortController();
+    started = new Promise(resolve => { requestStarted = resolve; });
+    const timingOut = service.generateOpenAiImage('Forest', false, undefined, active.signal);
+    await Promise.race([started, timingOut]);
+    deadline.abort(new DOMException('Image gateway timeout', 'TimeoutError'));
+    await assert.rejects(timingOut, /Нет ответа от OpenAI Image/);
+    assert.equal(gateway.mock.callCount(), 2);
+    assert.equal(timeout.mock.calls[1].arguments[0], 240_000);
+    assert.equal(active.signal.aborted, false);
+  });
+  await t.test('a response arriving after cancellation is not saved', async t => {
+    const controller = new AbortController();
+    t.mock.method(globalThis, 'fetch', async () => {
+      controller.abort(reason);
+      return reply();
+    });
+    await assert.rejects(service.generateOpenAiImage('Forest', false, undefined, controller.signal), reason);
+    assert.deepEqual((await fs.readdir(generated)).sort(), originalFiles);
+  });
+  await t.test('cancellation while opening the output removes the generated file', async t => {
+    const controller = new AbortController();
+    t.mock.method(globalThis, 'fetch', async () => reply());
+    const open = fs.open;
+    t.mock.method(fs, 'open', async (file: string, flags: string, mode: number) => {
+      const handle = await open(file, flags, mode);
+      controller.abort(reason);
+      return handle;
+    });
+    await assert.rejects(service.generateOpenAiImage('Forest', false, undefined, controller.signal), reason);
+    assert.deepEqual((await fs.readdir(generated)).sort(), originalFiles);
+  });
 });
 
 test('admin can manage two private photos independently and never mixes a custom body with the default face', async t => {
