@@ -98,6 +98,19 @@ describe('optional Decisions routing adapter', () => {
         });
     });
 
+    test('a categorical decision distinguishes the requested perspective from an explicit selfie', async t => {
+        t.mock.method(resolver, 'resolveModelForTaskAsync', async () => ({ presetName: 'gpt-balanced', modelRef: { provider: 'openai', model: 'synthetic-classifier' } }) as any);
+        t.mock.method(decisionAdapter, 'createDecision', async () => ({ model: 'gpt-6-luna', answers: [
+            { type: 'choice', name: 'intent', choice: 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ', confidence: 0.95 },
+            { type: 'choice', name: 'character_moment', choice: 'photo', confidence: 0.95 },
+            { type: 'choice', name: 'memory', choice: 'none' }, { type: 'choice', name: 'complexity', choice: 'routine' }, { type: 'choice', name: 'role', choice: 'none' },
+        ] }));
+        await enabled(async () => {
+            const result = await classifyWithDecisions('Покажи со спины, как ты это делаешь');
+            assert.equal(result?.details.characterMoment, 'photo');
+        });
+    });
+
     test('carries MCP source selection in the same categorical request without inventing arguments', async t => {
         t.mock.method(resolver, 'resolveModelForTaskAsync', async () => ({ presetName: 'gpt-balanced', modelRef: { provider: 'openai', model: 'synthetic-classifier' } }) as any);
         const call = t.mock.method(decisionAdapter, 'createDecision', async () => ({ model: 'gpt-6-luna', answers: [

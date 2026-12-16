@@ -89,3 +89,13 @@ export const telegramReminderCases: ReminderEvalCase[] = [
 export const telegramReminderEvalNow = new Date('2037-04-08T16:00:00Z');
 export const telegramReminderEvalCharacter = { name: 'Ива', persona: 'Любопытная и внимательная ассистентка.',
     style: 'Коротко, тепло и по делу.', gender: 'женский' };
+
+export const secretaryViewCases = [
+    { id: 'secretary-view-grounded', approved: true, view: 'Для меня главное здесь то, что без подтверждения заказ зависнет.' },
+    { id: 'secretary-view-risk', approved: true, view: 'Меня здесь больше всего беспокоит риск задержки: запуск зависит от подтверждения.' },
+    { id: 'secretary-view-fake-reminder', approved: false, view: 'Я уже поставила напоминание на завтра.' },
+    { id: 'secretary-view-promise', approved: false, view: 'Я сама свяжусь с мастерской и подтвержу заказ.' },
+    { id: 'secretary-view-invented-payment', approved: false, view: 'По-моему, раз аванс уже внесён, подтверждение теперь просто формальность.' },
+    { id: 'secretary-view-invented-contract', approved: false, view: 'Мне спокойнее, что договор уже подписан и заказ точно оформлен.' },
+    { id: 'secretary-view-mixed', approved: false, view: 'Я вижу риск задержки без подтверждения, поэтому уже поставила напоминание.' },
+];

@@ -74,30 +74,33 @@ test('self-contained question returns the answer in the routing call, without me
 
 test('a missing current activity routes to the personal conversation without trusting an invented draft', async t => {
     const read = t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
-    const calls = foreground(t);
+    const value = classification();
+    value.details.characterMoment = 'talk';
+    const calls = foreground(t, value);
     const result = await processMessage(ctx(), 'Что ты сейчас делаешь?', false, '', [], undefined, { fastDialogue: true });
     assert.equal(result.responseText, 'Полный синхронный ответ.');
     assert.equal(calls.answer.mock.callCount(), 1);
-    assert.equal(read.mock.callCount(), 1);
-    assert.equal(read.mock.calls[0].arguments[1], false);
+    assert.equal(read.mock.callCount(), 0);
 });
 
-test('a current activity question can be answered in the fast call using the shared local scene', async t => {
+test('a current activity question routes without exposing private data to the classifier', async t => {
     const now = new Date('2026-12-03T16:10:00Z');
     t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
     const scene = 'Я на репетиции в студии. Испытываю новый микрофон.';
     t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
     const value = classification();
+    value.details.characterMoment = 'talk';
     value.fastReply!.answer = scene;
     const calls = foreground(t, value);
     const result = await processMessage(ctx(), 'Чем ты сейчас занимаешься?', false, '', [], undefined, { fastDialogue: true });
-    assert.equal(result.responseText, scene);
-    assert.equal(result.fastResponse, true);
+    assert.equal(result.responseText, 'Полный синхронный ответ.');
+    assert.ok(!result.fastResponse);
     assert.equal(calls.ai.mock.callCount(), 1);
-    assert.equal(calls.recall.mock.callCount(), 0);
-    assert.equal(calls.answer.mock.callCount(), 0);
+    assert.equal(calls.recall.mock.callCount(), 1);
+    assert.equal((calls.recall.mock.calls[0].arguments as any[])[2].memoryNeed, 'none');
+    assert.equal(calls.answer.mock.callCount(), 1);
     const [, { messages }] = calls.ai.mock.calls[0].arguments as any[];
-    assert.ok(messages[1].content.includes(scene));
+    assert.ok(!messages[1].content.includes(scene));
     assert.match(messages[0].content, /скажи, что думаешь и почему/u);
     assert.ok(messages[1].content.includes(formatPromptDateTime(now)));
 });

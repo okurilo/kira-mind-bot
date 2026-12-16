@@ -47,10 +47,14 @@ function fixture(t: TestContext) {
         create: async (ctx: BotContext, p: TelegramReminderProposal) => creator.createReminder(ctx, { id: p.id, text: p.text, dueDate: new Date(p.remindAt), reminderMessage: p.text }),
         find: async (id: string) => saved.get(id) };
     let service = new TelegramReminderProposals(store, deps);
-    const api = { sendRichMessage: async (_chat: number, body: any, extra: any) => {
+    const send = async (body: { html: string }, extra: any) => {
         if (sendError) throw Error('Synthetic transport failure');
         const sent = { message_id: 800 + messages.length, body, extra }; messages.push(sent); return sent;
-    }, sendMessage: async () => { if (sendError) throw Error('Synthetic transport failure'); throw Error('Unexpected fallback'); } };
+    };
+    const api = {
+        sendRichMessage: (_chat: number, body: { html: string }, extra: any) => send(body, extra),
+        sendMessage: (_chat: number, text: string, extra: any) => send({ html: text }, extra),
+    };
     const bot = { api } as unknown as Bot<BotContext>;
     const candidate = (anchor = 1, text = 'Взять учебный макет'): TelegramReminderCandidate => ({ anchorMessageId: anchor, text,
         remindAt: new Date(now + 86400_000).toISOString(), timing: 'suggested', ownerRelevance: 'agreement', confidence: .97,
@@ -233,9 +237,13 @@ test('standalone and combined delivery rebuild source roles and use only the opi
 
     assert.equal(reserve.mock.callCount(), 2);
     assert.equal(f.messages.length, 2);
-    for (const card of f.messages) {
-        assert.match(card.body.html, /А подходит ли утро\?<cite>Ты написал\(а\)/);
-        assert.match(card.body.html, /Я предпочитаю вечер\. Уточни, пожалуйста, срок передачи\.<cite>Собеседник написал\(а\)/);
+    const [standalone, combined] = f.messages;
+    assert.equal(standalone.extra.parse_mode, 'HTML');
+    assert.match(standalone.body.html, /А подходит ли утро\? — <i>Ты написал\(а\)/);
+    assert.match(standalone.body.html, /Я предпочитаю вечер\. Уточни, пожалуйста, срок передачи\. — <i>Собеседник написал\(а\)/);
+    assert.match(combined.body.html, /А подходит ли утро\?<cite>Ты написал\(а\)/);
+    assert.match(combined.body.html, /Я предпочитаю вечер\. Уточни, пожалуйста, срок передачи\.<cite>Собеседник написал\(а\)/);
+    for (const card of [standalone, combined]) {
         assert.ok(card.body.html.includes(opinion.view));
         assert.doesNotMatch(card.body.html, /Ты выбрал/);
     }

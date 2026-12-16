@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { TestContext } from "node:test";
+import type { KiraResidence } from "../utils/kiraResidence";
 
 process.env.USER_TIMEZONE = "Europe/Moscow";
 process.env.KIRA_INNER_DEVELOPMENT_INTERVAL_MS = "10800000";
@@ -29,9 +30,10 @@ async function setup(t: TestContext) {
     delete process.env.KIRA_SELF_MEMORY_PATH;
     await rm(dir, { recursive: true, force: true });
   });
-  t.mock.method(require("../services/kiraResidenceService"), "getKiraResidence", async () => ({ city: "Тверь" }));
+  const residence = t.mock.method(require("../services/kiraResidenceService"), "getKiraResidence",
+    async (): Promise<KiraResidence> => ({ city: "Тверь", source: "default" }));
   const web = t.mock.method(require("../agents/webSearchAgent"), "performWebSearch", async () => assert.fail("Unexpected web search"));
-  return { dir, file, web, ...openMemory(), ...openScheduler() };
+  return { dir, file, residence, web, ...openMemory(), ...openScheduler() };
 }
 
 function mockModel(t: TestContext, respond: (prompt: string) => unknown | Promise<unknown>) {
@@ -89,6 +91,8 @@ test("the scene stays fresh at local midnight and its next chapter uses the new 
 
 test("simultaneous personal requests share one write while other memory writes can proceed", { timeout: 5000 }, async (t) => {
   const { addKiraSelfEvent, getRecentKiraSelfEvents, getCurrentCharacterScene } = await setup(t);
+  const laterStart = new Date(start.getTime() + 1_000);
+  t.mock.timers.enable({ apis: ["Date"], now: laterStart });
   let markStarted!: () => void;
   const started = new Promise<void>((resolve) => { markStarted = resolve; });
   let resolveModel!: (value: unknown) => void;
@@ -97,7 +101,7 @@ test("simultaneous personal requests share one write while other memory writes c
     markStarted();
     return response;
   });
-  const dialogue = getCurrentCharacterScene(start, true);
+  const dialogue = getCurrentCharacterScene(laterStart, true);
   const selfie = getCurrentCharacterScene(start, true);
   await started;
   try {
@@ -107,8 +111,32 @@ test("simultaneous personal requests share one write while other memory writes c
     resolveModel({ characterScene: firstScene });
   }
   assert.deepEqual(await Promise.all([dialogue, selfie]), [firstScene, firstScene]);
+  assert.equal(await getCurrentCharacterScene(start, true), firstScene);
   assert.equal(model.mock.callCount(), 1);
   assert.equal((await getRecentKiraSelfEvents()).length, 2);
+});
+
+test("a move invalidates a still-fresh chapter and anchors the next one in the new city", async (t) => {
+  const { getCurrentCharacterScene, getRecentKiraSelfEvents, residence } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const relocatedScene = "Распаковываю коробки в новой квартире в Пскове. Примеряю, куда поставить лампу.";
+  const prompts: string[] = [];
+  mockModel(t, prompt => {
+    prompts.push(prompt);
+    return { characterScene: prompts.length === 1 ? firstScene : relocatedScene };
+  });
+  assert.equal(await getCurrentCharacterScene(start, true), firstScene);
+  const movedAt = new Date(start.getTime() + 2_000);
+  t.mock.timers.setTime(movedAt.getTime());
+  residence.mock.mockImplementation(async () => ({ city: "Псков", previousCity: "Тверь", movedAt: movedAt.toISOString(), source: "admin" }));
+  assert.equal(await getCurrentCharacterScene(movedAt, false), undefined);
+  assert.equal(await getCurrentCharacterScene(start, true), relocatedScene);
+  assert.equal(await getCurrentCharacterScene(movedAt, false), relocatedScene);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /Текущее место жизни: Псков/u);
+  assert.deepEqual((await getRecentKiraSelfEvents(2, true)).map(event => [event.date, event.characterScene]), [
+    [movedAt.toISOString(), relocatedScene], [start.toISOString(), firstScene],
+  ]);
 });
 
 test("failed persistence leaves no visible scene and a new request can retry", async (t) => {
@@ -169,7 +197,7 @@ test("the inner background cycle shares its scene with a concurrent personal req
   });
   timers.get(60_000)!();
   await started;
-  const dialogue = getCurrentCharacterScene(start, true);
+  const dialogue = getCurrentCharacterScene(new Date(start.getTime() - 1_000), true);
   resolveModel({ characterScene: firstScene });
 
   assert.equal(await dialogue, firstScene);
@@ -200,9 +228,9 @@ test("the private conversation and a later selfie use one persisted chapter", as
   });
   const { conversationAgent } = require("../agents/conversationAgent");
   const { imageGenerationAgent } = require("../agents/imageGenerationAgent");
-  const reply = await conversationAgent(ctx, "Чем ты сейчас занята?", false, "", [], undefined, { domain: "personal", context: "", allowSideEffects: false });
+  const reply = await conversationAgent(ctx, "Чем ты сегодня занята и какие у тебя планы на вечер?", false, "", [], { intent: 'РАЗГОВОР', confidenceLevel: 'ВЫСОКИЙ', details: { characterMoment: 'talk' } }, { domain: "personal", context: "", allowSideEffects: false });
   assert.equal(reply.responseText, "Перебираю открытки на кухне.");
-  const selfie = await imageGenerationAgent("Пришли селфи", false, "", [], "", ctx);
+  const selfie = await imageGenerationAgent("Пришли селфи", false, "", [], "", ctx, "selfie");
   assert.equal(selfie.responseText, "Смотри, какую открытку нашла!");
   assert.equal(prompts.length, 3);
   assert.ok(prompts[1].includes(firstScene));

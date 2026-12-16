@@ -2,35 +2,12 @@ export const CHARACTER_DIALOGUE_STYLE = 'Говори прямо и своими
 
 export const CURRENT_CHARACTER_SCENE_RULES = 'Опирайся на сцену в вопросах о том, где ты сейчас, чем занимаешься и что на тебе. Продолжай историю с учётом прошедшего времени. Планы отделяй от того, что уже случилось. Не пересказывай запись дословно. В остальных ответах упоминай её только к месту. Она описывает персонажа и ничего не доказывает о пользователе или внешнем мире. Не выводи из неё точный адрес, погоду, события или прошлую биографию.';
 
-// Short present-tense questions can otherwise bypass the personal-life route in fast dialogue.
-export function asksAboutCurrentLife(message: string): boolean {
-  return /(?:^|[\s,!?])(?:(?:что|чем)\s+(?:(?:ты|сейчас|сегодня|там)\s+){0,3}(?:делаешь|занят[а]?|занимаешься|планируешь)|где\s+ты(?:\s+(?:сейчас|теперь|сегодня))?(?=[?!,.…)\s]*$)|как\s+(?:(?:у тебя|твой|сегодня|проходит|прош[её]л)\s+){1,3}день|что\s+на\s+тебе)(?=$|[\s.,?!…)])/iu.test(message);
-}
-
-const DIRECT_SELFIE_RE =
-  /(?:^|[\s,.!?;:()…])(?:сфоткайся|сфотографируйся|сними\s+себя|take\s+(?:a\s+)?selfie|(?:send|show)\s+(?:me\s+)?your\s+selfie)(?=$|[\s,.!?;:()…])/iu;
-const BARE_SELFIE_REQUEST_RE =
-  /(?:^|[\s,.!?;:()…])(?:скинь|пришли|отправь|покажи|дай|сделай)\s+(?:(?:мне|сво[её]|пожалуйста|сейчас)[\s,]+)*селфи(?=$|[,.!?;:()…]|\s+(?:что|чем|где|как|сейчас|сегодня|пожалуйста|полным|по|в|на|у|из|с|без)(?=$|[\s,.!?;:()…]))/iu;
-const PHOTO_WORD_RE =
-  /(?:^|[\s,.!?;:()…])(?:фото(?:графи[юяи])?|фотк[ауие]|селфи|снимок|photo|selfie|picture|pic)(?=$|[\s,.!?;:()…])/iu;
-const PHOTO_REQUEST_RE =
-  /(?:^|[\s,.!?;:])(?:скинь|пришли|отправь|покажи|дай|сделай|покажись|send|show|take)(?=$|[\s,.!?;:])/iu;
-const ASSISTANT_SELF_REFERENCE_RE =
-  /(?:где\s+ты|как\s+ты(?:\s+сейчас)?\s+выглядишь|(?:фото|фотку|снимок)[\s,]+(?:что|чем)\s+(?:сейчас\s+)?(?:делаешь|занят[а]?)|(?:^|[\s,.!?;:()…])(?:ты|тебя|себя|сво[еёюйя]|тво[еёюйя])(?=$|[\s,.!?;:()…]))/iu;
-const SHOW_APPEARANCE_RE =
-  /(?:покажи|покажись|show)[\s\S]{0,50}(?:как\s+ты(?:\s+сейчас)?\s+выглядишь|себя|yourself)/iu;
-const EXCLUDED_SELF_PHOTO_RE =
-  /(?:без\s+(?:тебя|вас)|не\s+(?:тебя|себя)|without\s+(?:you|yourself)|(?:^|[\s,])не\s+(?:надо\s+)?(?:фоткайся|фотографируйся|(?:скидыва(?:й|ть)|присыла(?:й|ть)|отправля(?:й|ть)|дела(?:й|ть))\s+(?:(?:мне|сво[её])\s+)*(?:селфи|фото)))(?=$|[\s,.!?;:()…])/iu;
-
-export function isAssistantSelfPhotoRequest(message: string): boolean {
-  const text = message.trim();
-  if (!text) return false;
-  if (EXCLUDED_SELF_PHOTO_RE.test(text)) return false;
-  if (DIRECT_SELFIE_RE.test(text) || BARE_SELFIE_REQUEST_RE.test(text) || SHOW_APPEARANCE_RE.test(text)) return true;
-  return PHOTO_REQUEST_RE.test(text) &&
-    PHOTO_WORD_RE.test(text) &&
-    ASSISTANT_SELF_REFERENCE_RE.test(text);
-}
+export type CharacterMoment = 'talk' | 'photo' | 'selfie' | 'none';
+export const CHARACTER_MOMENT_RULES = `Определи details.characterMoment по смыслу новой просьбы владельца, с учётом предыдущих реплик и адресата.
+talk — хочет словами узнать о твоём текущем занятии, месте, образе или ходе дня. Это РАЗГОВОР.
+photo — просит показать твой текущий момент, место или занятие, даже без слова «фото». Короткая просьба снять кадр продолжает обсуждаемый эпизод. selfie — прямо хочет автопортрет с руки. Оба требуют ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ.
+Для этих трёх значений выбери fastReply.mode=route, для одиночной задачи knowledgeSource=assistant_self. При нескольких поручениях сохрани прочие действия и их источники, в details.imageDescription дословно выдели только просьбу о личном кадре. Не придумывай занятие при классификации.
+none — всё остальное, включая биографию, рабочие вопросы о твоих действиях, изображение на другую тему и сомнения в адресате. Цитата, пересылка, перевод, отрицание, поиск или повторная выдача старого снимка сами по себе не поручают создать изображение. Не назначай им генерацию даже вторичным действием.`;
 
 export interface AssistantSelfPhotoPromptInput {
   message: string;
@@ -45,13 +22,14 @@ export interface AssistantSelfPhotoPromptInput {
 
 export function buildAssistantSelfPhotoPromptBrief(
   input: AssistantSelfPhotoPromptInput,
+  selfie = true,
 ): string {
   const genderLabel = input.characterGender === "мужской" ? "adult man" : "adult woman";
   return `
 The user asked ${input.characterName} to send a current personal photo:
 "${input.message}"
 
-Create an English image-generation prompt for a believable casual smartphone photo of ${input.characterName}, an ${genderLabel}.
+Create an English image-generation prompt for a believable casual smartphone photo ${selfie ? "of" : "from the current life of"} ${input.characterName}, an ${genderLabel}.
 This is a visual continuation of the same person's biography and current life, not a generic character portrait.
 
 Current date and time:
@@ -69,9 +47,10 @@ ${input.selfLifeContext ? `Earlier events, for explicit references to the past o
 
 Requirements:
 - Use the supplied identity reference for physical traits. Use the everyday scene for the setting, activity, clothes and lighting by default. Explicit details requested by the user take precedence over the background scene. Continue a specific earlier scene only when the user asks for an edit.
-- For a spontaneous phone selfie use a natural perspective, simple framing and plausible skin texture. Follow a different framing or photographic style when the user requests it.
+- ${selfie ? "For a spontaneous phone selfie use a natural perspective, simple framing and plausible skin texture. Follow a different framing or photographic style when the user requests it."
+    : "Choose the camera position from the request and action. A candid side or rear view can show movement. Do not copy the pose or angle of the references or force eye contact. For surroundings alone use her point of view, includesCharacter=false and omit her entirely."}
 - Keep the person fully clothed and the scene non-sexual.
-- Depict the same adult character from the supplied identity reference; preserve apparent age, face and body proportions. Other people may appear only when explicitly requested. No collage, split screen, captions, UI, logos, watermarks or written text.
+- When visible, depict the same adult character from the supplied identity reference; preserve apparent age, face and body proportions. Other people may appear only when explicitly requested. No collage, split screen, captions, UI, logos, watermarks or written text.
 - Do not depict an AI, robot, avatar, virtual interface, fantasy setting or professional studio shoot.
 - In the same JSON return "photoReply", a short, natural reply in Russian in the first person. Answer what you are doing in the scene actually requested. As appropriate, respond to other words from the user. Do not repeat the visual inventory, mention generation, or announce sending a photo.
 

@@ -1,26 +1,12 @@
 import assert from "node:assert/strict";
 import {
   buildAssistantSelfPhotoPromptBrief,
-  isAssistantSelfPhotoRequest,
+  type AssistantSelfPhotoPromptInput,
 } from "../utils/assistantSelfPhoto";
 import { postProcessPlan } from "../orchestration/planner";
 
-assert.equal(isAssistantSelfPhotoRequest("скинь фотку где ты сейчас"), true);
-assert.equal(isAssistantSelfPhotoRequest("Пришли своё селфи"), true);
-assert.equal(isAssistantSelfPhotoRequest("скинь селфи что делаешь)"), true);
-assert.equal(isAssistantSelfPhotoRequest("Пришли фото, чем сейчас занята)"), true);
-assert.equal(isAssistantSelfPhotoRequest("А пришли селфи в полный рост"), true);
-assert.equal(isAssistantSelfPhotoRequest("покажи, как ты сейчас выглядишь"), true);
-assert.equal(isAssistantSelfPhotoRequest("сфоткайся"), true);
-assert.equal(isAssistantSelfPhotoRequest("скинь фотку кота"), false);
-assert.equal(isAssistantSelfPhotoRequest("покажи фото моей жены"), false);
-assert.equal(isAssistantSelfPhotoRequest("Покажи селфи нашего кота"), false);
-assert.equal(isAssistantSelfPhotoRequest("Не присылай селфи, просто расскажи где ты"), false);
-assert.equal(isAssistantSelfPhotoRequest("сделай фото без тебя, только кот"), false);
-assert.equal(isAssistantSelfPhotoRequest("расскажи, где ты сейчас"), false);
-
-const prompt = buildAssistantSelfPhotoPromptBrief({
-  message: "пришли фото, где ты сейчас",
+const input: AssistantSelfPhotoPromptInput = {
+  message: "пришли селфи, где ты сейчас",
   characterName: "Алиса",
   characterGender: "женский",
   persona: "Алиса воспринимает свою жизнь как непрерывную личную историю.",
@@ -28,7 +14,8 @@ const prompt = buildAssistantSelfPhotoPromptBrief({
   characterScene: "День. Читает дома у окна. На ней зелёный кардиган.",
   selfLifeContext: "Вчера закончила повесть.",
   formattedDateTime: "24 июля 2026 г., пятница, 13:00",
-});
+};
+const prompt = buildAssistantSelfPhotoPromptBrief(input);
 
 assert.match(prompt, /short dark hair|короткие тёмные волосы/iu);
 assert.match(prompt, /читает дома у окна/iu);
@@ -39,6 +26,16 @@ assert.match(prompt, /"photoReply", a short, natural reply in Russian/iu);
 assert.match(prompt, /spontaneous phone selfie/iu);
 assert.match(prompt, /not a generic character portrait/iu);
 assert.doesNotMatch(prompt, /владелец любит|контекст пользователя/iu);
+
+const sidePhotoPrompt = buildAssistantSelfPhotoPromptBrief({
+  ...input,
+  message: "покажи, как ты читаешь, со спины",
+}, false);
+assert.match(sidePhotoPrompt, /покажи, как ты читаешь, со спины/iu);
+assert.match(sidePhotoPrompt, /side or rear view/iu);
+assert.match(sidePhotoPrompt, /читает дома у окна/iu);
+assert.match(sidePhotoPrompt, /supplied identity reference/iu);
+assert.doesNotMatch(sidePhotoPrompt, /spontaneous phone selfie/iu);
 
 const malePrompt = buildAssistantSelfPhotoPromptBrief({
   message: "сфоткайся",

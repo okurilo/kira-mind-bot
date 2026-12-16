@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeReminderReview, reflectionPrescreenMessages, type ReminderSourceMessage } from '../ai/telegramReminderReview';
-import { telegramReminderCases, telegramReminderEvalCharacter, telegramReminderEvalNow as now } from './fixtures/telegramReminderCases';
+import { normalizeReminderReview, reflectionPrescreenMessages, reviewSecretaryView, type ReminderSourceMessage } from '../ai/telegramReminderReview';
+import * as completion from '../ai/chatCompletion';
+import { secretaryViewCases, telegramReminderCases, telegramReminderEvalCharacter, telegramReminderEvalNow as now } from './fixtures/telegramReminderCases';
 
 const messages = telegramReminderCases.find(item => item.id === 'secretary-undated')!.messages;
 const evidence = messages.map(message => ({ messageId: message.messageId!, quote: message.text }));
@@ -149,4 +150,51 @@ test('disabled features do not request suggestions or opinions in the model prom
 test('only known advice categories can scope a feedback preference', () => {
     assert.equal(review({ kind: 'obstacle' }).opinion?.kind, 'obstacle');
     assert.equal(review({ kind: 'mute-all' }).opinion, undefined);
+});
+
+test('Synthetic semantic cases exercise opinions that pass structural normalization', () => {
+    for (const { id, view } of secretaryViewCases) assert.ok(review({ view }).opinion, id);
+});
+
+test('Semantic review accepts only a complete explicit approval', async t => {
+    const candidate = review().opinion!;
+    const call = t.mock.method(completion, 'createChatCompletionForTask', async () => ({ choices: [] }) as any);
+    for (const [content, finish, expected] of [
+        ['{"approved":true}', 'stop', true], ['{"approved":false}', 'stop', false],
+        ['{ "approved" : true }', 'stop', true], ['{"approved":false,"approved":true}', 'stop', false],
+        ['{"approved":"true"}', 'stop', false], ['{"approved":true,"uncertain":true}', 'stop', false],
+        ['{"approved":true}', 'length', false], ['```json\n{"approved":true}\n```', 'stop', false],
+        ['{"approved":', 'stop', false],
+    ] as const) {
+        call.mock.mockImplementationOnce(async () => ({ choices: [{ finish_reason: finish, message: { content } }] }) as any);
+        assert.equal(await reviewSecretaryView(candidate), expected);
+    }
+    assert.equal(await reviewSecretaryView(candidate), false);
+    let controller = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', () => controller.signal);
+    call.mock.mockImplementationOnce(async () => {
+        controller.abort();
+        return { choices: [{ finish_reason: 'stop', message: { content: '{"approved":true}' } }] } as any;
+    });
+    assert.equal(await reviewSecretaryView(candidate), false, 'A late approval cannot outlive its deadline');
+    controller = new AbortController();
+    call.mock.mockImplementationOnce(async () => {
+        controller.abort();
+        return new Promise(() => {});
+    });
+    assert.equal(await reviewSecretaryView(candidate), false, 'The deadline does not depend on the provider settling');
+});
+
+test('the reviewer also sees an intervening cancellation omitted from selected evidence', async t => {
+    const candidate = review().opinion!;
+    const cancellation = { ...messages[0], messageId: 2, text: 'Уже отменили заказ, подтверждать не нужно.' };
+    let seen: unknown;
+    t.mock.method(completion, 'createChatCompletionForTask', async (_task: string, params: any) => {
+        seen = JSON.parse(params.messages[1].content).intervening;
+        return { choices: [{ finish_reason: 'stop', message: { content: '{"approved":false}' } }] } as any;
+    });
+    const updated = { ...candidate, anchorMessageId: 3, participation: { ...candidate.participation, messageId: 3 },
+        evidence: [candidate.evidence[0], { ...candidate.evidence[1], messageId: 3 }] };
+    assert.equal(await reviewSecretaryView(updated, [messages[0], cancellation, { ...messages[1], messageId: 3 }]), false);
+    assert.deepEqual(seen, [{ role: 'counterpart', text: cancellation.text }]);
 });

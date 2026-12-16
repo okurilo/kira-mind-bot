@@ -22,11 +22,13 @@ export async function getImageSettings(): Promise<ImageSettings> {
 export class CharacterReferenceRequiredError extends Error {}
 export type ReferenceFraming = ReferenceSlot | 'both';
 
-export async function generateOpenAiImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming = 'both'): Promise<string> {
-    return withAccountImageOperation(`image:${randomUUID()}`, () => generateImage(prompt, includesCharacter, framing));
+export async function generateOpenAiImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming = 'both', signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
+    return withAccountImageOperation(`image:${randomUUID()}`, () => generateImage(prompt, includesCharacter, framing, signal));
 }
-async function generateImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming): Promise<string> {
+async function generateImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming, signal?: AbortSignal): Promise<string> {
     const settings = await getImageSettings();
+    signal?.throwIfAborted();
     let reference: CharacterReference | null = null;
     let fullBody: CharacterReference | null = null;
     if (includesCharacter) {
@@ -34,19 +36,39 @@ async function generateImage(prompt: string, includesCharacter: boolean, framing
         if (framing !== 'waist' || !reference) fullBody = await readReference(RUNTIME_DATA_DIR, null, 'full');
         if (framing === 'full' && !fullBody) reference = await readReference(RUNTIME_DATA_DIR);
         if (!reference && !fullBody) reference = await readReference(RUNTIME_DATA_DIR, defaultReferenceForName(config.characterName));
-        if (!reference && !fullBody) throw new CharacterReferenceRequiredError('Добавьте эталон внешности в админке: «Личность → Внешность → Образ персонажа».');
     }
-    const image = await requestImage({ settings, prompt, reference, fullBody, fetchImpl: accountPolicyFetch('openai') });
+    signal?.throwIfAborted();
+    if (includesCharacter && !reference && !fullBody) throw new CharacterReferenceRequiredError('Добавьте эталон внешности в админке: «Личность → Внешность → Образ персонажа».');
+    const fetchImpl = accountPolicyFetch<typeof fetch>('openai');
+    const image = await requestImage({ settings, prompt, reference, fullBody,
+        fetchImpl: signal ? (input, init) => fetchImpl(input, {
+            ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+        }) : fetchImpl,
+    }).catch(error => {
+        signal?.throwIfAborted();
+        throw error;
+    });
+    signal?.throwIfAborted();
     const directory = path.join(RUNTIME_DATA_DIR, 'image-generation', 'generated');
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-    const filename = path.join(directory, `${randomUUID()}.${image.mime === 'image/jpeg' ? 'jpg' : image.mime === 'image/png' ? 'png' : 'webp'}`);
-    await fs.writeFile(filename, image.data, { mode: 0o600, flag: 'wx' });
     // Generated photos are transient. The canonical reference is kept separately.
     for (const name of await fs.readdir(directory)) {
+        signal?.throwIfAborted();
         if (!/^[a-f0-9-]{36}\.(jpg|png|webp)$/.test(name)) continue;
         const file = path.join(directory, name);
         const stat = await fs.stat(file).catch(() => undefined);
         if (stat && Date.now() - stat.mtimeMs > 24 * 60 * 60_000) await fs.unlink(file).catch(() => {});
+    }
+    signal?.throwIfAborted();
+    const filename = path.join(directory, `${randomUUID()}.${image.mime === 'image/jpeg' ? 'jpg' : image.mime === 'image/png' ? 'png' : 'webp'}`);
+    const file = await fs.open(filename, 'wx', 0o600);
+    try {
+        await file.writeFile(image.data, { signal }).finally(() => file.close());
+        signal?.throwIfAborted();
+    } catch (error) {
+        await fs.unlink(filename).catch(() => {});
+        signal?.throwIfAborted();
+        throw error;
     }
     return filename;
 }

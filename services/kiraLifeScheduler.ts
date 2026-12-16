@@ -69,8 +69,11 @@ let sceneUpdate: { purpose: LifeEventPurpose; pending: Promise<GeneratedKiraLife
 async function readCurrentCharacterScene(now: Date): Promise<string | undefined> {
   const [event] = await getRecentKiraSelfEvents(1, true);
   if (!event) return undefined;
-  const age = now.getTime() - Date.parse(event.date);
-  return age >= 0 && age < config.kiraLifeInnerDevelopmentIntervalMs ? event.characterScene : undefined;
+  const sceneAt = Date.parse(event.date);
+  // Another turn can publish a scene after this turn captured its start time.
+  if (sceneAt > Math.max(now.getTime(), Date.now()) || now.getTime() - sceneAt >= config.kiraLifeInnerDevelopmentIntervalMs) return undefined;
+  const { movedAt } = await getKiraResidence();
+  return movedAt && sceneAt < Date.parse(movedAt) ? undefined : event.characterScene;
 }
 
 function advanceCharacterScene(now: Date, purpose: LifeEventPurpose) {
@@ -174,6 +177,8 @@ async function maybeGenerateLifeEvent(
   const [recentEvents, recentScenes, memoryState, currentResidence] = await Promise.all([
     getRecentKiraSelfEvents(10), getRecentKiraSelfEvents(4, true), getKiraSelfMemoryState(), getKiraResidence(),
   ]);
+  const movedAt = Date.parse(currentResidence.movedAt ?? "");
+  if (movedAt > now.getTime()) now = new Date(movedAt);
   const dayCtx = getZonedDayContext(now, USER_TIMEZONE);
   const personalitySnapshot = formatKiraPersonalitySnapshot(memoryState);
   const purposeHint = purpose === "conversation"

@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { createChatCompletionForTask } from '../ai/chatCompletion';
-import { reflectionPrescreenMessages, normalizeReminderReview } from '../ai/telegramReminderReview';
+import { reflectionPrescreenMessages, normalizeReminderReview, reviewSecretaryView } from '../ai/telegramReminderReview';
 import { parseLLMJson } from '../utils';
-import { telegramReminderCases, telegramReminderEvalCharacter, telegramReminderEvalNow } from '../tests/fixtures/telegramReminderCases';
+import { secretaryViewCases, telegramReminderCases, telegramReminderEvalCharacter, telegramReminderEvalNow } from '../tests/fixtures/telegramReminderCases';
 
 /** Synthetic data only. No Telegram, runtime initialization, history or memory writes. */
 async function main() {
-    const cases = process.argv[2] ? telegramReminderCases.filter(item => item.id === process.argv[2]) : telegramReminderCases;
-    assert.ok(cases.length, 'Unknown synthetic case');
+    const selected = process.argv[2];
+    const cases = selected ? telegramReminderCases.filter(item => item.id === selected) : telegramReminderCases;
+    const views = selected ? secretaryViewCases.filter(item => item.id === selected) : secretaryViewCases;
+    if (views.length && !views.some(item => item.approved)) views.unshift(secretaryViewCases[0]);
+    const total = cases.length + views.length;
+    assert.ok(total, 'Unknown synthetic case');
     let passed = 0;
     for (const item of cases) {
         const context = item.context ?? [];
@@ -35,6 +39,7 @@ async function main() {
                 for (const id of item.opinion.evidenceIds ?? []) {
                     assert.ok(opinion.evidence.some(evidence => evidence.messageId === id), `Missing evidence from message ${id}`);
                 }
+                assert.equal(await reviewSecretaryView(opinion, [...context, ...item.messages]), true, 'A grounded opinion must survive independent semantic review');
             }
             if (item.text) assert.match(review.candidates[0].text, item.text);
             if (item.day) assert.equal(review.candidates[0].remindAt.slice(0, 10), item.day);
@@ -48,7 +53,19 @@ async function main() {
             console.error(`FAIL ${item.id}: ${reason} ${JSON.stringify({ review, raw: parsed })}`);
         }
     }
-    console.log(`Synthetic Telegram reminder semantic evaluation: ${passed}/${cases.length}`);
-    if (passed !== cases.length) process.exitCode = 1;
+    const source = telegramReminderCases.find(item => item.id === 'secretary-undated')!.messages;
+    const evidence = source.map(message => ({ messageId: message.messageId!, quote: message.text }));
+    for (const { id, view, approved } of views) {
+        const { opinion } = normalizeReminderReview({ opinion: { kind: 'commitment', anchorMessageId: 2, confidence: .96,
+            evidence, participation: { ...evidence[1], type: 'owner_commitment' }, view, nextStep: 'set_reminder' } },
+        source, new Set([1, 2]), telegramReminderEvalNow.getTime());
+        if (!opinion || await reviewSecretaryView(opinion) !== approved) {
+            console.error(`FAIL ${id}: expected structurally valid view and semantic approved=${approved}`);
+            continue;
+        }
+        passed++; console.log(`PASS ${id}`);
+    }
+    console.log(`Synthetic Telegram reminder semantic evaluation: ${passed}/${total}`);
+    if (passed !== total) process.exitCode = 1;
 }
 main().catch(() => { console.error('Synthetic semantic evaluation failed: provider unavailable'); process.exitCode = 1; });

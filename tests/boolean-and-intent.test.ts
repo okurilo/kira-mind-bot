@@ -171,6 +171,11 @@ describe("today importance intent", () => {
         assert.equal(isTodayImportanceRequest('Что важного у меня сегодня?', { intent: 'РАЗГОВОР' }), true);
     });
 
+    test('agenda fallback respects the subject of classified plans for today', () => {
+        assert.equal(isTodayImportanceRequest('Какие у тебя планы на сегодня?', { intent: 'РАЗГОВОР', details: { characterMoment: 'talk' } }), false);
+        assert.equal(isTodayImportanceRequest('Какие у меня планы на сегодня?', { intent: 'РАЗГОВОР', details: { characterMoment: 'none' } }), true);
+    });
+
     test("uses word boundaries for today markers", () => {
         assert.equal(isTodayImportanceRequest("сегодняшние важные дела"), true);
         assert.equal(isTodayImportanceRequest("несегодняшние важные дела"), false);

@@ -36,7 +36,7 @@ export function processingOutput(result: ProcessingResult, awaitingInput = false
     const waiting = Boolean(result.keyboard || result.messageDraft || awaitingInput);
     const status = result.operationStatus ?? (result.imageGenerated === false ? 'failed' : waiting ? 'needs_input' : 'ok');
     result.operationStatus = status;
-    return { status, summary: result.responseText || 'Операция завершена.', result, question: result.clarificationQuestion };
+    return { status, summary: result.responseText || (status === 'ok' ? 'Операция завершена.' : ''), result, question: result.clarificationQuestion };
 }
 
 function readTool(name: string, skill: string, description: string, schema: ToolDefinition['inputSchema'], execute: ToolDefinition['execute'], ownerOnly = true): ToolDefinition {
@@ -221,8 +221,17 @@ export function domainTools(): ToolDefinition[] {
         {
             name: 'images.generate', skill: 'image-creation', effect: 'state', ownerOnly: false,
             description: 'Сгенерировать изображение. Использует существующие настройки и обязательный референс персонажа.',
-            inputSchema: objectSchema({ prompt: textSchema('Описание изображения') }),
-            async execute(args, context) { return processingOutput(await imageGenerationAgent(String(args.prompt), context.isForwarded, context.forwardFrom, context.messageHistory, context.memoryContext, context.recurringTaskRun ? undefined : context.ctx)); },
+            inputSchema: objectSchema({ prompt: textSchema('Описание одного изображения. Для личного фото передай дословно соответствующую просьбу владельца.') }),
+            async execute(args, context) {
+                const { characterMoment, imageDescription } = context.classification.details;
+                const prompt = String(args.prompt).trim();
+                const moment = prompt === context.message.trim() ||
+                    (prompt === imageDescription?.trim() && context.message.includes(prompt)) ? characterMoment : undefined;
+                return processingOutput(await imageGenerationAgent(
+                    prompt,
+                    context.isForwarded, context.forwardFrom, context.messageHistory, context.memoryContext,
+                    context.recurringTaskRun ? undefined : context.ctx, moment, context.signal, context.replyContext));
+            },
         },
         {
             name: 'health.request', skill: 'health-diary', effect: 'state', ownerOnly: true,

@@ -67,6 +67,14 @@ test('character images upload the actual reference bytes to edits and keep face,
   assert.equal(buildImageRequest({ ...settings, model: 'gpt-image-2' }, 'scene', reference).input_fidelity, undefined);
 });
 
+test('the gateway keeps trusted quota errors available without exposing request data', async () => {
+  const { ApiError } = await import('../api/contracts');
+  const { accountPolicyError } = await import('../ai/accountPolicy');
+  const denial = new ApiError(429, 'operation_limit_exceeded', 'synthetic private data');
+  await assert.rejects(requestImage({ settings, prompt: 'scene', env, fetchImpl: async () => { throw denial; } }),
+    (error: Error) => accountPolicyError(error) === denial && !error.message.includes('private'));
+});
+
 test('failed image requests do not retry, change provider, download URLs or expose response bodies', async () => {
   let calls = 0;
   const fetchImpl = (async () => { calls++; return new Response('synthetic-private-body', { status: 403 }); }) as typeof fetch;
@@ -183,6 +191,66 @@ test('runtime requires a reference for character scenes and transports generated
   assert.equal(JSON.parse(requests[5].body as string).prompt, 'Forest');
   assert.equal(requests.length, 6);
   assert.equal(generatedImageInput({ generatedImageUrl: 'https://maps.invalid/static' }), 'https://maps.invalid/static');
+
+  const generated = path.dirname(filename);
+  const originalFiles = (await fs.readdir(generated)).sort();
+  const reply = () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
+  const reason = new Error('Image generation cancelled');
+  await t.test('pre-aborted generation does not reach the image gateway', async () => {
+    await assert.rejects(service.generateOpenAiImage('Forest', false, undefined, AbortSignal.abort(reason)), reason);
+    assert.equal(requests.length, 6);
+  });
+  await t.test('the gateway request stops on cancellation and retains its own timeout', async t => {
+    const deadline = new AbortController();
+    const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+    let requestStarted: () => void;
+    let started: Promise<void>;
+    const gateway = t.mock.method(globalThis, 'fetch', (_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+      assert.ok(init.signal);
+      const requestSignal = init.signal;
+      requestSignal.addEventListener('abort', () => reject(requestSignal.reason), { once: true });
+      requestStarted();
+    }));
+    const cancelled = new AbortController();
+    started = new Promise(resolve => { requestStarted = resolve; });
+    const pending = service.generateOpenAiImage('Forest', false, undefined, cancelled.signal);
+    await Promise.race([started, pending]);
+    cancelled.abort(reason);
+    await assert.rejects(pending, reason);
+    assert.equal(gateway.mock.callCount(), 1);
+    assert.equal(deadline.signal.aborted, false);
+
+    const active = new AbortController();
+    started = new Promise(resolve => { requestStarted = resolve; });
+    const timingOut = service.generateOpenAiImage('Forest', false, undefined, active.signal);
+    await Promise.race([started, timingOut]);
+    deadline.abort(new DOMException('Image gateway timeout', 'TimeoutError'));
+    await assert.rejects(timingOut, /Нет ответа от OpenAI Image/);
+    assert.equal(gateway.mock.callCount(), 2);
+    assert.equal(timeout.mock.calls[1].arguments[0], 240_000);
+    assert.equal(active.signal.aborted, false);
+  });
+  await t.test('a response arriving after cancellation is not saved', async t => {
+    const controller = new AbortController();
+    t.mock.method(globalThis, 'fetch', async () => {
+      controller.abort(reason);
+      return reply();
+    });
+    await assert.rejects(service.generateOpenAiImage('Forest', false, undefined, controller.signal), reason);
+    assert.deepEqual((await fs.readdir(generated)).sort(), originalFiles);
+  });
+  await t.test('cancellation while opening the output removes the generated file', async t => {
+    const controller = new AbortController();
+    t.mock.method(globalThis, 'fetch', async () => reply());
+    const open = fs.open;
+    t.mock.method(fs, 'open', async (file: string, flags: string, mode: number) => {
+      const handle = await open(file, flags, mode);
+      controller.abort(reason);
+      return handle;
+    });
+    await assert.rejects(service.generateOpenAiImage('Forest', false, undefined, controller.signal), reason);
+    assert.deepEqual((await fs.readdir(generated)).sort(), originalFiles);
+  });
 });
 
 test('admin can manage two private photos independently and never mixes a custom body with the default face', async t => {

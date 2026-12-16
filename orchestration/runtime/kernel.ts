@@ -288,7 +288,7 @@ async function answerTelegramOverviewFollowup(
 async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: RuntimeDependencies): Promise<ProcessingResult> {
     await continueAnalyticsTask(input.ctx, dependencies.continuation?.analyticsTaskId);
     await observeClassification(input.ctx, input.classification);
-    const respond = dependencies.respond ?? (async (value, memoryContext, synthesisMode) => conversationAgent(value.ctx, value.message, value.isForwarded, value.forwardFrom, value.messageHistory, value.classification, { domain: 'personal', context: memoryContext, recall: value.memoryRecall, allowSideEffects: false, allowSelfEvolution: !synthesisMode && !value.readOnly, synthesisMode }));
+    const respond = dependencies.respond ?? (async (value, memoryContext, synthesisMode) => conversationAgent(value.ctx, value.message, value.isForwarded, value.forwardFrom, value.messageHistory, value.classification, { domain: 'personal', context: memoryContext, recall: value.memoryRecall, allowSideEffects: false, allowSelfEvolution: !synthesisMode && !value.readOnly && !value.recurringTaskRun, synthesisMode }));
     const classification = input.classification;
     if (!dependencies.continuation && !input.readOnly && !input.recurringTaskRun && !input.images?.length && !input.isForwarded &&
         requestsTelegramOverviewFollowup(classification)) {
@@ -603,7 +603,14 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
             if (stopped || state.status === 'waiting' || (wasFast && !continuation && !continueAfterInspection)) { exhausted = false; break; }
         }
         if (exhausted && !context.signal.aborted) observations.push({ id: 'round_limit', tool: 'kernel', status: 'failed', summary: 'Достигнут лимит шагов. Оставшаяся часть задачи не выполнена.' });
-        if (context.signal.aborted) { state.status = 'failed'; results.push({ responseText: 'Задача остановлена. Уже выполненные действия сохранены.' }); }
+        if (context.signal.aborted) {
+            state.status = 'failed';
+            // Generation receipts stay durable. Delivery has not happened yet.
+            for (let i = results.length - 1; i >= 0; i--) {
+                if (results[i].imageGenerated) results.splice(i, 1);
+            }
+            results.push({ responseText: 'Задача остановлена. Уже выполненные действия сохранены.' });
+        }
         const failures = observations.filter(observation => observation.status === 'failed' || observation.status === 'unknown');
         // MCP evidence is already in memoryContext. Repeating raw results and
         // discovery schemas here can evict the first issuer's facts at synthesis.

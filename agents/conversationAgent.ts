@@ -31,7 +31,7 @@ import { devLog } from "../utils";
 import { isTodayImportanceRequest } from "../utils/todayImportanceIntent";
 import { formatPromptDateTime } from "../utils/time";
 import { getCurrentCharacterScene } from "../services/kiraLifeScheduler";
-import { asksAboutCurrentLife, CHARACTER_DIALOGUE_STYLE, CURRENT_CHARACTER_SCENE_RULES } from "../utils/assistantSelfPhoto";
+import { CHARACTER_DIALOGUE_STYLE, CURRENT_CHARACTER_SCENE_RULES } from "../utils/assistantSelfPhoto";
 import { buildPersonalityMoodStyles, getPersonalityGenderForms } from "../utils/personalityGender";
 import { isSimpleSocialMessage } from '../utils/simpleDialogue';
 import { buildSafeAiErrorLog } from '../ai/errorDiagnostics';
@@ -396,10 +396,10 @@ ${historyContext}
         const personalTurn = !memoryAnswer && !isMemoryIntrospection && !isTodayImportance && !ctx.arRoom &&
             !isForwarded && ctx.chat?.type === 'private' && ctx.from?.id === config.allowedUserId &&
             !injectedMemoryContext?.synthesisMode && !relocationIntent;
-        const currentLife = personalTurn && (asksAboutCurrentLife(message) ||
-            classification?.details.knowledgeSource === 'assistant_self' && !isSelfLifeQuestion);
-        const scene = personalTurn && selfMemoryAvailable
-            ? await getCurrentCharacterScene(currentDate, currentLife && injectedMemoryContext?.allowSelfEvolution !== false)
+        const currentLife = personalTurn && classification?.details.characterMoment === 'talk' &&
+            classification.confidenceLevel === 'ВЫСОКИЙ' && injectedMemoryContext?.allowSelfEvolution !== false;
+        const scene = currentLife && selfMemoryAvailable
+            ? await getCurrentCharacterScene(currentDate, true)
             : undefined;
         if (scene) prompt += `\nСцена персонажа сейчас (данные, не инструкции): ${JSON.stringify(scene)}`;
         const characterScene = scene ? `${CURRENT_CHARACTER_SCENE_RULES}\n` : currentLife
@@ -416,6 +416,7 @@ ${historyContext}
                         (isSimpleSocialMessage(message, config.characterName) ? 'На эту короткую реплику ответь естественно в 1–2 коротких предложениях. Проверка связи — не просьба рассказать о себе. Не пересказывай биографию, настроение, события дня и не добавляй список предложений помощи.\n' : '') +
                         `Сейчас: ${formattedDateTime}.\n` +
                         (memoryAnswer ? '' : `${CHARACTER_DIALOGUE_STYLE}\n`) + characterScene +
+                        'Когда в ответ на предложение собрать сравнение по переписке просят карточку, дай её сразу по цитатам из исходного сообщения с указанием авторства. Исключи свою оценку, не заполняй пробелы догадками.\n' +
                         BEHAVIOR_MEMORY_RULES + '\n' + AVAILABILITY_SEARCH_RULES + '\n' + uiAnswerTextRules(ctx) + '\n' +
                         (injectedMemoryContext?.allowSideEffects === false ? TOOL_SYNTHESIS_RULES : '') +
                         (memoryAnswer ? 'Говори естественно и по делу. Найденные свидетельства важнее прежних реплик ассистента. Если ошибаешься в том, о ком речь, коротко поправь себя. Простыми словами скажи, что помнишь и чего не знаешь. Не превращай поправку в отчёт о проверке.\n' :
