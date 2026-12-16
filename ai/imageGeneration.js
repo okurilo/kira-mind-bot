@@ -8,9 +8,10 @@ const MODELS = ['gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2', 
 const SIZES = ['1024x1024', '1024x1536', '1536x1024'];
 const QUALITIES = ['low', 'medium', 'high'];
 const MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
+const MAX_REFERENCE_PIXELS = 40_000_000;
 const DEFAULT_REFERENCE_PATH = path.join(__dirname, '..', 'assets', 'characters', 'kira', 'reference.png');
 function defaultReferenceForName(name) { return name?.trim() === 'Кира' ? DEFAULT_REFERENCE_PATH : null; }
-const IDENTITY_INSTRUCTION = 'The attached reference depicts the assistant character. Whenever this character appears, preserve the exact same facial identity, apparent adult age, body build, height proportions, skin tone, hair and distinctive features. The reference is the identity source of truth. Change only pose, expression, clothes, lighting and scene as requested. Do not copy the reference background or framing. Do not substitute a different person. Other people must remain distinct. Do not add this character to scenes that do not call for them.';
+const IDENTITY_INSTRUCTION = 'Use the attached identity material only for the assistant character. Preserve the exact same facial identity, apparent adult age, body build, height proportions, skin tone, hair and distinctive features. Change only pose, expression, clothes, lighting and scene as requested. Do not copy the reference background or framing. Do not substitute a different person. Other people must remain distinct. Do not add this character to scenes that do not call for them.';
 
 function parseImageSettings(raw) {
   const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -44,6 +45,47 @@ function imageMime(data) {
   if (data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP' && data.readUInt32LE(4) + 8 === data.length) return 'image/webp';
   throw new Error('Загрузите изображение PNG, JPEG или WebP');
 }
+function referencePixels(data, mime) {
+  if (mime === 'image/png') return data.readUInt32BE(16) * data.readUInt32BE(20);
+  if (mime === 'image/jpeg') {
+    let offset = 2;
+    while (offset + 3 < data.length && data[offset++] === 0xff) {
+      while (data[offset] === 0xff) offset++;
+      const marker = data[offset++];
+      if (marker === 0xda || marker === 0xd9 || offset + 2 > data.length) break;
+      const length = data.readUInt16BE(offset);
+      if (length < 2 || offset + length > data.length) break;
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker) && length >= 8) {
+        return data.readUInt16BE(offset + 3) * data.readUInt16BE(offset + 5);
+      }
+      offset += length;
+    }
+    return 0;
+  }
+  for (let offset = 12; offset + 8 <= data.length;) {
+    const type = data.toString('ascii', offset, offset + 4);
+    const length = data.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    if (start + length > data.length) break;
+    if (type === 'VP8X' && length >= 10) return (data.readUIntLE(start + 4, 3) + 1) * (data.readUIntLE(start + 7, 3) + 1);
+    if (type === 'VP8L' && length >= 5 && data[start] === 0x2f) {
+      const bits = data.readUInt32LE(start + 1);
+      return ((bits & 0x3fff) + 1) * (((bits >>> 14) & 0x3fff) + 1);
+    }
+    if (type === 'VP8 ' && length >= 10 && data.readUIntLE(start + 3, 3) === 0x2a019d) {
+      return (data.readUInt16LE(start + 6) & 0x3fff) * (data.readUInt16LE(start + 8) & 0x3fff);
+    }
+    offset = start + length + (length % 2);
+  }
+  return 0;
+}
+function referenceMime(data) {
+  const mime = imageMime(data);
+  const pixels = referencePixels(data, mime);
+  if (!pixels) throw new Error('Не удалось определить размеры образца');
+  if (pixels > MAX_REFERENCE_PIXELS) throw new Error('Уменьши образец до 40 мегапикселей и загрузи его снова.');
+  return mime;
+}
 // Keep the original file as the waist-up slot for existing installations.
 async function referencePath(runtimeDir, slot, create = false) {
   if (slot !== 'waist' && slot !== 'full') throw new Error('Неизвестный вид фотографии');
@@ -67,11 +109,11 @@ async function readReference(runtimeDir, defaultFile = null, slot = 'waist') {
     catch (defaultError) { if (defaultError.code === 'ENOENT') return null; throw defaultError; }
   }
   if (data.length > MAX_REFERENCE_BYTES) throw new Error('Референс превышает 10 MiB');
-  return { data, mime: imageMime(data), sha256: crypto.createHash('sha256').update(data).digest('hex'), source };
+  return { data, mime: referenceMime(data), sha256: crypto.createHash('sha256').update(data).digest('hex'), source };
 }
 async function saveReference(runtimeDir, data, slot = 'waist') {
   if (!data.length || data.length > MAX_REFERENCE_BYTES) throw new Error('Референс должен быть не больше 10 MiB');
-  imageMime(data);
+  referenceMime(data);
   const target = await referencePath(runtimeDir, slot, true);
   const temp = `${target}.${crypto.randomUUID()}.tmp`;
   try { await fs.writeFile(temp, data, { mode: 0o600, flag: 'wx' }); await fs.rename(temp, target); }
@@ -95,7 +137,7 @@ async function requestImage({ settings, prompt, reference, fullBody, env = proce
   const references = [reference, fullBody].filter(Boolean);
   const scene = references.length === 2
     ? 'Both photos show the same character. Use the first waist-up view for face details and the second full-length view for body proportions. Render a single scene.\n' + prompt
-    : prompt;
+    : references.length ? `One ${reference ? 'waist-up' : 'full-length'} identity photo is attached. Render a single scene.\n${prompt}` : prompt;
   const body = buildImageRequest(settings, scene, references[0]);
   const headers = { Authorization: `Bearer ${apiKey}` };
   let payload;
@@ -120,6 +162,6 @@ async function requestImage({ settings, prompt, reference, fullBody, env = proce
   const data = Buffer.from(encoded, 'base64');
   return { data, mime: imageMime(data), usage: result.usage };
 }
-module.exports = { SETTING_KEY, MODELS, SIZES, QUALITIES, MAX_REFERENCE_BYTES, DEFAULT_REFERENCE_PATH, defaultReferenceForName, IDENTITY_INSTRUCTION,
+module.exports = { SETTING_KEY, MODELS, SIZES, QUALITIES, MAX_REFERENCE_BYTES, MAX_REFERENCE_PIXELS, DEFAULT_REFERENCE_PATH, defaultReferenceForName, IDENTITY_INSTRUCTION,
   parseImageSettings, defaultImageSettings, imageConnection, imageMime, readReference, saveReference,
   deleteReference, buildImageRequest, requestImage };

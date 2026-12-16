@@ -1,3 +1,4 @@
+import { cancelPersonalPhoto, withPhotoApiRequest } from '../agents/imageGenerationAgent';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import * as http from 'node:http';
 import { ApiBackend, ApiError, ApiOperationStore, released } from './contracts';
@@ -238,6 +239,14 @@ export function createExternalApiServer(
                         () => backend.sceneTurn(turn, preset)));
                 } finally { busy = false; }
             }
+            if (path === `${PREFIX}/photo-generation` && req.method === 'DELETE') {
+                req.resume();
+                const key = req.headers['idempotency-key'];
+                if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(key)) {
+                    throw new ApiError(400, 'idempotency_key_required', 'Передай Idempotency-Key исходного запроса.');
+                }
+                return json(200, { cancelled: cancelPersonalPhoto('api', options.ownerId, hash(key)) });
+            }
             const dialogueJobMatch = path.match(/^\/api\/v1\/dialogue-jobs\/([0-9a-f-]{36})$/);
             if (dialogueJobMatch && req.method === 'DELETE' && backend.cancelDialogueJob) {
                 req.resume();
@@ -280,11 +289,11 @@ export function createExternalApiServer(
                 const extensions = ui && (ui.metadata || ui.refresh || ui.target || ui.device) ? `ext:${uiRequestFingerprint(ui)}:` : '';
                 const fingerprint = `${deferredDialogue ? 'async:' : ''}${ui ? `ui:${ui.catalogId}:` : ''}${extensions}${values === undefined ? '' : `values:${uiRequestFingerprint(values)}:`}${hash(`${path}:${value}`)}`;
                 const result = await operations.run(`${options.ownerId}:request:${hash(idempotencyKey)}`, fingerprint,
-                    () => isAction
+                    () => withPhotoApiRequest(hash(idempotencyKey), () => isAction
                         ? operations.run(`${options.ownerId}:action:${hash(value)}`, fingerprint, () => backend.action(value, ui, values))
                         : backend.message(value.trim(), { deferredDialogue,
                             ...(ui ? { ui } : {}),
-                            ...(req.headers['x-kira-browser-session'] === 'v1' ? { liveBrowserRequest: { operationId: idempotencyKey } } : {}) }));
+                            ...(req.headers['x-kira-browser-session'] === 'v1' ? { liveBrowserRequest: { operationId: idempotencyKey } } : {}) })));
                 if (deferredDialogue && result.backgroundJob) res.setHeader('Preference-Applied', 'respond-async');
                 json(200, result);
             } finally { busy = false; }

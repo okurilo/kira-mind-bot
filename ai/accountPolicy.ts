@@ -83,27 +83,50 @@ export async function authorizeAccountOutbound(provider:string,endpoint:string,i
         ...(image?{imageOperationId:imageOperations.getStore() || operation.id}:{})});
 }
 
-export function accountPolicyFetch<T extends (...args:any[])=>Promise<any>>(provider:string,fetcher:T = ((...args:any[])=>(globalThis.fetch as any)(...args)) as T):T{
+export function accountPolicyFetch<T extends (...args:any[])=>Promise<any>>(provider:string,fetcher:T = ((...args:any[])=>(globalThis.fetch as any)(...args)) as T,
+    assertCurrent?: () => Promise<void>):T{
     return (async (...args:Parameters<T>)=>{
         const input=args[0];
+        const signal: AbortSignal | undefined = args[1]?.signal ?? input?.signal;
+        signal?.throwIfAborted();
+        const checkCurrent = assertCurrent && (async () => {
+            signal?.throwIfAborted();
+            await assertCurrent();
+            signal?.throwIfAborted();
+        });
         const endpoint=typeof input==='string' ? input : input instanceof URL ? input.href : input.url;
         if(typeof endpoint!=='string')throw new ApiError(503,'policy_unavailable','Неизвестный получатель AI.');
         const method=String(args[1]?.method || input?.method || 'GET').toUpperCase();
         const metadata=method==='GET' && /\/models(?:\/[A-Za-z0-9._:-]+)?\/?$/.test(new URL(endpoint).pathname);
-        if(!process.env.KIRA_TENANT_ID || metadata)return fetcher(...args);
+        if(!process.env.KIRA_TENANT_ID || metadata) {
+            if (checkCurrent) await checkCurrent();
+            return fetcher(...args);
+        }
         const image=/\/images\/(generations|edits)(?:\?|$)/.test(endpoint);
         const work=async()=>{
             const moderation=await import('./accountModeration');
+            signal?.throwIfAborted();
+            if (checkCurrent) await checkCurrent();
+            const operation=currentAccountAiOperation();
             try{
                 await authorizeAccountOutbound(provider,endpoint,image,true);
-                await moderation.moderateAccountRequest(args[1]?.body);
+                signal?.throwIfAborted();
+                await moderation.moderateAccountRequest(args[1]?.body, undefined, signal, checkCurrent);
+                signal?.throwIfAborted();
+                if (checkCurrent) await checkCurrent();
                 await authorizeAccountOutbound(provider,endpoint,image);
+                signal?.throwIfAborted();
+                if (checkCurrent) await checkCurrent();
                 const response=await fetcher(...args);
-                await moderation.moderateAccountResponse(response);
+                signal?.throwIfAborted();
+                await moderation.moderateAccountResponse(response, undefined, signal);
                 return response;
             }finally{
-                const operation=currentAccountAiOperation();
-                if(operation)await accountAuthority('release',{operationId:operation.id,imageOperationId:image?(imageOperations.getStore() || operation.id):false});
+                try {
+                    if(operation)await accountAuthority('release',{operationId:operation.id,imageOperationId:image?(imageOperations.getStore() || operation.id):false});
+                } finally {
+                    signal?.throwIfAborted();
+                }
             }
         };
         const current=currentAccountAiOperation();

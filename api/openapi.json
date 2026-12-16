@@ -1824,6 +1824,28 @@
         "description": "Automatic body exactly {quality:\"high\",provider:\"auto\"}, without mode:\"automatic\". Custom uses the shared admin contract. Saves account policy/preset and clears the legacy app override in one transaction, preserving unrelated settings. Success returns the complete normalized GET plus success:true."
       }
     },
+    "/photo-generation": {
+      "delete": {
+        "summary": "Остановить личное фото из активного POST /messages или /actions",
+        "parameters": [
+          {"in": "header", "name": "Idempotency-Key", "required": true, "schema": {"type": "string"}, "description": "Ключ исходного запроса"}
+        ],
+        "responses": {
+          "200": {
+            "description": "Указывает, была ли активная генерация остановлена",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["cancelled"],
+                  "properties": {"cancelled": {"type": "boolean"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/photos": {
       "post": {
         "operationId": "sendPhoto",

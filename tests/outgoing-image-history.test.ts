@@ -1,5 +1,7 @@
+import { currentAccountAiOperation, withAccountAiOperation } from '../ai/accountPolicy';
+import { handleTelegramPhotoControl, runTelegramBrowserResponsive } from '../services/liveBrowserTelegram';
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -12,10 +14,11 @@ import * as agentMemory from '../utils/agentMemoryContext';
 import * as episodes from '../services/MemoryEpisodeService';
 import * as orchestrator from '../orchestrator';
 import * as storage from '../services/SessionStorage';
-import { imageGenerationAgent } from '../agents/imageGenerationAgent';
+import { imageGenerationAgent, cancelPersonalPhoto } from '../agents/imageGenerationAgent';
 import { mapsAgent } from '../agents/googleMapsAgent';
 import { GoogleMapsService } from '../services/googleMaps';
-import { describeOutgoingImage } from '../services/outgoingImageDescription';
+import * as outgoingDescription from '../services/outgoingImageDescription';
+import * as retryBudget from '../services/photoRetryBudget';
 import { generatedImageHistoryText, normalizeImageDescription } from '../utils/generatedImage';
 import { sendResultToUser, resolveReplyTo, replyWithPhotoAndStore } from '../handlers/shared';
 import { mergeProcessingResults } from '../orchestration/executor';
@@ -33,7 +36,9 @@ import type { RecurringTask } from '../types/recurringTaskTypes';
 
 const cat = 'Я нарисовала кота-астронавта в белом скафандре с золотой рыбкой в лапах на фоне синего космоса. Получилось ярко и мечтательно.';
 const selfie = 'Я сижу у окна в кафе в зелёном свитере и держу чашку. Вокруг тёплый вечерний свет.';
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j/NkAAAAASUVORK5CYII=', 'base64');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAF0lEQVR4nGP8y0AaYCFR/aiGUQ1DSAMAaAABO/WgKQIAAAAASUVORK5CYII=', 'base64');
+const references = { waist: { data: png, mime: 'image/png' }, full: { data: png, mime: 'image/png' }, damaged: false };
+const { describeOutgoingImage } = outgoingDescription;
 const answer = (content: string): any => ({ choices: [{ message: { content } }] });
 const session = (): SessionData => ({ reminders: [], messageHistory: [], dialogueSummary: '', lastSummarizedIndex: -1, domains: {} });
 const characterImageClassification = (characterMoment: 'selfie' | 'photo') => ({
@@ -52,6 +57,11 @@ function context() {
         replyWithPhoto: async (photo: any, options?: any) => { deliveries.push({ photo, options }); return { message_id: deliveries.length }; },
     } as unknown as BotContext;
     return { ctx, deliveries };
+}
+
+function enablePersonalPhotos(t: TestContext, available: Awaited<ReturnType<typeof generation.loadPhotoReferences>> = references) {
+    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    return t.mock.method(generation, 'loadPhotoReferences', async () => available);
 }
 
 test('vision reads outgoing bytes; readable Russian description and request fallback never expose the generation prompt', async t => {
@@ -119,9 +129,15 @@ test('selfie details come from the photo rather than biography or the requested 
     t.after(() => fs.rm(directory, { recursive: true, force: true }));
     const filename = path.join(directory, 'selfie.png');
     await fs.writeFile(filename, png);
-    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
-    t.mock.method(generation, 'generateOpenAiImage', async (_prompt: string, includesCharacter: boolean) => { assert.equal(includesCharacter, true); return filename; });
-    t.mock.method(completion, 'createChatCompletionForTask', async (task: string) => answer(task === 'browserVision' ? selfie : '{"prompt":"An internal selfie scene", "includesCharacter":false}'));
+    enablePersonalPhotos(t);
+    t.mock.method(generation, 'generateOpenAiImage', async (...args: Parameters<typeof generation.generateOpenAiImage>) => {
+        assert.equal(args[1], true);
+        assert.equal(args[4], references);
+        return filename;
+    });
+    t.mock.method(completion, 'createChatCompletionForTask', async (task: string) => task === 'browserVision'
+        ? { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ description: selfie, defect: null }) } }] }
+        : answer('{"prompt":"An internal selfie scene", "includesCharacter":false}'));
     const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => 'Личная сцена');
     const result = await imageGenerationAgent('Скинь фото, где ты сейчас', false, '', [], '', undefined, 'selfie');
     assert.equal(lifeRead.mock.callCount(), 0);
@@ -173,7 +189,7 @@ test('classified personal photos reach delivery with the current scene, requeste
     t.mock.method(storage, 'persistAgentRuntime', async () => {});
     t.mock.method(agentMemory, 'fetchAgentMemoryContext', async () => ({ domain: 'personal', context: 'Память владельца для теста' }));
     t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => { throw new Error('synthetic unavailable past events'); });
-    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    const referenceReads = enablePersonalPhotos(t);
     let characterMoment: 'selfie' | 'photo' = 'selfie';
     const classify = t.mock.method(completion, 'createJsonChatCompletionForTask', async (task: string) => {
         assert.ok(task === 'fastDialogue' || task === 'intentClassification', task);
@@ -247,6 +263,7 @@ test('classified personal photos reach delivery with the current scene, requeste
     assert.match(prompts[4], /учебный макет/u);
 
     const pointOfView = context();
+    referenceReads.mock.mockImplementationOnce(async () => ({ waist: null, full: null, damaged: false }));
     const window = await orchestrator.processMessage(pointOfView.ctx, 'Хочу увидеть окно твоими глазами. Пришли кадр с твоего места, без тебя в кадре.');
     await sendResultToUser(pointOfView.ctx, window);
     assert.equal(pointOfView.deliveries[0].text, 'Держи 🙂');
@@ -256,13 +273,153 @@ test('classified personal photos reach delivery with the current scene, requeste
     assert.deepEqual(classify.mock.calls.map(call => call.arguments[0]), ['fastDialogue', ...Array(5).fill('intentClassification')]);
     assert.equal(scenes.mock.calls.filter(call => call.arguments[1] === true).length, 6);
     assert.equal(prompts.length, 6);
-    assert.match(visionInstructions[0], /На этом селфи/u);
-    assert.doesNotMatch(visionInstructions.at(-1)!, /На этом селфи/u);
+    assert.equal(visionInstructions.length, 4);
+    assert.match(visionInstructions[0], /опиши себя от первого лица/u);
+    assert.doesNotMatch(visionInstructions.at(-1)!, /опиши себя от первого лица/u);
     assert.deepEqual(generate.mock.calls.map(call => call.arguments.slice(0, 3)).slice(0, 5), [
         ['Window-side selfie', true, 'waist'], ['Head-to-toe portrait in red', true, 'full'],
         ['Window-side selfie', true, 'waist'], ['Window-side selfie', true, 'waist'], ['Portrait from the side', true, 'full'],
     ]);
     assert.deepEqual(generate.mock.calls[5].arguments.slice(0, 2), ['View of the window from the chair', false]);
+    assert.equal(referenceReads.mock.callCount(), 6);
+});
+
+test('a portrait without usable references delivers the contextual reply and a separate settings line', async t => {
+    const missingReply = 'Я сейчас у стола с карандашами, только кадром поделиться не получится.';
+    const cases = [
+        { moment: 'selfie', request: 'Покажи своё лицо крупным планом', damaged: false, plan: { missingReferenceReply: missingReply } },
+        { moment: 'photo', request: 'Покажи, как рисуешь', damaged: true, plan: {
+            prompt: 'A figure drawing at a desk', includesCharacter: true, missingReferenceReply: missingReply,
+        } },
+    ] as const;
+    for (const { moment, request, damaged, plan } of cases) {
+        await t.test(moment, async t => {
+            const { ctx, deliveries } = context();
+            const owner = config.allowedUserId;
+            config.allowedUserId = ctx.from!.id;
+            t.after(() => { config.allowedUserId = owner; });
+            const refs = enablePersonalPhotos(t, { waist: null, full: null, damaged });
+            const scene = 'Рисую узор цветными карандашами у стола.';
+            const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
+            const planner = t.mock.method(completion, 'createChatCompletionForTask', async (...[task, params]: Parameters<typeof completion.createChatCompletionForTask>) => {
+                assert.equal(task, 'lightweightText');
+                assert.equal(refs.mock.callCount(), 1);
+                assert.match(String(params.messages[0].content), /missingReferenceReply/u);
+                assert.ok(String(params.messages[1].content).includes(request));
+                assert.ok(String(params.messages[1].content).includes(scene));
+                return answer(JSON.stringify(plan));
+            });
+            const generate = t.mock.method(generation, 'generateOpenAiImage', async () => assert.fail('No usable appearance reference'));
+            const result = await imageGenerationAgent(request, false, '', [], '', ctx, moment);
+            await sendResultToUser(ctx, result, true);
+            assert.equal(result.imageGenerated, false);
+            assert.equal(result.generatedImagePath, undefined);
+            assert.equal(deliveries.length, 1);
+            const lines = deliveries[0].text.split(/\n+/u);
+            assert.equal(lines.length, 2);
+            assert.equal(lines[0], missingReply);
+            assert.match(lines[1], /Личность → Внешность/u);
+            if (damaged) assert.match(lines[1], /замен/i);
+            if (moment === 'selfie') {
+                assert.equal(lifeRead.mock.calls[0].arguments[1], false);
+                planner.mock.mockImplementationOnce(async () => answer('{'));
+                const fallback = await imageGenerationAgent(request, false, '', [], '', ctx, moment);
+                assert.equal(fallback.photoReferenceNotice, lines[1]);
+            }
+            assert.equal(generate.mock.callCount(), 0);
+            assert.equal(lifeRead.mock.callCount(), moment === 'selfie' ? 2 : 1);
+            assert.equal(planner.mock.callCount(), lifeRead.mock.callCount());
+        });
+    }
+});
+
+test('personal photo review discards rejected files and uses at most one corrected generation', async t => {
+    const scene = 'Рассматриваю открытки у окна в красном свитере.';
+    const prompt = 'A candid photo by a window with postcards';
+    const correction = 'Keep exactly two anatomically plausible hands.';
+    const defect = { description: 'На снимке я у окна с открытками и тремя руками.', correction };
+    const cases = [
+        { name: 'accepted replacement', permit: true, first: defect, second: { description: selfie }, generations: 2, accepted: 1 },
+        { name: 'defective replacement', permit: true, first: defect, second: defect, generations: 2, accepted: -1 },
+        { name: 'retry budget refused', permit: false, first: defect, second: undefined, generations: 1, accepted: -1 },
+        { name: 'channel cannot cancel a paid retry', permit: true, first: defect, second: undefined, generations: 1, accepted: -1, noControl: true },
+        { name: 'defect without valid description', permit: true, first: { rejected: true }, second: undefined, generations: 1, accepted: -1 },
+        { name: 'vision unavailable', permit: true, first: undefined, second: undefined, generations: 1, accepted: 0 },
+        { name: 'cancelled by the owner during vision', permit: true, first: defect, second: undefined, generations: 1, accepted: -1, ownerCancel: true },
+        { name: 'cancelled during retry admission', permit: true, first: defect, second: undefined, generations: 1, accepted: -1, cancel: true },
+    ] as const;
+    for (const scenario of cases) {
+        await t.test(scenario.name, async t => {
+            const { ctx, deliveries } = context();
+            const owner = config.allowedUserId;
+            config.allowedUserId = ctx.from!.id;
+            t.after(() => { config.allowedUserId = owner; });
+            const available = { ...references, waist: null, damaged: true };
+            const readRefs = enablePersonalPhotos(t, available);
+            const controller = new AbortController();
+            if (!('noControl' in scenario)) ctx.releaseBrowserUpdate = () => {};
+            let operationSignal: AbortSignal | undefined;
+            const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'kira-photo-review-'));
+            t.after(() => fs.rm(directory, { recursive: true, force: true }));
+            const filenames = ['first.png', 'replacement.png'].map(file => path.join(directory, file));
+            const plan = t.mock.method(completion, 'createChatCompletionForTask', async (task: string) => {
+                assert.equal(task, 'lightweightText');
+                assert.equal(readRefs.mock.callCount(), 1);
+                return answer(JSON.stringify({ prompt, includesCharacter: true, referenceFraming: 'waist', photoReply: 'Нашла открытки у окна.' }));
+            });
+            const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
+            let generated = 0;
+            const generate = t.mock.method(generation, 'generateOpenAiImage', async (...args: Parameters<typeof generation.generateOpenAiImage>) => {
+                const filename = filenames[generated++];
+                assert.ok(filename);
+                assert.equal(args[1], true);
+                operationSignal ??= args[3];
+                assert.equal(args[3], operationSignal);
+                assert.equal(args[4], available);
+                await fs.writeFile(filename, png);
+                return filename;
+            });
+            let inspected = 0;
+            const review = t.mock.method(outgoingDescription, 'describeOutgoingImage',
+                async (...[data, mime, includesCharacter, options]: Parameters<typeof describeOutgoingImage>) => {
+                    assert.deepEqual(data, png);
+                    assert.equal(mime, 'image/png');
+                    assert.equal(includesCharacter, true);
+                    assert.equal(options.signal, operationSignal);
+                    if ('ownerCancel' in scenario) {
+                        assert.equal(cancelPersonalPhoto('api', config.allowedUserId), false);
+                        assert.equal(cancelPersonalPhoto('telegram', config.allowedUserId), true);
+                        assert.equal(cancelPersonalPhoto('telegram', config.allowedUserId), false);
+                    }
+                    assert.equal(options.expectedScene, prompt);
+                    return inspected++ === 0 ? scenario.first : scenario.second;
+                });
+            const reserve = t.mock.method(retryBudget, 'reservePhotoRetry', async (signal?: AbortSignal) => {
+                assert.equal(signal, operationSignal);
+                await assert.rejects(fs.access(filenames[0]), { code: 'ENOENT' });
+                if ('cancel' in scenario) controller.abort();
+                return scenario.permit ? '2026-12-16' : undefined;
+            });
+            const result = await imageGenerationAgent('Покажи открытки рядом с собой', false, '', [], '', ctx, 'photo', controller.signal);
+            await sendResultToUser(ctx, result);
+            assert.equal(result.imageGenerated, scenario.accepted !== -1);
+            assert.equal(result.generatedImagePath, filenames[scenario.accepted]);
+            assert.equal(result.generatedImageDescription, scenario.accepted === 1 ? selfie : undefined);
+            assert.equal(deliveries.filter(delivery => delivery.photo instanceof InputFile).length, scenario.accepted === -1 ? 0 : 1);
+            const remaining = scenario.accepted === -1 ? [] : [path.basename(filenames[scenario.accepted])];
+            assert.deepEqual(await fs.readdir(directory), remaining);
+            assert.equal(generate.mock.callCount(), scenario.generations);
+            assert.equal(review.mock.callCount(), scenario.generations);
+            assert.equal(reserve.mock.callCount(), scenario.first && 'correction' in scenario.first && !('ownerCancel' in scenario) && !('noControl' in scenario) ? 1 : 0);
+            assert.equal(lifeRead.mock.callCount(), 1);
+            assert.equal(plan.mock.callCount(), 1);
+            assert.equal(generate.mock.calls[0].arguments[0], prompt);
+            if (scenario.generations === 2) {
+                assert.ok(generate.mock.calls[1].arguments[0].includes(prompt));
+                assert.ok(generate.mock.calls[1].arguments[0].includes(correction));
+            }
+        });
+    }
 });
 
 test('a second independent drawing does not inherit the selfie or its identity', async t => {
@@ -271,7 +428,7 @@ test('a second independent drawing does not inherit the selfie or its identity',
     config.allowedUserId = ctx.from!.id;
     t.after(() => { config.allowedUserId = owner; });
     const scenes = t.mock.method(life, 'getCurrentCharacterScene', async () => 'Я у окна.');
-    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    enablePersonalPhotos(t);
     t.mock.method(completion, 'createChatCompletionForTask', async () => answer('{"prompt":"picture","includesCharacter":false}'));
     const generate = t.mock.method(generation, 'generateOpenAiImage', async () => '/synthetic/photo.png');
     const tool = domainTools().find(item => item.name === 'images.generate')!;
@@ -279,16 +436,29 @@ test('a second independent drawing does not inherit the selfie or its identity',
     const input = { ctx, message: 'Пришли селфи и нарисуй трамвай', isForwarded: false,
         classification: { ...classification, details: { ...classification.details, imageDescription: 'Пришли селфи' } },
         messageHistory: [], signal: new AbortController().signal } as any;
+    for (const prompt of ['A rewritten selfie', 'селфи', input.message]) {
+        assert.equal((await tool.execute({ prompt }, input)).status, 'failed');
+    }
     await tool.execute({ prompt: 'Пришли селфи' }, input);
     await tool.execute({ prompt: 'нарисуй трамвай' }, input);
     assert.deepEqual(generate.mock.calls.map(call => call.arguments[1]), [true, false]);
     assert.equal(scenes.mock.callCount(), 1);
+    let round = 0;
+    await runKiraRuntime(input, {
+        persist: async () => {}, respond: async () => ({ responseText: 'Готово' }),
+        forceLoop: true, decide: async () => round++ ? { finish: true } : {
+            calls: ['Пришли селфи', ' Пришли селфи '].map((prompt, i) => ({
+                id: 'photo' + i, tool: 'images.generate', args: { prompt },
+            })),
+        },
+    });
+    assert.equal(generate.mock.callCount(), 3, 'one additional generation across two equivalent runtime calls');
 });
 
 test('abort during receipt persistence keeps the receipt but suppresses photo delivery', async t => {
     const { ctx } = context();
     const controller = new AbortController();
-    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    enablePersonalPhotos(t);
     t.mock.method(completion, 'createChatCompletionForTask', async () => answer('{"prompt":"portrait","includesCharacter":true}'));
     t.mock.method(generation, 'generateOpenAiImage', async () => '/synthetic/photo.png');
     const result = await runKiraRuntime({ ctx, message: 'Пришли селфи', classification: characterImageClassification('selfie'),
@@ -313,7 +483,7 @@ test('cancellation during a stalled scene read suppresses image generation and d
         controller.abort();
         return new Promise<string>(() => {});
     });
-    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    enablePersonalPhotos(t);
     const plan = t.mock.method(completion, 'createChatCompletionForTask', async () => answer('{"prompt":"Window-side selfie","includesCharacter":true}'));
     const generate = t.mock.method(generation, 'generateOpenAiImage', async () => '/synthetic/scene.png');
     const result = await runKiraRuntime({ ctx, message: 'Можно взглянуть на тебя через камеру?',
@@ -469,4 +639,48 @@ test('recurring runs persist both generated photos and browser photos without re
     assert.equal(contexts.filter(entry => entry.delivery === 'photo').length, 3);
     assert.ok(persisted.some(entry => entry[2] === cat));
     assert.ok(persisted.some(entry => entry[2] === selfie));
+});
+
+test('Telegram stop remains available while newer turns wait for session persistence', async t => {
+    const { ctx } = context();
+    const owner = config.allowedUserId;
+    config.allowedUserId = ctx.from!.id;
+    t.after(() => { config.allowedUserId = owner; });
+    t.mock.method(generation, 'getImageSettings', () => new Promise(() => {}));
+    let drain!: () => void;
+    const flush = new Promise<void>(resolve => { drain = resolve; });
+    let writes = 0;
+    async function update(text: string) {
+        const { ctx: updateContext, deliveries } = context();
+        Object.assign(updateContext, { message: { text }, update: {} });
+        if (!await handleTelegramPhotoControl(updateContext)) writes++;
+        return deliveries;
+    }
+    let foreground: string | undefined;
+    const work = withAccountAiOperation({ id: 'photo-turn', background: false }, () => runTelegramBrowserResponsive(ctx, async () => {
+        await imageGenerationAgent('Покажи своё лицо', false, '', [], '', ctx, 'selfie');
+        await flush;
+        foreground = currentAccountAiOperation()?.id;
+    }));
+    try {
+        await work;
+        assert.match((await update('Создай напоминание'))[0].text, /завершается/u);
+        const previouslyQueued = context();
+        Object.assign(previouslyQueued.ctx, { update: {} });
+        await runTelegramBrowserResponsive(previouslyQueued.ctx, async () => { writes++; });
+        assert.match(previouslyQueued.deliveries[0].text, /завершается/u);
+        let widgetAck = '';
+        assert.equal(await handleTelegramPhotoControl({
+            update: { widget_query: { id: 'widget', from: ctx.from, chat: ctx.chat } },
+            api: { raw: { answerWidgetQuery: async (params: { data: string }) => { widgetAck = params.data; } } },
+        } as never), true);
+        assert.match(widgetAck, /Дождись/u);
+        assert.match((await update('/cancel_photo'))[0].text, /Останавливаю/u);
+        assert.equal(writes, 0);
+        assert.match((await update('Новый запрос'))[0].text, /завершается/u);
+    } finally { drain(); }
+    await new Promise(resolve => setImmediate(resolve));
+    await update('Новый запрос');
+    assert.equal(writes, 1);
+    assert.equal(foreground, 'photo-turn');
 });

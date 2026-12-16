@@ -207,7 +207,7 @@ export function createPlatformServer(options: PlatformOptions): http.Server {
             const writable = (req.method === 'POST' && /^\/api\/v1\/(messages|actions|photos|scene\/turns|scene\/action-results)$/.test(route))
                 || (req.method === 'PATCH' && ['/api/v1/settings', '/api/v1/profile/communication'].includes(route))
                 || (req.method === 'PUT' && ['/api/v1/model-settings', '/api/v1/model-preferences'].includes(route))
-                || (req.method === 'DELETE' && /^\/api\/v1\/dialogue-jobs\/[0-9a-f-]{36}$/.test(route));
+                || (req.method === 'DELETE' && /^\/api\/v1\/(?:photo-generation|dialogue-jobs\/[0-9a-f-]{36})$/.test(route));
             if (!readable && !writable && !browserRoute && !workoutRouteAllowed(req.method ?? '', route) && !uiRouteAllowed(req.method ?? '', route)) throw new ApiError(404, 'not_found', 'Ресурс не найден.');
             if (!account.owner_id && account.runtime_mode !== 'api_only') throw new ApiError(409, 'telegram_pairing_required', 'Сначала подключи своего бота и открой ссылку подтверждения в Telegram.');
             await proxy(req, res, runtimes.endpoint(account), route);

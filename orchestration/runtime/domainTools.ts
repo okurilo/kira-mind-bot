@@ -43,6 +43,26 @@ function readTool(name: string, skill: string, description: string, schema: Tool
     return { name, skill, description, inputSchema: schema, effect: 'read', ownerOnly, execute };
 }
 
+export function personalPhotoMoment({ classification }: Pick<ToolContext, 'classification'>) {
+    const moment = classification.details.characterMoment;
+    return moment === 'photo' || moment === 'selfie' ? moment : undefined;
+}
+
+export function personalPhotoPrompt(context: Pick<ToolContext, 'message' | 'classification'>) {
+    if (!personalPhotoMoment(context)) return undefined;
+    const { imageDescription } = context.classification.details;
+    const excerpt = typeof imageDescription === 'string' && imageDescription.trim();
+    return excerpt && context.message.includes(excerpt) ? excerpt : undefined;
+}
+
+export function matchesPhotoRequest(args: Record<string, unknown>, context: Pick<ToolContext, 'message' | 'classification'>): boolean {
+    if (!personalPhotoMoment(context)) return args.personalPhoto !== true;
+    if (typeof args.prompt !== 'string' || !args.prompt.trim()) return false;
+    const prompt = args.prompt.trim();
+    const personal = personalPhotoPrompt(context);
+    return Boolean(personal && (prompt === personal || args.personalPhoto !== true && context.message.split(personal).some(part => part.includes(prompt))));
+}
+
 export function domainTools(): ToolDefinition[] {
     return [
         ...workoutTools(),
@@ -221,16 +241,22 @@ export function domainTools(): ToolDefinition[] {
         {
             name: 'images.generate', skill: 'image-creation', effect: 'state', ownerOnly: false,
             description: 'Сгенерировать изображение. Использует существующие настройки и обязательный референс персонажа.',
-            inputSchema: objectSchema({ prompt: textSchema('Описание одного изображения. Для личного фото передай дословно соответствующую просьбу владельца.') }),
+            inputSchema: objectSchema({
+                prompt: textSchema('Описание одного изображения. При наличии личного кадра передавай дословную просьбу о каждом отдельном изображении.'),
+                personalPhoto: { type: 'boolean', description: 'true только для дословной просьбы о личном кадре ассистента, если классификация отметила такой кадр.' },
+            }, ['prompt']),
             async execute(args, context) {
-                const { characterMoment, imageDescription } = context.classification.details;
                 const prompt = String(args.prompt).trim();
-                const moment = prompt === context.message.trim() ||
-                    (prompt === imageDescription?.trim() && context.message.includes(prompt)) ? characterMoment : undefined;
+                const personal = personalPhotoPrompt(context);
+                if (!matchesPhotoRequest(args, context)) {
+                    return { status: 'failed', summary: 'Для личного фото нужна дословная просьба из сообщения.' };
+                }
+                const moment = personal === prompt ? personalPhotoMoment(context) : undefined;
                 return processingOutput(await imageGenerationAgent(
                     prompt,
                     context.isForwarded, context.forwardFrom, context.messageHistory, context.memoryContext,
-                    context.recurringTaskRun ? undefined : context.ctx, moment, context.signal, context.replyContext));
+                    context.recurringTaskRun ? undefined : context.ctx, moment, context.signal, context.replyContext,
+                    personal && prompt !== context.message.trim() ? context.message : undefined));
             },
         },
         {

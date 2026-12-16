@@ -1,3 +1,4 @@
+import { handleTelegramPhotoControl } from './services/liveBrowserTelegram';
 import { Bot, session } from "grammy";
 import { TypeORMSessionStorage } from "./services/SessionStorage";
 import { BotContext, SessionData } from "./types";
@@ -188,6 +189,7 @@ export function createBot() {
 function setupBot(bot: Bot<BotContext>, config: any) {
   bot.use((ctx,next)=>withAccountAiOperation({id:`telegram:${ctx.update.update_id}`,background:false},next));
   if (!isApiOnlyRuntime()) registerTelegramChatMigration(bot);
+  bot.use(async (ctx, next) => { if (!await handleTelegramPhotoControl(ctx)) await next(); });
   registerTelegramWidgetBridge(bot);
   // Без собственного error handler grammY останавливает long polling после
   // первой непойманной ошибки middleware. Команды управления не должны делать

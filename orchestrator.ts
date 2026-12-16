@@ -189,6 +189,7 @@ export interface ReminderCreationFailure {
 }
 
 export interface ProcessingResult {
+    photoReferenceNotice?: string;
     characterMomentGrounded?: boolean;
     awaitingDeferredResult?: boolean;
     fastResponse?: boolean;
