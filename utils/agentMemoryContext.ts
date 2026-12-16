@@ -14,6 +14,7 @@ export interface AgentMemoryContext {
     /** The new kernel handles mutations through tools, so synthesis is read-only. */
     allowSideEffects?: boolean;
     allowSelfEvolution?: boolean;
+    synthesisMode?: 'tools' | 'telegramPrivateOverview';
     domain: string;
     context: string;
     recalledMemories?: RecalledMemoryRef[];

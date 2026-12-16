@@ -47,7 +47,9 @@ test('tracked-group summaries use only owner-selected small groups, with bounded
             histories.push(id);
             if (limit !== 20 || minId < 100) throw Error('unbounded fetch');
             return Array.from({ length: 22 }, (_, i) => ({ id: minId + i + 1, date: 1800000000,
-                sender: { firstName: 'Альфа', bot: i === 3 }, out: i === 4, fwdFrom: i === 5,
+                sender: { firstName: 'Альфа', lastName: i === 4 ? 'Первая' : 'Вторая', bot: i === 3 },
+                senderId: i === 4 ? 511900 : 511901, out: i === 4, fwdFrom: i === 5,
+                replyTo: i === 4 ? new Api.MessageReplyHeader({ replyToMsgId: minId + 3 }) : undefined,
                 message: 'Встречаемся у вокзала в семь. ' + 'а'.repeat(800) }));
         },
     };
@@ -55,6 +57,8 @@ test('tracked-group summaries use only owner-selected small groups, with bounded
     const calls: any[] = [];
     let revoke = false;
     t.mock.method(completion, 'createChatCompletionForTask', async (_task: string, params: any) => {
+        assert.match(params.messages[0].content, /кто явно взялся её выполнить/);
+        assert.match(params.messages[0].content, /отказ и отмену.*поздние поправки/);
         calls.push({ input: JSON.parse(params.messages[1].content), operation: currentAccountAiOperation() });
         if (revoke) group.isTracking = false;
         return { choices: [{ message: { content: JSON.stringify({ isImportant: true,
@@ -73,6 +77,10 @@ test('tracked-group summaries use only owner-selected small groups, with bounded
     assert.equal(calls[0].operation.background, true);
     assert.equal(calls[0].input.newMessages.length, 18);
     assert.equal(calls[0].input.newMessages[1].isOwn, true);
+    assert.equal(calls[0].input.newMessages[0].senderName, 'Альфа Вторая');
+    assert.equal(calls[0].input.newMessages[1].senderName, 'Альфа Первая');
+    assert.notEqual(calls[0].input.newMessages[0].senderId, calls[0].input.newMessages[1].senderId);
+    assert.equal(calls[0].input.newMessages[1].replyToMessageId, calls[0].input.newMessages[0].messageId);
     assert.equal(calls[0].input.newMessages[0].text.length, 700);
     assert.equal(sent.mock.calls[0].arguments[1], owner);
     assert.match(JSON.stringify(sent.mock.calls[0].arguments[2]), /у вокзала/);

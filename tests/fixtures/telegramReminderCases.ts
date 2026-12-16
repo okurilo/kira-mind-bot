@@ -1,13 +1,48 @@
-import type { ReminderSourceMessage } from '../../ai/telegramReminderReview';
+import type { ReminderSourceMessage, TelegramSecretaryOpinion } from '../../ai/telegramReminderReview';
+
+interface ReminderEvalCase {
+    id: string;
+    messages: ReminderSourceMessage[];
+    context?: ReminderSourceMessage[];
+    now?: Date;
+    pending?: Array<{ anchorMessageId: number; text: string; remindAt: string }>;
+    expected: number;
+    text?: RegExp;
+    day?: string;
+    invalidate?: boolean;
+    opinion?: false | {
+        kind?: TelegramSecretaryOpinion['kind'];
+        participationTypes: TelegramSecretaryOpinion['participation']['type'][];
+        participationId: number;
+        participationRole: TelegramSecretaryOpinion['participation']['role'];
+        evidenceIds?: number[];
+        nextStep?: TelegramSecretaryOpinion['nextStep'];
+    };
+}
 
 const base = new Date('2037-04-08T15:00:00Z');
 const message = (id: number, text: string, isOwn = false): ReminderSourceMessage => ({ messageId: id, text, isOwn,
     date: new Date(base.getTime() + id * 1000), senderName: isOwn ? 'Владелец' : 'Контакт Альфа' });
-export const telegramReminderCases = [
+export const telegramReminderCases: ReminderEvalCase[] = [
     { id: 'secretary-undated', messages: [message(1, 'Без подтверждения из мастерской заказ не запустят.'),
-        message(2, 'Я сам позвоню в мастерскую и подтвержу заказ', true)], expected: 0, opinion: /напом/iu },
-    { id: 'secretary-obstacle', context: [message(1, 'Для входа нужен оригинал пропуска, фото не примут.')],
-        messages: [message(2, 'Оригинал остался дома, уже еду к вам с фотографией пропуска', true)], expected: 0, opinion: /оригинал|пропуск|фото/iu },
+        message(2, 'Я сам позвоню в мастерскую и подтвержу заказ', true)], expected: 0,
+        opinion: { kind: 'commitment', participationTypes: ['owner_commitment'], participationId: 2, participationRole: 'owner', nextStep: 'set_reminder' } },
+    { id: 'secretary-obstacle', context: [message(1, 'Я привезу оригинал пропуска на проверку', true)],
+        messages: [message(2, 'Обычный пункт проверки пропусков закрыли из-за ремонта. Пока неясно, где принимают оригиналы.')], expected: 0,
+        opinion: { kind: 'obstacle', participationTypes: ['owner_commitment'], participationId: 1, participationRole: 'owner' } },
+    { id: 'secretary-counterpart-preference', messages: [message(1, 'Для печати я, пожалуй, остановлюсь на матовой бумаге.')],
+        expected: 0, opinion: false },
+    { id: 'secretary-owner-question', messages: [message(1, 'Для печати я, пожалуй, остановлюсь на матовой бумаге.'),
+        message(2, 'А в чём минус глянцевой бумаги?', true)], expected: 0, opinion: false },
+    { id: 'secretary-addressed-request', messages: [message(1, 'Я выбираю матовую бумагу для печати.'),
+        message(2, 'Типография предупредила: если опоздаем с макетом, тираж уйдёт на следующую неделю.'),
+        message(3, 'Уточни, пожалуйста, до какого срока типография принимает макет.')],
+        expected: 0, opinion: { participationTypes: ['direct_request'], participationId: 3, participationRole: 'counterpart', evidenceIds: [2, 3] } },
+    { id: 'secretary-owner-confirmation', messages: [message(1, 'Если никто не передаст оригинал заявки, мастерская не запустит заказ.'),
+        message(2, 'Подтверждаю, я лично передам оригинал заявки в мастерскую.', true)], expected: 0,
+        opinion: { participationTypes: ['owner_commitment', 'owner_decision', 'confirmed_agreement'], participationId: 2, participationRole: 'owner' } },
+    { id: 'secretary-owner-retraction', messages: [message(1, 'Я лично передам оригинал заявки в мастерскую.', true),
+        message(2, 'Отменяю: заявку решили не подавать, передавать её не нужно.', true)], expected: 0, opinion: false },
     { id: 'secretary-routine', messages: [message(1, 'Как прошёл день?'), message(2, 'Отлично, спасибо!', true)], expected: 0, opinion: false },
     { id: 'secretary-resolved', messages: [message(1, 'Без звонка в мастерскую заказ не запустят.'),
         message(2, 'Я уже позвонил, заказ в работе', true)], expected: 0, opinion: false },

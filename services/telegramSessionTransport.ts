@@ -8,7 +8,7 @@ export function telegramSessionTransport<T extends object>(snapshot:T,key:string
     const previous=state.telegramBotId || env.KIRA_SESSION_LEGACY_TELEGRAM_BOT_ID;
     if(!fromCurrentWorker && previous && previous!==botId){
         state.sentMessages={};state.sentMessageContexts={};
-        for(const field of ['pendingQuickChoices','pendingPostpone','pendingReminderEdit','pendingRecurringTaskEdit','lastSchedulableRequest','chatPromptWatchState'])delete state[field];
+        for(const field of ['pendingQuickChoices','pendingPostpone','pendingReminderEdit','pendingRecurringTaskEdit','lastSchedulableRequest','chatPromptWatchState','telegramOverviewFollowup'])delete state[field];
         if(Array.isArray(state.messageHistory))state.messageHistory=state.messageHistory.map((entry:any)=>{
             const next={...entry};for(const field of ['messageId','replyToMessageId','sourceMessageId','ui','uiRefresh'])delete next[field];return next;
         });

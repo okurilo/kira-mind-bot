@@ -1,5 +1,5 @@
 import { addAbortListener } from 'node:events';
-import { Api } from 'telegram';
+import { Api, utils, type TelegramClient } from 'telegram';
 import { FloodWaitError, RPCError } from 'telegram/errors';
 import bigInt from 'big-integer';
 import { initTelegramClient } from './telegram';
@@ -201,107 +201,151 @@ export async function readTelegramConversation(args: Record<string, unknown>, si
     const limit = Number(args.limit ?? 10);
     const pageLimit = options?.fullText ? TELEGRAM_FULL_HISTORY_PAGE : 20;
     if (!Number.isInteger(limit) || limit < 1 || limit > pageLimit) throw Error('Недопустимый размер страницы');
-    const since = Date.parse(range.since);
-    const until = Date.parse(range.until);
     checkSignal(signal);
     const client = await duringTelegramRead(signal, initTelegramClient);
     if (!client) throw Error('Telegram недоступен');
+    const { items, complete, next } = await readTelegramHistoryPage(client, chatId, chatId, range, limit, cursor, signal, options?.fullText);
+    return { ...range, chatId, items, cursor: args.cursor ?? null, complete, ...(next ? { nextCursor: encode(next) } : {}) };
+}
+
+function historyMessage(m: Api.Message, fullText = false) {
+    const original = String(m.message ?? '');
+    const reply = m.replyTo && 'replyToMsgId' in m.replyTo ? m.replyTo : undefined;
+    const localReply = reply?.replyToMsgId && (!reply.replyToPeerId || m.peerId && utils.getPeerId(reply.replyToPeerId) === utils.getPeerId(m.peerId));
+    return { messageId: m.id, at: new Date(m.date * 1000).toISOString(), isOwn: Boolean(m.out),
+        senderId: m.fromId && 'userId' in m.fromId && m.fromId.userId != null ? String(m.fromId.userId) : undefined,
+        isForwarded: Boolean(m.fwdFrom), ...(m.fwdFrom ? { forwardSource: getGramJsForwardSource(m.fwdFrom) } : {}),
+        text: fullText ? original : original.slice(0, 1000), ...(!fullText && original.length > 1000 ? { textTruncated: true } : {}),
+        ...(m.media ? { mediaType: String(m.media.className ?? 'media').slice(0, 80) } : {}),
+        ...(localReply ? { replyToMessageId: reply.replyToMsgId } : {}) };
+}
+
+async function readTelegramHistoryPage(client: TelegramClient, peer: Api.TypeInputPeer | string, chatId: string,
+    range: ConversationRange, limit: number, cursor?: Cursor, signal?: AbortSignal, fullText = false) {
+    const since = Date.parse(range.since);
+    const until = Date.parse(range.until);
     checkSignal(signal);
-    const messages = await duringTelegramRead(signal, () => client.getMessages(chatId, { limit: limit + 1,
+    const messages = await duringTelegramRead(signal, () => client.getMessages(peer, { limit: limit + 1,
         ...(cursor ? { offsetId: cursor.messageId } : { offsetDate: Math.ceil(until / 1000) }) }));
     checkSignal(signal);
-    const items: Array<Record<string, unknown>> = [];
-    let last: any; let reachedStart = false; let chars = 0; let consumed = 0;
+    const items: Array<ReturnType<typeof historyMessage>> = [];
+    let last: Api.Message | undefined; let reachedStart = false; let chars = 0; let consumed = 0;
     let previousId = cursor?.messageId ?? Infinity;
-    for (const message of Array.from(messages).slice(0, limit)) {
-        const m = message as any;
+    for (const m of Array.from(messages).slice(0, limit)) {
         const ms = (m.date || 0) * 1000;
         if (ms < since) { reachedStart = true; break; }
-        if (!Number.isSafeInteger(m.id) || m.id <= 0 || options?.fullText && m.id >= previousId) throw Error('Некорректный ID сообщения');
+        if (!Number.isSafeInteger(m.id) || m.id <= 0 || fullText && m.id >= previousId) throw Error('Некорректный ID сообщения');
         if (ms >= until) { last = m; consumed++; previousId = m.id; continue; }
-        const original = String(m.message ?? '');
-        const item = { messageId: m.id, at: new Date(ms).toISOString(), isOwn: Boolean(m.out),
-            senderId: m.fromId?.userId != null ? String(m.fromId.userId) : undefined,
-            isForwarded: Boolean(m.fwdFrom), ...(m.fwdFrom ? { forwardSource: getGramJsForwardSource(m.fwdFrom) } : {}),
-            text: options?.fullText ? original : original.slice(0, 1000), ...(!options?.fullText && original.length > 1000 ? { textTruncated: true } : {}),
-            ...(m.media ? { mediaType: String(m.media.className ?? 'media').slice(0, 80) } : {}),
-            ...(m.replyTo?.replyToMsgId ? { replyToMessageId: m.replyTo.replyToMsgId } : {}) };
+        const item = historyMessage(m, fullText);
         const size = JSON.stringify(item).length;
-        if (!options?.fullText && items.length && chars + size > 7000) break;
+        if (!fullText && items.length && chars + size > 7000) break;
         items.push(item); chars += size; last = m; consumed++; previousId = m.id;
     }
     // The first unconsumed message can already establish the lower boundary.
     const nextDate = messages[consumed]?.date;
     const nextBeforeStart = typeof nextDate === 'number' && nextDate > 0 && nextDate * 1000 < since;
     const more = !reachedStart && !nextBeforeStart && messages.length > consumed;
-    const nextCursor = more && last ? encode({ ...range, kind: 'history', peer: chatId, messageId: last.id, date: last.date }) : undefined;
-    return { ...range, chatId, items, cursor: args.cursor ?? null, complete: !more, ...(nextCursor ? { nextCursor } : {}) };
+    const next = more && last ? { ...range, kind: 'history' as const, peer: chatId, messageId: last.id, date: last.date } : undefined;
+    return { items, complete: !more, next };
 }
 
 const PRIVATE_OVERVIEW_PAGES = 12;
+const PRIVATE_OVERVIEW_PAGE_ITEMS = 5;
 const PRIVATE_OVERVIEW_CHARS = 9_000;
 const PRIVATE_OVERVIEW_MS = 35_000;
 const UNAVAILABLE_DIALOG_ERRORS = new Set(['PEER_ID_INVALID', 'CHANNEL_PRIVATE']);
 
-type OverviewPage = Awaited<ReturnType<typeof readTelegramConversation>> & { chatTitle: string };
+type OverviewPage = Omit<Awaited<ReturnType<typeof readTelegramConversation>>, 'nextCursor'> & { chatTitle: string };
+type DialogHistory = { page: OverviewPage; peer: Api.TypeInputPeer | string; next?: Cursor };
+
+function trimOverviewMessage(item: OverviewPage['items'][number], limit: number) {
+    return item.text.length <= limit ? item : { ...item, text: item.text.slice(0, limit), textTruncated: true };
+}
+
+function overviewChatTitle(title: string | undefined) {
+    return (title || 'Без названия').slice(0, 200).replace(/[\p{Cc}\p{Cs}]/gu, ' ');
+}
+
+function packOverviewPages(histories: readonly OverviewPage[]) {
+    const pages = histories.map(history => ({ ...history, items: [] as OverviewPage['items'], complete: false }));
+    let size = JSON.stringify(pages).length;
+    const itemSize = (item: OverviewPage['items'][number]) => JSON.stringify(item).length;
+    // Reserve room for the first two adjacent messages across chats, including
+    // their identity and direction. Smaller histories leave room for their neighbors.
+    const priority = histories.flatMap(history => history.items.slice(0, 2));
+    const commas = priority.length - histories.filter(history => history.items.length).length;
+    const requiredSize = (limit: number) => priority.reduce((total, item) => total + itemSize(trimOverviewMessage(item, limit)), size + commas);
+    let min = requiredSize(1000) <= PRIVATE_OVERVIEW_CHARS ? 1000 : 0;
+    let max = 1000;
+    while (min < max) {
+        const limit = Math.ceil((min + max) / 2);
+        if (requiredSize(limit) <= PRIVATE_OVERVIEW_CHARS) min = limit;
+        else max = limit - 1;
+    }
+
+    const deepest = Math.max(0, ...histories.map(history => history.items.length));
+    for (let index = 0; index < deepest; index++) {
+        for (const [chat, history] of histories.entries()) {
+            const page = pages[chat];
+            const message = history.items[index];
+            if (!message || page.items.length !== index) continue;
+            const item = index < 2 ? trimOverviewMessage(message, min) : message;
+            const added = itemSize(item) + Number(index > 0);
+            if (size + added > PRIVATE_OVERVIEW_CHARS) continue;
+            page.items.push(item);
+            size += added;
+        }
+    }
+    for (const [chat, page] of pages.entries()) {
+        const history = histories[chat];
+        page.complete = history.complete && page.items.length === history.items.length;
+    }
+    return pages;
+}
 
 export async function readTelegramPrivateOverview(args: Record<string, unknown>, signal: AbortSignal) {
     const range = conversationRange(args);
     const deadline = AbortSignal.timeout(PRIVATE_OVERVIEW_MS);
     const readSignal = AbortSignal.any([signal, deadline]);
-    const pages: OverviewPage[] = [];
     const found = new Set<string>();
-    const started = new Set<string>();
-    const completed = new Set<string>();
-    const pending: OverviewPage[] = [];
+    const histories: OverviewPage[] = [];
+    const pending: DialogHistory[] = [];
     const unavailable = new Set<string>();
     let catalogueComplete = false;
+    let textBudgetReached = false;
     let phase: 'catalogue' | 'history' = 'catalogue';
-    let reason: 'catalogue_limit' | 'history_limit' | 'timeout' | 'source' | 'rate_limit' = 'history_limit';
-    let chars = 0;
+    let reason: 'catalogue_limit' | 'history_limit' | 'text_limit' | 'dialog_unavailable' | 'timeout' | 'source' | 'rate_limit' = 'history_limit';
     let attempts = 0;
     const since = Date.parse(range.since);
 
-    async function read(chatId: string, chatTitle: string, cursor?: string) {
+    async function read(client: TelegramClient, history: DialogHistory) {
         phase = 'history';
         attempts++;
-        let history: Awaited<ReturnType<typeof readTelegramConversation>>;
+        const { page, peer, next: cursor } = history;
+        let batch: Awaited<ReturnType<typeof readTelegramHistoryPage>>;
         try {
-            history = await readTelegramConversation({ ...range, chatId, cursor, limit: cursor ? 5 : 1 }, readSignal);
+            batch = await readTelegramHistoryPage(client, peer, page.chatId, range, PRIVATE_OVERVIEW_PAGE_ITEMS, cursor, readSignal);
         } catch (error) {
             if (!(error instanceof RPCError) || !UNAVAILABLE_DIALOG_ERRORS.has(error.errorMessage)) throw error;
-            unavailable.add(chatId);
-            return true;
+            unavailable.add(page.chatId);
+            return;
         }
-        const page = { ...history, chatTitle };
-        if (!page.complete && (!page.nextCursor || page.nextCursor === cursor)) throw Error('telegram_overview_invalid_page');
-        let size = JSON.stringify(page).length + 1;
-        const fits = chars + size <= PRIVATE_OVERVIEW_CHARS;
-        if (!fits) {
-            page.complete = false;
-            delete page.nextCursor;
-            while (page.items.length && chars + size > PRIVATE_OVERVIEW_CHARS) {
-                page.items.pop();
-                size = JSON.stringify(page).length + 1;
-            }
-            if (!page.items.length) return false;
-        }
-        chars += size;
-        pages.push(page);
-        started.add(chatId);
-        if (page.complete) completed.add(chatId);
-        else if (fits) pending.push(page);
-        return fits;
+        if (!batch.complete && (!batch.next || cursor && batch.next.messageId >= cursor.messageId)) throw Error('telegram_overview_invalid_page');
+        if (!cursor) histories.push(page);
+        page.items.push(...batch.items);
+        page.complete = batch.complete;
+        history.next = batch.next;
+        if (batch.next) pending.push(history);
     }
 
     try {
-        const client = await duringTelegramRead(readSignal, initTelegramClient);
+        const client = await duringTelegramRead(readSignal, () => initTelegramClient({ preloadContacts: false }));
         if (!client) throw Error('Telegram недоступен');
         const dialogs = client.iterDialogs({ limit: CATALOG_LIMIT + 1, ignorePinned: false })[Symbol.asyncIterator]();
         let scanned = 0;
         // Read the first page as soon as a suitable dialog is found. If the
         // next catalog RPC fails, earlier messages are already available.
-        while (attempts < PRIVATE_OVERVIEW_PAGES) {
+        while (true) {
             phase = 'catalogue';
             const next = await duringTelegramRead(readSignal, () => dialogs.next());
             if (next.done) {
@@ -323,25 +367,89 @@ export async function readTelegramPrivateOverview(args: Record<string, unknown>,
             const chatId = String(dialog.id);
             if (found.has(chatId)) continue;
             found.add(chatId);
-            if (!await read(chatId, String(dialog.title || 'Без названия').slice(0, 200))) break;
+            if (attempts === PRIVATE_OVERVIEW_PAGES) break;
+            const history = { peer: dialog.inputEntity ?? chatId,
+                page: { ...range, chatId, chatTitle: overviewChatTitle(dialog.title), items: [], cursor: null, complete: false } };
+            await read(client, history);
         }
         // Give every discovered dialog a first page before taking a second
         // one. Each continuation is queued at the tail.
         while (catalogueComplete && pending.length && attempts < PRIVATE_OVERVIEW_PAGES) {
-            const page = pending.shift()!;
-            if (!await read(page.chatId, page.chatTitle, page.nextCursor)) break;
+            if (JSON.stringify(histories).length >= PRIVATE_OVERVIEW_CHARS) {
+                textBudgetReached = true;
+                break;
+            }
+            await read(client, pending.shift()!);
         }
     } catch (error) {
         signal.throwIfAborted();
         reason = deadline.aborted ? 'timeout' : error instanceof FloodWaitError ? 'rate_limit' : 'source';
     }
+    signal.throwIfAborted();
+    const pages = packOverviewPages(histories);
+    const completed = pages.filter(page => page.complete).length;
     const truncated = pages.some(page => page.items.some(item => item.textTruncated));
-    const complete = catalogueComplete && completed.size === found.size && !truncated && reason === 'history_limit';
-    const allHistoriesChecked = catalogueComplete && completed.size + unavailable.size === found.size;
-    const stopReason = reason === 'history_limit' && allHistoriesChecked
-        ? unavailable.size ? 'dialog_unavailable' : 'text_limit' : reason;
-    return { ...range, pages, catalogueComplete, found: found.size, started: started.size, completed: completed.size,
-        unavailable: unavailable.size, truncated, complete, ...(complete ? {} : { reason: stopReason, phase }) };
+    const complete = catalogueComplete && completed === found.size && !truncated && reason === 'history_limit';
+    if (!complete && reason === 'history_limit') {
+        if (textBudgetReached || pages.some((page, index) => page.items.length < histories[index].items.length)) reason = 'text_limit';
+        else if (catalogueComplete && completed + unavailable.size === found.size) reason = unavailable.size ? 'dialog_unavailable' : 'text_limit';
+    }
+    return { ...range, pages, catalogueComplete, found: found.size, started: histories.length, completed,
+        unavailable: unavailable.size, truncated, complete, ...(complete ? {} : { reason, phase }) };
 }
 
 export type TelegramPrivateOverview = Awaited<ReturnType<typeof readTelegramPrivateOverview>>;
+
+export type TelegramPrivateOverviewSource = Omit<TelegramPrivateOverview, 'pages'> & {
+    chats: Array<{ chatId: string; complete: boolean; messages: Array<{ messageId: number; textLength?: number }> }>;
+};
+
+/** Only source identities and coverage are needed between user turns. */
+export function telegramPrivateOverviewSource({ pages, ...coverage }: TelegramPrivateOverview): TelegramPrivateOverviewSource {
+    return { ...coverage, chats: pages.filter(page => page.items.length).map(({ chatId, complete, items }) => ({ chatId, complete,
+        messages: items.map(item => ({ messageId: item.messageId, ...(item.textTruncated ? { textLength: item.text.length } : {}) })),
+    })) };
+}
+
+/** Resolve the original source IDs in a single non-channel Telegram request. */
+export async function rereadTelegramPrivateOverview(source: TelegramPrivateOverviewSource, signal: AbortSignal): Promise<TelegramPrivateOverview | undefined> {
+    signal.throwIfAborted();
+    const readSignal = AbortSignal.any([signal, AbortSignal.timeout(PRIVATE_OVERVIEW_MS)]);
+    try {
+        const { chats, ...coverage } = source;
+        const range = conversationRange(coverage);
+        const since = Date.parse(range.since), until = Date.parse(range.until);
+        const ids = chats.flatMap(chat => chat.messages.map(item => item.messageId));
+        if (!ids.length || chats.length > PRIVATE_OVERVIEW_PAGES || ids.length > PRIVATE_OVERVIEW_PAGES * PRIVATE_OVERVIEW_PAGE_ITEMS ||
+            new Set(ids).size !== ids.length || new Set(chats.map(chat => chat.chatId)).size !== chats.length ||
+            ids.some(id => !Number.isSafeInteger(id) || id <= 0 || id > 0x7fff_ffff) ||
+            chats.some(chat => !/^\d{1,16}$/u.test(chat.chatId) || chat.chatId === '777000' || !chat.messages.length ||
+                chat.messages.some(({ textLength }) => textLength !== undefined &&
+                    (!Number.isSafeInteger(textLength) || textLength < 0 || textLength > 1000)))) return undefined;
+        const client = await duringTelegramRead(readSignal, () => initTelegramClient({ preloadContacts: false }));
+        if (!client) return undefined;
+        const rows = await duringTelegramRead(readSignal, () => client.getMessages(undefined, { ids }));
+        const byId = new Map(Array.from(rows).filter(row => row?.peerId instanceof Api.PeerUser).map(row => [row.id, row]));
+        const pages: OverviewPage[] = [];
+        for (const chat of chats) {
+            const items: OverviewPage['items'] = [];
+            let chatTitle = 'Без названия';
+            for (const pointer of chat.messages) {
+                const row = byId.get(pointer.messageId);
+                if (!row || !(row.peerId instanceof Api.PeerUser) || String(row.peerId.userId) !== chat.chatId ||
+                    !Number.isSafeInteger(row.date) || row.date * 1000 < since || row.date * 1000 >= until ||
+                    !(row.chat instanceof Api.User) || String(row.chat.id) !== chat.chatId ||
+                    telegramDialogScope({ id: chat.chatId, isUser: true, entity: row.chat }) !== 'private') return undefined;
+                chatTitle = overviewChatTitle(utils.getDisplayName(row.chat));
+                const item = historyMessage(row);
+                items.push(pointer.textLength === undefined ? item : trimOverviewMessage(item, pointer.textLength));
+            }
+            pages.push({ ...range, chatId: chat.chatId, chatTitle, items, cursor: null, complete: chat.complete });
+        }
+        if (JSON.stringify(pages).length > PRIVATE_OVERVIEW_CHARS) return undefined;
+        return { ...coverage, pages };
+    } catch {
+        signal.throwIfAborted();
+        return undefined;
+    }
+}

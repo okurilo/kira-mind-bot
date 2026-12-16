@@ -3,12 +3,107 @@
 // Opt-in paid eval in the configured account container. Only fictional data is
 // given to models. Stage the built dist and skills under a temporary directory;
 // pass --runtime /tmp/<stage>/dist. No Telegram, memory, session or setting writes.
+// Add --overview-followup-only to run only the synthetic clarification cases.
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 
+async function evaluateOverviewFollowup(load, infer, modelCalls) {
+    const { Api } = require('telegram');
+    const bigInt = require('big-integer');
+    const telegram = load('services/telegram');
+    const kernel = load('orchestration/runtime/kernel');
+    const completion = load('ai/chatCompletion');
+    completion.createChatCompletionForTask = async (task, request) => ({
+        choices: [{ message: { content: await infer(task, request, false) } }],
+    });
+    const { classifyMessage } = load('orchestrator');
+    const { hasTelegramHistoryRequest } = load('utils/knowledgeSource');
+    const { findTelegramOverviewFollowup, rememberTelegramOverview, requestsTelegramOverviewFollowup } =
+        load('orchestration/runtime/telegramOverviewFollowup');
+    load('services/mcp/config').readMcpConfig = () => ({});
+    load('services/mcp/config').mcpClassifierContext = () => '';
+    load('utils/llmCache').llmCache.get = () => undefined;
+
+    const now = Date.now();
+    const at = Math.floor(now / 1000) - 60;
+    const range = { since: new Date((at - 300) * 1000).toISOString(), until: new Date((at + 1) * 1000).toISOString() };
+    const chat = new Api.User({ id: bigInt(81062), firstName: 'Лада', lastName: 'Тестовая' });
+    const source = 'Моя знакомая заберёт пробники после репетиции.';
+    const row = { id: 21, date: at, message: source, out: false, peerId: new Api.PeerUser({ userId: chat.id }), chat };
+    const previousAnswer = 'В чате «Лада Тестовая» сказали, что твоя знакомая заберёт пробники.';
+    const history = [{ role: 'user', content: 'Что нового в личных чатах?', timestamp: new Date(now - 2000) },
+        { role: 'bot', content: previousAnswer, timestamp: new Date(now - 500) }];
+    const ctx = { from: { id: 101 }, chat: { id: 101, type: 'private' }, sessionStorageKey: 'api:synthetic-eval',
+        session: { messageHistory: [], reminders: [], domains: {}, dialogueSummary: '', lastSummarizedIndex: -1 } };
+    rememberTelegramOverview(ctx, previousAnswer, { ...range, catalogueComplete: true, found: 1, started: 1, completed: 1,
+        unavailable: 0, truncated: false, complete: true, pages: [{ ...range, chatId: '81062', chatTitle: 'Лада Тестовая',
+            cursor: null, complete: true, items: [{ messageId: row.id, at: new Date(at * 1000).toISOString(), isOwn: false, isForwarded: false, text: source }] }],
+    }, now - 1000);
+    ctx.session = JSON.parse(JSON.stringify(ctx.session));
+    const overview = findTelegramOverviewFollowup(ctx, history);
+    assert.ok(overview);
+    let rereads = 0;
+    telegram.initTelegramClient = async options => {
+        assert.deepEqual(options, { preloadContacts: false });
+        return { getMessages: async (peer, request) => {
+            assert.equal(peer, undefined);
+            assert.deepEqual(request, { ids: [row.id] });
+            rereads++;
+            return [row];
+        } };
+    };
+
+    const fixtures = [
+        ['linked-identity', 'А чья знакомая заберёт пробники и как её зовут?', true],
+        ['new-topic', 'А что означает выдержка в фотографии?', false],
+        ['new-period', 'А что за прошлую неделю было в личных чатах?', false],
+        ['without-telegram', 'По самой сводке, без Telegram, скажи, чья знакомая заберёт пробники.', false],
+    ];
+    let failed = 0;
+    for (const [id, message, linked] of fixtures) {
+        let standard;
+        let quick;
+        for (const task of ['intentClassification', 'fastDialogue']) {
+            const classification = await classifyMessage(message, false, '', history, undefined, task === 'fastDialogue' ? {} : undefined,
+                undefined, undefined, undefined, overview);
+            const routesToSource = requestsTelegramOverviewFollowup(classification);
+            const requestsHistory = hasTelegramHistoryRequest(classification);
+            const ok = linked ? routesToSource && classification.details.memoryNeed === 'none' && classification.details.memoryTask === 'none' &&
+                (task !== 'fastDialogue' || classification.fastReply?.mode === 'route') :
+                classification.details.telegramOverviewFollowup !== true && requestsHistory === (id === 'new-period');
+            if (!ok) failed++;
+            if (task === 'intentClassification') standard = classification;
+            else quick = classification;
+            console.log(JSON.stringify({ phase: 'overview-followup-classification', task, id, ok, routesToSource, requestsHistory }));
+        }
+        if (linked && requestsTelegramOverviewFollowup(standard)) {
+            const result = await kernel.runKiraRuntime({ ctx, message, isForwarded: false, forwardFrom: '', messageHistory: history,
+                classification: standard, enrichedContextFromMemory: '' }, { persist: async () => {} });
+            const text = result.responseText || '';
+            const namesChatParticipant = /знакомая\s+(?:именно\s+)?Лад|Лада.{0,80}(?:сво[её]й|свою|е[ёе])\s+знаком/iu.test(text);
+            const leavesThirdPersonUnnamed = /(?:имя|как е[ёе] зовут|кто (?:она|эта знакомая)).{0,80}(?:не\s+(?:указ|назв|извест|упомина|уточн|ясно)|неясно|нельзя (?:понять|установить)|нет)|не\s+(?:назв|указ|упомина).{0,45}имени/iu.test(text);
+            const ok = result.operationStatus === 'ok' && rereads === 1 && namesChatParticipant && leavesThirdPersonUnnamed &&
+                !/(?:твоя|ваша) знакомая.{0,35}забер[её]т/iu.test(text);
+            if (!ok) failed++;
+            console.log(JSON.stringify({ phase: 'overview-followup-answer', id, ok, status: result.operationStatus, rereads }));
+        } else if (id === 'new-topic' && quick.details.telegramOverviewFollowup !== true && !hasTelegramHistoryRequest(quick)) {
+            const readsBefore = rereads;
+            const text = quick.fastReply?.mode === 'answer' ? quick.fastReply.answer || '' : await infer('conversation', {
+                messages: [{ role: 'system', content: 'Кратко ответь на новый вопрос.' }, { role: 'user', content: message }],
+            }, false);
+            const ok = rereads === readsBefore && /(?:свет|затвор|экспозиц)/iu.test(text) && !/Лад[аы]|пробник|репетиц/iu.test(text);
+            if (!ok) failed++;
+            console.log(JSON.stringify({ phase: 'overview-followup-answer', id, ok, rereads: rereads - readsBefore }));
+        }
+    }
+    console.log(JSON.stringify({ phase: 'overview-followup-summary', failed, modelCalls: modelCalls(), syntheticOnly: true, settingsWrites: 0, realTelegramReads: 0 }));
+    assert.equal(failed, 0);
+}
+
 async function main() {
     if (!process.argv.includes('--live')) throw Error('Use --live inside the account container with a staged --runtime');
+    const followupOnly = process.argv.includes('--overview-followup-only');
     const root = process.env.KIRA_PLATFORM_DATA_DIR || '/app/accounts';
     const binding = JSON.parse(fs.readFileSync(path.join(root, 'import/current-account.json'), 'utf8'));
     let worker;
@@ -27,8 +122,9 @@ async function main() {
     finally { await db.end(); }
     const registry = JSON.parse(fs.readFileSync('/usr/src/app/admin-panel/src/ai-model-presets.json', 'utf8'));
     const routes = settings.AI_MODEL_POLICY ? JSON.parse(settings.AI_MODEL_POLICY).models : registry.presets[settings.AI_MODEL_PRESET || worker.AI_MODEL_PRESET || 'gpt-balanced'].models;
-    for (const task of ['intentClassification', 'fastDialogue', 'runtimePlanning', 'conversation'])
-        if (routes[task]?.provider !== 'openai') throw Error('Configured route unsupported; refusing model substitution');
+    const requiredTasks = ['intentClassification', 'fastDialogue', 'conversation', followupOnly ? 'complexReasoning' : 'runtimePlanning'];
+    for (const task of requiredTasks)
+        if (routes[task]?.provider !== 'openai') throw Error(`Configured route unsupported for ${task}; refusing model substitution`);
     const OpenAI = require('openai');
     const client = new OpenAI({ apiKey: worker.OPENAI_API_KEY, baseURL: worker.OPENAI_BASE_URL || undefined, maxRetries: 0 });
     Object.assign(process.env, { NODE_ENV: 'test', KIRA_BOT_TOKEN: '1234567890:abcdefghijklmnopqrstuvwxyzABCDE', OPENAI_API_KEY: 'synthetic',
@@ -51,6 +147,7 @@ async function main() {
     persistence.persistAgentRuntime = async () => {};
     let calls = 0;
     async function infer(task, request, json = true) {
+        if (routes[task]?.provider !== 'openai') throw Error('Configured route unsupported; refusing model substitution');
         calls++;
         const result = await client.chat.completions.create({ model: routes[task].model, messages: request.messages,
             ...(json ? { response_format: { type: 'json_object' } } : {}), reasoning_effort: 'none', max_completion_tokens: 3000, store: false }, { timeout: 60000 });
@@ -58,6 +155,7 @@ async function main() {
         return json ? JSON.parse(text) : text;
     }
     completion.createJsonChatCompletionForTask = (task, request) => infer(task, request);
+    if (followupOnly) return evaluateOverviewFollowup(load, infer, () => calls);
     const fixtures = [
         ['overview', 'Какие сегодня были переписки? Подготовь выжимку.', true],
         ['outgoing', 'С кем я сегодня общался в Телеграме? Учти и мои сообщения.', true],

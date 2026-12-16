@@ -11,20 +11,28 @@ import * as telegram from '../services/telegram';
 import { telegramReminderProposals } from '../services/telegramReminderProposals';
 import { getBufferStats, processBuffers, queueMessage } from '../services/reflectionModeService';
 import { MessageStore } from '../stores/MessageStore';
+import { AppDataSource } from '../data-source';
+import { config } from '../config';
+import { sendDaytimeReflection } from '../services/inboxGuardianScheduler';
 
 test('private Telegram events reach reflection after read receipt with DM reports off, including outgoing promises', async t => {
-    let reading = true, reflection = true;
+    let reading = true, reflection = true, daytime = false;
     const store = MessageStore.getInstance();
     t.after(() => store.clear());
     t.mock.method(features, 'isBackgroundFeatureEnabled', async (key: string) =>
-        key === 'telegramReading' ? reading : key === 'reflection' && reading && reflection);
+        key === 'telegramReading' ? reading : key === 'daytimeReflection' ? daytime : key === 'reflection' && reading && reflection);
     t.mock.method(settings, 'getSetting', async (_key: string, fallback: string) => fallback);
     t.mock.method(settings, 'setSetting', async () => {});
     t.mock.method(triage, 'needsPriorityReflection', async () => false);
     t.mock.method(telegramReminderProposals, 'context', async () => []);
     t.mock.method(telegramReminderProposals, 'applyReview', async () => {});
     const reviews: any[] = [];
-    t.mock.method(completion, 'createChatCompletionForTask', async (_task: string, params: any) => {
+    const daytimePrompts: string[] = [];
+    t.mock.method(completion, 'createChatCompletionForTask', async (task: string, params: any) => {
+        if (task === 'complexReasoning') {
+            daytimePrompts.push(params.messages[1].content);
+            return { choices: [{ message: { content: '{"items":[]}' } }] } as any;
+        }
         reviews.push(params.messages);
         return { choices: [{ message: { content: '{"useful":false}' } }] } as any;
     });
@@ -45,9 +53,9 @@ test('private Telegram events reach reflection after read receipt with DM report
     await subscribeToNewMessages();
     assert.equal(handlers.length, 6);
     const [incoming, outgoing, read] = handlers.slice(3);
-    function event(chatId: number, id: number, message: string, flags = {}) {
+    function event(chatId: number, id: number, message: string, flags = {}, replyTo?: Api.MessageReplyHeader) {
         const peer = new Api.User({ id: chatId as any, firstName: 'Альфа', ...flags });
-        return { isPrivate: true, message: { id, chatId, peerId: { userId: chatId }, message,
+        return { isPrivate: true, message: { id, chatId, peerId: { userId: chatId }, message, replyTo,
             date: Math.floor(Date.now()/1000) - 180, getSender: async () => peer, getChat: async () => peer } };
     }
     for (const handle of [incoming, outgoing]) {
@@ -57,11 +65,13 @@ test('private Telegram events reach reflection after read receipt with DM report
         await handle(event(103, 3, 'Избранное', { self: true }));
         await handle(event(104, 4, 'Удалён', { deleted: true }));
     }
-    await outgoing(event(105, 6, 'Да'));
-    await outgoing(event(105, 6, 'Да'));
-    incoming(event(105, 5, 'Завтра позвонишь?'));
+    const reply = event(105, 6, 'Да', {}, new Api.MessageReplyHeader({ replyToMsgId: 5 }));
+    await outgoing(reply);
+    await outgoing(reply);
+    incoming(event(105, 5, 'Завтра позвонишь?', {}, new Api.MessageReplyHeader({ replyToMsgId: 4 })));
     read({ peer: { userId: 105 }, maxId: 5 });
-    await outgoing(event(106, 7, 'Завтра заеду за ключами', { username: 'synthetic_sabbotina' }));
+    await outgoing(event(106, 7, 'Завтра заеду за ключами', { username: 'synthetic_sabbotina' },
+        new Api.MessageReplyHeader({ replyToMsgId: 5, replyToPeerId: new Api.PeerUser({ userId: 105 as any }) })));
     await new Promise(resolve => setImmediate(resolve));
     assert.ok(lastPersonalEventAt() instanceof Date);
     assert.equal(getBufferStats().totalMessages, 3);
@@ -71,6 +81,18 @@ test('private Telegram events reach reflection after read receipt with DM report
     assert.deepEqual(JSON.parse(reviews[0][1].content).newMessages.map((m: any) => [m.messageId, m.isOwn]), [[5, false], [6, true]]);
     assert.equal(JSON.parse(reviews[1][1].content).chatTitle, 'Альфа');
     assert.equal(JSON.parse(reviews[1][1].content).newMessages[0].text, 'Завтра заеду за ключами');
+    assert.equal(store.getMessages('106')[0].replyToMessageId, undefined);
+    const quietHours = config.kiraLifeProactiveQuietHoursEnabled;
+    config.kiraLifeProactiveQuietHoursEnabled = false;
+    t.after(() => { config.kiraLifeProactiveQuietHoursEnabled = quietHours; });
+    t.mock.method(AppDataSource, 'getRepository', () => ({ findOneBy: async () => null }));
+    daytime = true;
+    assert.equal(await sendDaytimeReflection({} as any, { chatId: '105', currentMessageIds: [5] }), false);
+    assert.equal(daytimePrompts.length, 1);
+    const messages = daytimePrompts[0].split('\n').filter(line => line.startsWith('{"messageId"'))
+        .map(line => JSON.parse(line));
+    assert.deepEqual(messages.map(({ messageId, isOwn, replyToMessageId }) => [messageId, isOwn, replyToMessageId]),
+        [[5, false, 4], [6, true, 5]]);
     reflection = false;
     await outgoing(event(107, 8, 'Без анализа'));
     reading = false;

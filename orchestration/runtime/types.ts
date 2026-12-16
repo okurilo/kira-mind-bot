@@ -1,4 +1,4 @@
-import type { BotContext, MessageHistory } from '../../types';
+import type { BotContext, ConversationReplyContext, MessageHistory } from '../../types';
 import type { MessageClassification, ProcessingResult } from '../../orchestrator';
 
 export type ToolEffect = 'read' | 'state' | 'external';
@@ -31,6 +31,7 @@ export interface KiraRuntimeInput {
     voiceReplyRequested?: boolean;
     suppressProgress?: boolean;
     recurringTaskRun?: boolean;
+    replyContext?: ConversationReplyContext;
     /** Server-bound media from this turn. Tool arguments cannot reference arbitrary paths/URLs. */
     images?: Buffer[];
     continuationAnswer?: string;

@@ -126,16 +126,35 @@ test('watcher polling delivers to the upgraded group and persists the new target
     t.mock.method(policy, 'withBackgroundAiTask', async (_a: any, _b: any, fn: any) => fn());
     t.mock.method(telegram, 'initTelegramClient', async () => ({ getMessages: async (source: any, options: any) => {
         reads++; assert.equal(String(source), watcher.sourceChatId); assert.equal(options.minId, 30);
-        return [{ id: 31, message: 'Синтетическая новая заявка', date: Math.floor(Date.now() / 1000), senderId: 81001 }];
+        const date = Math.floor(Date.now() / 1000);
+        return [
+            { id: 31, message: 'Синтетическая новая заявка', date, senderId: 81001,
+                sender: { firstName: 'Участник' }, fwdFrom: { fromName: 'Автор заявки' } },
+            { id: 32, message: 'Я подтверждаю заявку', date, senderId: 81002,
+                sender: { firstName: 'Участник' }, out: true, replyTo: { replyToMsgId: 31 } },
+        ];
     } }));
-    t.mock.method(ai, 'createJsonChatCompletionForTask', async () => { analyses++; return { match: true, shouldNotify: true, confidence: 0.95, summary: 'Синтетическая заявка' }; });
+    t.mock.method(ai, 'createJsonChatCompletionForTask', async (_task: string, req: any) => {
+        analyses++;
+        assert.match(req.messages[0].content, /Цитата и пересылка передают чужие слова; отправитель может их отдельно подтвердить/);
+        const transcript: string = req.messages[1].content.split('Новые сообщения для проверки:\n')[1];
+        const [forwarded, ownReply] = transcript.split('\n').map(line => JSON.parse(line));
+        assert.equal(forwarded.senderId, 81001);
+        assert.equal(forwarded.forwardSource, 'Автор заявки');
+        assert.equal(forwarded.isForwarded, true);
+        assert.equal(ownReply.senderId, 81002);
+        assert.equal(ownReply.isOwn, true);
+        assert.equal(ownReply.replyToMessageId, forwarded.messageId);
+        return { match: true, shouldNotify: true, confidence: 0.95, summary: 'Владелец подтвердил заявку из пересылки' };
+    });
     const f = fixture((_m, _b, i) => i === 1 ? migrated() : success);
     t.mock.method(telegramChatMigrations, 'resolve', (value: string | number) => f.migrations.resolve(value));
     await watchers.runOnePoll(f.api);
     assert.equal(reads, 1); assert.equal(analyses, 1);
     assert.deepEqual(f.calls.map(c => String(c.body.chat_id)), [OLD, NEW]);
+    assert.match(f.calls[1].body.text, /Владелец подтвердил заявку из пересылки/);
     const saved = JSON.parse(raw)[0]; assert.equal(saved.targetChatId, NEW);
-    assert.equal(saved.sourceChatId, watcher.sourceChatId); assert.equal(saved.lastReadMessageId, 31); assert.ok(saved.lastMatchedAt);
+    assert.equal(saved.sourceChatId, watcher.sourceChatId); assert.equal(saved.lastReadMessageId, 32); assert.ok(saved.lastMatchedAt);
     assert.equal((await watchers.listChatPromptWatchers())[0].targetChatId, NEW);
     await watchers.setChatPromptWatcherEnabled(watcher.id, false);
     assert.equal(JSON.parse(raw)[0].targetChatId, NEW); assert.equal(JSON.parse(raw)[0].enabled, false);

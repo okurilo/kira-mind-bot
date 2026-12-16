@@ -25,6 +25,7 @@ import {
 import { esc, paragraph } from '../utils/richMessage';
 import { RUNTIME_DATA_DIR } from '../utils/runtimeData';
 import { deliverTelegramResultWidget, canSendPrimaryTelegramWidget, sendPrimaryTelegramWidget } from '../generative-ui/telegram';
+import { bindTelegramOverviewSplitDelivery } from '../orchestration/runtime/telegramOverviewFollowup';
 
 // ── Константы ──────────────────────────────────────────────
 
@@ -90,9 +91,11 @@ export function storeSentMessageContext(
 }
 
 export async function replyAndStore(ctx: BotContext, text: string, options: any = {}) {
-    const msg = await sendMessage(ctx, text, options);
+    const partIds: number[] = [];
+    const msg = await sendMessage(ctx, text, options, ctx.session.telegramOverviewFollowup ? id => partIds.push(id) : undefined);
     storeSentMessageText(ctx, msg.message_id, text);
     storeSentMessageContext(ctx, msg.message_id, text);
+    if (partIds.length > 1) bindTelegramOverviewSplitDelivery(ctx, text, partIds);
     return msg;
 }
 

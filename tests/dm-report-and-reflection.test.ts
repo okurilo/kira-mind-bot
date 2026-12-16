@@ -117,7 +117,10 @@ describe("DM Report", () => {
                 assert.equal(input, peer);
                 assert.equal(options.minId, 3);
                 fetchedUnread += 1;
-                return [4, 5].map(id => new Api.Message({ id, peerId: peer, date: Math.floor(Date.now() / 1000), message: `m${id}`, out: false }));
+                return [4, 5].map(id => new Api.Message({ id, peerId: peer, date: Math.floor(Date.now() / 1000), message: `m${id}`, out: false,
+                    fromId: id === 4 ? new Api.PeerChannel({ channelId: bigInt(901) }) : undefined,
+                    replyTo: id === 5 ? new Api.MessageReplyHeader({ replyToMsgId: 4 }) : undefined,
+                    entities: id === 5 ? [new Api.MessageEntityBlockquote({ offset: 0, length: 2 })] : undefined }));
             },
         } as unknown as TelegramClient;
 
@@ -127,6 +130,10 @@ describe("DM Report", () => {
         assert.equal(requestedDialogLimit, config.dmReportDialogLimit);
         assert.deepEqual([...confirmed], [dmMessageKey("42", 4), dmMessageKey("42", 5)]);
         assert.equal(store.getMessages("42").find(item => item.id === 3)?.isRead, true);
+        assert.equal(store.getMessages("42").find(item => item.id === 4)?.hasUnknownSender, true);
+        assert.equal(store.getMessages("42").find(item => item.id === 5)?.replyToMessageId, 4);
+        assert.equal(store.getMessages("42").find(item => item.id === 5)?.hasNestedQuote, true);
+        assert.equal(store.getMessages("42").find(item => item.id === 5)?.hasUnknownSender, false);
     });
 });
 
@@ -232,16 +239,17 @@ describe("Inbox Guardian reflection", () => {
         assert.ok(selected.some(item => item.id === focused.id));
     });
 
-    test("daytime reflection only accepts incoming messages as its new fragment", () => {
+    test("daytime reflection accepts direct incoming messages as its new fragment", () => {
         const incoming = message(301, 2);
         const outgoing = { ...message(302, 1), isOwn: true };
+        const forwarded = { ...message(303, 1), isForwarded: true };
 
         assert.deepEqual(
-            [...selectIncomingDaytimeFocusIds([outgoing, incoming], [incoming.id, outgoing.id])],
+            [...selectIncomingDaytimeFocusIds([outgoing, incoming, forwarded], [incoming.id, outgoing.id, forwarded.id])],
             [incoming.id],
         );
         assert.deepEqual(
-            [...selectIncomingDaytimeFocusIds([outgoing, incoming], [outgoing.id])],
+            [...selectIncomingDaytimeFocusIds([outgoing, incoming, forwarded], [outgoing.id, forwarded.id])],
             [],
         );
     });
@@ -255,6 +263,25 @@ describe("Inbox Guardian reflection", () => {
         } finally {
             config.daytimeReflectionEnabled = original;
         }
+    });
+
+    test("daytime reflection skips model usage when only a forward triggered it", async t => {
+        const chatId = "synthetic-forward-chat";
+        const store = MessageStore.getInstance();
+        const quietHours = config.kiraLifeProactiveQuietHoursEnabled;
+        config.kiraLifeProactiveQuietHoursEnabled = false;
+        t.after(() => {
+            config.kiraLifeProactiveQuietHoursEnabled = quietHours;
+            store.clear();
+        });
+        store.addMessage(chatId, { ...message(401, 3, chatId), isForwarded: true });
+        const feature = t.mock.method(features, 'isBackgroundFeatureEnabled', async () => true);
+        const model = t.mock.method(completion, 'createChatCompletionForTask', async () => {
+            throw Error('A forwarded trigger has no eligible evidence');
+        });
+        assert.equal(await sendDaytimeReflection({} as never, { chatId, currentMessageIds: [401] }), false);
+        assert.equal(feature.mock.callCount(), 1);
+        assert.equal(model.mock.callCount(), 0);
     });
 
     test("daytime reflection requires a critical signal and allows only two cards per day", () => {
@@ -330,21 +357,31 @@ test("evening report reads personal history after restart without dmReport and r
             assert.equal(target, peer);
             assert.equal(currentAccountAiOperation()?.background, true);
             assert.deepEqual(opts, { limit: 12 });
-            return [new Api.Message({ id: 72, peerId: peer, date, message: 'Да, пришлю завтра', out: true }),
+            return [new Api.Message({ id: 73, peerId: peer, date, message: 'Я уже отправила файл',
+                    fwdFrom: new Api.MessageFwdHeader({ fromName: 'Тестовый автор', date }) }),
+                new Api.Message({ id: 72, peerId: peer, date, message: 'Да, пришлю завтра', out: true,
+                    replyTo: new Api.MessageReplyHeader({ replyToMsgId: 71 }) }),
                 new Api.Message({ id: 71, peerId: peer, date, message: 'Пришли документ', out: false })];
         },
     }));
     let analyses = 0;
     t.mock.method(completion, 'createChatCompletionForTask', async (_task: unknown, req: any) => {
-        assert.match(req.messages[1].content.replace(/\n/g, " "), /"messageId":71.*"isOwn":false.*Пришли документ.*"messageId":72.*"isOwn":true.*пришлю завтра/);
+        assert.match(req.messages[0].content, /кому адресована просьба и кто явно взялся её выполнить/);
+        assert.match(req.messages[0].content, /Цитата и пересылка передают чужие слова/);
+        const transcript = req.messages[1].content.replace(/\n/g, " ");
+        assert.match(transcript, /"messageId":71.*"author":"Контакт".*"isOwn":false.*Пришли документ.*"messageId":72.*"author":"Владелец".*"isOwn":true.*"replyToMessageId":71.*пришлю завтра/);
+        assert.match(transcript, /"messageId":73.*"isForwarded":true.*"forwardSource":"Тестовый автор".*уже отправила файл/);
         if (++analyses === 1) throw Error('Temporary outage');
-        const items = [{ chatId: "42", observation: "Обещал прислать документ", whyImportant: "Документ ждут",
+        const items = [{ chatId: "42", observation: "Ты обещал прислать документ", whyImportant: "Документ ждут",
             kiraView: "Я бы подготовила заранее", suggestedAction: "Проверить файл", sourceMessageIds: [71, 72],
             signalType: "commitment", confidence: .96 }];
         return { choices: [{ message: { content: JSON.stringify({ items }) } }] };
     });
     const deliveries: number[] = [];
-    t.mock.method(rich, 'sendStructured', async (_api: any, recipient: number) => { deliveries.push(recipient); });
+    t.mock.method(rich, 'sendStructured', async (_api: any, recipient: number, blocks: unknown) => {
+        assert.match(JSON.stringify(blocks), /Контакт.*Ты обещал прислать документ/);
+        deliveries.push(recipient);
+    });
     const bot = { api: {} } as never;
     for (let failure = 0; failure < 3; failure++) {
         await runGuardian(bot);

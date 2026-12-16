@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { TelegramSecretaryOpinion } from '../ai/telegramReminderReview';
 import { USER_TIMEZONE } from '../constants';
 import type { TelegramReminderProposal } from '../services/telegramReminderProposals';
 import { renderFallbackHtml, renderPlainText, renderRichHtml } from '../utils/richMessage';
@@ -11,18 +12,29 @@ const proposal: TelegramReminderProposal = {
     sourceEvidence: [{ messageId: 7, quote: 'Приватная цитата' }],
     createdAt: 0, expiresAt: 1, status: 'pending', ownerId: 42,
 };
-const advice = 'Уточни <адрес> до выезда.';
+const ownerQuote = { messageId: 7, role: 'owner', quote: 'А если <макет> & ключ не готовы, можно приехать завтра?' } as const;
+const requestQuote = { messageId: 9, role: 'counterpart', quote: 'Я предпочитаю утро. Уточни, пожалуйста, срок.' } as const;
+const advice: TelegramSecretaryOpinion = {
+    kind: 'decision', anchorMessageId: 9, confidence: .98,
+    evidence: [ownerQuote, requestQuote],
+    participation: { ...requestQuote, type: 'direct_request' },
+    nextStep: 'clarify',
+};
 
-test('Private advice and reminder cards escape source and model text in both Telegram HTML formats', () => {
+test('Both cards attribute escaped source quotes and use the same server template', () => {
+    const withFreeText = { ...advice, text: 'Ты выбрал утро.' };
     for (const render of [renderRichHtml, renderFallbackHtml]) {
-        const adviceOnly = render(secretaryBlocks(proposal.chatTitle, advice));
-        const combined = render(proposalBlocks(proposal, advice));
+        const adviceOnly = render(secretaryBlocks(proposal.chatTitle, withFreeText));
+        const combined = render(proposalBlocks(proposal, withFreeText));
         for (const card of [adviceOnly, combined]) {
             assert.match(card, /Лена &lt;Альфа&gt;/);
-            assert.match(card, /Уточни &lt;адрес&gt; до выезда/);
+            assert.match(card, /А если &lt;макет&gt; &amp; ключ не готовы, можно приехать завтра\?[^\n]*Ты написал\(а\)/);
+            assert.match(card, /Я предпочитаю утро\. Уточни, пожалуйста, срок\.[^\n]*Собеседник написал\(а\)/);
+            assert.match(card, /Уточни детали, если вопрос ещё открыт\./);
             assert.doesNotMatch(card, /Приватная цитата/);
+            assert.doesNotMatch(card, /Ты выбрал/);
         }
-        assert.doesNotMatch(adviceOnly, /напоминание|макет/);
+        assert.doesNotMatch(adviceOnly, /напоминание|Забрать/);
         assert.match(combined, /Забрать &lt;макет&gt; &amp; ключ/);
         assert.match(combined, /Предлагаю напомнить/);
         assert.ok(combined.includes(USER_TIMEZONE));
@@ -31,12 +43,15 @@ test('Private advice and reminder cards escape source and model text in both Tel
 });
 
 test('Plain fallback keeps the action and agreed time separate from optional advice', () => {
-    const card = renderPlainText(proposalBlocks({ ...proposal, timing: 'explicit' }, '  '));
+    const card = renderPlainText(proposalBlocks({ ...proposal, timing: 'explicit' }));
     assert.ok(card.includes(proposal.text));
     assert.doesNotMatch(card, /Предлагаю/);
     const time = new Date(proposal.remindAt).toLocaleTimeString('ru-RU', {
         timeZone: USER_TIMEZONE, hour: '2-digit', minute: '2-digit',
     });
     assert.ok(card.includes(time));
-    assert.ok(renderPlainText(secretaryBlocks('', advice)).includes('Личная переписка'));
+    const plainAdvice = renderPlainText(secretaryBlocks('', advice));
+    assert.ok(plainAdvice.includes('Личная переписка'));
+    assert.ok(plainAdvice.includes(ownerQuote.quote));
+    assert.ok(plainAdvice.includes(requestQuote.quote));
 });
