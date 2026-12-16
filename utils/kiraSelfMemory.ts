@@ -845,6 +845,32 @@ export async function searchKiraSelfEventsByQuery(query: string, limit = 3): Pro
     .map((item) => item.event);
 }
 
+function trimSelfEvents(events: KiraSelfEvent[], now: number): KiraSelfEvent[] {
+  const limit = 200;
+  const excess = events.length - limit;
+  if (excess <= 0) return events;
+
+  // Keep the full recent day and prefer one older dialogue scene per three-hour period.
+  const cutoff = now - 24 * 60 * 60_000;
+  const periodMs = 3 * 60 * 60_000;
+  const scenePeriods = new Map<number, number>();
+  const redundant: number[] = [];
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event?.source !== "conversation" || typeof event.characterScene !== "string" || !event.characterScene.trim()) continue;
+    const time = Date.parse(event.date);
+    if (!Number.isFinite(time) || time >= cutoff) continue;
+    const period = Math.floor(time / periodMs);
+    const kept = scenePeriods.get(period);
+    if (kept === undefined || time > Date.parse(events[kept].date)) {
+      if (kept !== undefined) redundant.push(kept);
+      scenePeriods.set(period, index);
+    } else redundant.push(index);
+  }
+  const removed = new Set(redundant.slice(-excess));
+  return events.filter((_, index) => !removed.has(index)).slice(-limit);
+}
+
 export async function addKiraSelfEvent(input: {
   description: string;
   type?: KiraSelfEventType;
@@ -870,7 +896,7 @@ export async function addKiraSelfEvent(input: {
     };
 
     data.events.push(event);
-    data.events = data.events.slice(-200);
+    data.events = trimSelfEvents(data.events, date.getTime());
 
     const thoughts = [...data.state.recentThoughts];
     if (input.thought?.trim()) thoughts.unshift(input.thought.trim());
@@ -936,7 +962,7 @@ function applyEvolveKiraSelfStateMutation(
       source,
       characterScene: input.event.characterScene,
     });
-    data.events = data.events.slice(-200);
+    data.events = trimSelfEvents(data.events, Date.parse(now));
   }
 
   const thoughts = [...data.state.recentThoughts];

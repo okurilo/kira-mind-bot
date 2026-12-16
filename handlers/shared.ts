@@ -432,6 +432,8 @@ export async function sendResultToUser(
     if (result.characterMomentGrounded && result.operationStatus !== 'failed' &&
         entry?.role === 'bot' && entry.content === result.responseText) {
         entry.characterMoment = true;
+        entry.messageId = sent.message_id;
+        if (result.characterEpisodeDates) entry.characterEpisodeDates = result.characterEpisodeDates;
         if (ctx.session.messageHistory[0] === entry) delete ctx.session.memoryRecallFocus;
     }
     if (!primary) await deliverTelegramResultWidget(ctx, result, sent.message_id);

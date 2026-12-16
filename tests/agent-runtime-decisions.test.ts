@@ -111,6 +111,29 @@ describe('optional Decisions routing adapter', () => {
         });
     });
 
+    test('photo follow-up is resolved in the same decision only for personal photos', async t => {
+        t.mock.method(resolver, 'resolveModelForTaskAsync', async () => ({ presetName: 'gpt-balanced', modelRef: { provider: 'openai', model: 'synthetic-classifier' } }) as any);
+        let moment = 'photo', probability = .95;
+        const call = t.mock.method(decisionAdapter, 'createDecision', async () => ({ model: 'gpt-6-luna', answers: [
+            { type: 'choice', name: 'intent', choice: moment === 'talk' ? 'РАЗГОВОР' : 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ', confidence: .95 },
+            { type: 'choice', name: 'character_moment', choice: moment },
+            { type: 'predicate', name: 'photo_follow_up', probability },
+            { type: 'choice', name: 'memory', choice: 'none' }, { type: 'choice', name: 'complexity', choice: 'routine' }, { type: 'choice', name: 'role', choice: 'none' },
+        ] }));
+        await enabled(async () => {
+            assert.equal((await classifyWithDecisions('Да, покажи мастерскую'))?.details.photoFollowUp, true);
+            moment = 'selfie';
+            probability = .05;
+            assert.equal((await classifyWithDecisions('Сделай новое селфи'))?.details.photoFollowUp, false);
+            moment = 'talk';
+            probability = .99;
+            assert.equal((await classifyWithDecisions('Как проходит вечер?'))?.details.photoFollowUp, undefined);
+        });
+        assert.equal(call.mock.callCount(), 3);
+        const request = call.mock.calls[0].arguments[0] as { questions: { type: string; name: string }[] };
+        assert.ok(request.questions.some(q => q.type === 'predicate' && q.name === 'photo_follow_up'));
+    });
+
     test('carries MCP source selection in the same categorical request without inventing arguments', async t => {
         t.mock.method(resolver, 'resolveModelForTaskAsync', async () => ({ presetName: 'gpt-balanced', modelRef: { provider: 'openai', model: 'synthetic-classifier' } }) as any);
         const call = t.mock.method(decisionAdapter, 'createDecision', async () => ({ model: 'gpt-6-luna', answers: [

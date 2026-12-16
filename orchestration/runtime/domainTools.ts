@@ -256,7 +256,8 @@ export function domainTools(): ToolDefinition[] {
                     prompt,
                     context.isForwarded, context.forwardFrom, context.messageHistory, context.memoryContext,
                     context.recurringTaskRun ? undefined : context.ctx, moment, context.signal, context.replyContext,
-                    personal && prompt !== context.message.trim() ? context.message : undefined));
+                    personal && prompt !== context.message.trim() ? context.message : undefined,
+                    context.classification.details.photoFollowUp));
             },
         },
         {

@@ -163,6 +163,7 @@ export interface MessageClassification {
         /** Выбранный источник знаний до contact-memory и LLM-классификации. */
         knowledgeSource?: KnowledgeSource;
         characterMoment?: CharacterMoment;
+        photoFollowUp?: boolean;
         /** Аспекты внешнего запроса, которые должен покрыть веб-поиск. */
         requestedFacets?: KnowledgeSourceDecision['requestedFacets'];
     };
@@ -191,6 +192,7 @@ export interface ReminderCreationFailure {
 export interface ProcessingResult {
     photoReferenceNotice?: string;
     characterMomentGrounded?: boolean;
+    characterEpisodeDates?: string[];
     awaitingDeferredResult?: boolean;
     fastResponse?: boolean;
     dialogueJobId?: string;
@@ -1389,7 +1391,7 @@ export async function processImage(
             // перенаправляем в imageGenerationAgent
             if (classification.intent === "ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ") {
                 devLog("Image caption contains image generation request, processing separately");
-                return await imageGenerationAgent(caption, false, "", messageHistory, memoryContextBlock, ctx, classification.details.characterMoment);
+                return await imageGenerationAgent(caption, false, "", messageHistory, memoryContextBlock, ctx, classification.details.characterMoment, undefined, undefined, undefined, classification.details.photoFollowUp);
             }
 
             // Если в комментарии есть запрос, связанный с картами,
@@ -1456,7 +1458,7 @@ export async function processImageGroup(
             // перенаправляем в imageGenerationAgent
             if (classification.intent === "ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ") {
                 devLog("Image caption contains image generation request, processing separately");
-                return await imageGenerationAgent(caption, false, "", messageHistory, memoryContextBlock, ctx, classification.details.characterMoment);
+                return await imageGenerationAgent(caption, false, "", messageHistory, memoryContextBlock, ctx, classification.details.characterMoment, undefined, undefined, undefined, classification.details.photoFollowUp);
             }
 
             // Если в комментарии есть запрос, связанный с картами,

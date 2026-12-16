@@ -16,6 +16,14 @@ test('account titles preserve login and lifecycle revisions reject changed owner
     assert.doesNotMatch(revision,/synthetic/);
 });
 
+test('a personal episode survives bot migration without inheriting the old photo reply ID', () => {
+    const episode = { role: 'bot', content: 'Показать макет?', characterMoment: true, characterEpisodeDates: ['2026-03-16T08:00:00Z'] };
+    const state = { telegramBotId: '100001', messageHistory: [{ ...episode, messageId: 7 }] };
+    const changed = telegramSessionTransport(state, '10001', { KIRA_BOT_TOKEN: '200002:synthetic-new-token' });
+    assert.deepEqual(changed.messageHistory, [episode]);
+    assert.equal(state.messageHistory[0].messageId, 7);
+});
+
 test('changing Telegram bot keeps account dialogue and durable work but removes old transport message IDs and pending UI',()=>{
     const state={messageHistory:[{role:'user',content:'Synthetic question',messageId:17,replyToMessageId:16}],dialogueSummary:'Synthetic dialogue',domains:{work:['Synthetic fact']},
         workingMemory:{goal:'Synthetic goal'},agentRuntime:{id:'synthetic-task'},sentMessages:{17:true},sentMessageContexts:{17:{text:'Synthetic sent text'}},
