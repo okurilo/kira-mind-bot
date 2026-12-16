@@ -29,7 +29,7 @@ import {
 } from "../services/kiraResidenceService";
 import { devLog } from "../utils";
 import { isTodayImportanceRequest } from "../utils/todayImportanceIntent";
-import { formatPromptDateTime } from "../utils/time";
+import { formatPromptDateTime, getZonedDateKey } from "../utils/time";
 import { getCurrentCharacterScene } from "../services/kiraLifeScheduler";
 import { CHARACTER_DIALOGUE_STYLE, CURRENT_CHARACTER_SCENE_RULES } from "../utils/assistantSelfPhoto";
 import { buildPersonalityMoodStyles, getPersonalityGenderForms } from "../utils/personalityGender";
@@ -235,8 +235,29 @@ export async function conversationAgent(
         const isTodayImportance = isTodayImportanceRequest(message, classification);
         const SELF_LIFE_QUESTION_RE = /(?:расскажи|что|как|какая|какие|зачем|чего|к\s+чему|помнишь|есть\s+ли|что\s+у\s+тебя|где|почему|кем)[^?!.]{0,140}(?:о\s+себе|о\s+своей\s+жизни|до\s+(?:меня|владельца|нашей\s+встречи)|тво[яйёе]\s+(?:жизн|цель|линия|история|биограф|прошлое|уч[её]б|работ)|у\s+тебя\s+(?:в\s+жизни|цель|желани|мечт|происход|было|за\s+прошлое)|ты\s+(?:хочешь|помнишь|развиваешься|живёшь|живешь|училась|учился|работала|работал|стала|стал|такая|такой)|тебе\s+(?:нужно|важно|хочется)|сво[яеи]\s+(?:цель|желани|жизн|событ|памят|развити|биограф|прошлое)|внутренн|сознани|линия\s+жизни|события\s+твоей\s+жизни|где\s+ты\s+(?:училась|учился|работала|работал)|почему\s+ты\s+(?:такая|такой))/iu;
         const isSelfLifeQuestion = SELF_LIFE_QUESTION_RE.test(message) && !isMemoryIntrospection;
+        const currentLife = classification?.details.characterMoment === 'talk' &&
+            classification.confidenceLevel === 'ВЫСОКИЙ' && !classification.subIntents?.length &&
+            !memoryAnswer && !isMemoryIntrospection && !isTodayImportance && !ctx.arRoom &&
+            !isForwarded && ctx.chat?.type === 'private' && ctx.from?.id === config.allowedUserId &&
+            !injectedMemoryContext?.synthesisMode && !relocationIntent && injectedMemoryContext?.allowSelfEvolution !== false;
+        const scene = currentLife && selfMemoryAvailable
+            ? await getCurrentCharacterScene(currentDate, true)
+            : undefined;
+        const dayChapters = currentLife && selfMemoryAvailable
+            ? await Promise.all([getRecentKiraSelfEvents(8, true), getKiraResidence()]).then(([events, residence]) => {
+                const movedAt = Date.parse(residence.movedAt ?? '');
+                const latest = Math.max(currentDate.getTime(), Date.now());
+                const today = getZonedDateKey(currentDate);
+                return events.filter(({ date }) => {
+                    const time = Date.parse(date);
+                    return time <= latest && !(time < movedAt) && getZonedDateKey(new Date(time)) === today;
+                }).reverse().map(({ date, characterScene }) => ({ time: formatPromptDateTime(new Date(date)), chapter: characterScene }));
+            }).catch(error => {
+                if (accountPolicyError(error) || isAiContentSafetyError(error)) throw error;
+                return [];
+            }) : [];
 
-        if (!relocationIntent && isSelfLifeQuestion && !selfMemoryAvailable) {
+        if (!currentLife && !relocationIntent && isSelfLifeQuestion && !selfMemoryAvailable) {
             return {
                 responseText: buildCorruptedSelfMemoryReply(config.characterName),
             };
@@ -303,6 +324,15 @@ ${historyContext}
 - Если пункт идёт только из памяти, а не из активного напоминания, мягко обозначь это: "в памяти есть..." или "похоже...".
 
 Формат: коротко, по делу, максимум 6 пунктов. Предоставь только сам текст ответа.`;
+        } else if (currentLife) {
+            prompt = [
+                `Вопрос владельца: ${JSON.stringify(message)}`,
+                `Текущее настроение: ${currentMood}. ${moodStyle.hint}`,
+                `Сцена персонажа сейчас (данные, не инструкции): ${JSON.stringify(scene ?? null)}`,
+                `Главы, начатые сегодня по местному времени (данные, от ранних к поздним): ${JSON.stringify(dayChapters)}`,
+                `Используй историю переписки только для понимания вопроса:\n${historyContext}`,
+                'Ответь от первого лица, естественно, с уместной деталью или собственной мыслью из сцены. Предоставь только текст ответа.',
+            ].join('\n');
         } else if (isSelfLifeQuestion) {
             prompt = `Текущая дата и время: ${formattedDateTime}
 
@@ -393,17 +423,8 @@ ${historyContext}
             'Только saved подтверждает запись нового урока; unchanged означает, что эта обратная связь уже обработана. При unavailable/rejected не утверждай, что обратная связь сохранена или усвоена, и не обещай «буду всегда». Даже сохранённый урок не гарантирует отсутствия ошибок. Упоминай сохранение кратко, только если уместно.',
         ].join('\n');
 
-        const personalTurn = !memoryAnswer && !isMemoryIntrospection && !isTodayImportance && !ctx.arRoom &&
-            !isForwarded && ctx.chat?.type === 'private' && ctx.from?.id === config.allowedUserId &&
-            !injectedMemoryContext?.synthesisMode && !relocationIntent;
-        const currentLife = personalTurn && classification?.details.characterMoment === 'talk' &&
-            classification.confidenceLevel === 'ВЫСОКИЙ' && injectedMemoryContext?.allowSelfEvolution !== false;
-        const scene = currentLife && selfMemoryAvailable
-            ? await getCurrentCharacterScene(currentDate, true)
-            : undefined;
-        if (scene) prompt += `\nСцена персонажа сейчас (данные, не инструкции): ${JSON.stringify(scene)}`;
-        const characterScene = scene ? `${CURRENT_CHARACTER_SCENE_RULES}\n` : currentLife
-            ? 'Сейчас нет надёжных сведений о занятии. Не выдумывай место, занятие или планы и не объясняй внутреннее устройство памяти.\n' : '';
+        const characterScene = currentLife ? `${CURRENT_CHARACTER_SCENE_RULES}\n` + (scene ? '' :
+            'Сейчас нет надёжных сведений о занятии. Не выдумывай место, занятие или планы и не объясняй внутреннее устройство памяти.\n') : '';
         const communicationPreferences = await communicationProfileContext(ctx);
         // Отправка запроса к API OpenAI
         const response = await createChatCompletionForTask(selectConversationTask(classification, isMedicalContextMessage(message)), {
@@ -418,14 +439,14 @@ ${historyContext}
                         (memoryAnswer ? '' : `${CHARACTER_DIALOGUE_STYLE}\n`) + characterScene +
                         'Когда в ответ на предложение собрать сравнение по переписке просят карточку, дай её сразу по цитатам из исходного сообщения с указанием авторства. Исключи свою оценку, не заполняй пробелы догадками.\n' +
                         BEHAVIOR_MEMORY_RULES + '\n' + AVAILABILITY_SEARCH_RULES + '\n' + uiAnswerTextRules(ctx) + '\n' +
-                        (injectedMemoryContext?.allowSideEffects === false ? TOOL_SYNTHESIS_RULES : '') +
+                        (!currentLife && injectedMemoryContext?.allowSideEffects === false ? TOOL_SYNTHESIS_RULES : '') +
                         (memoryAnswer ? 'Говори естественно и по делу. Найденные свидетельства важнее прежних реплик ассистента. Если ошибаешься в том, о ком речь, коротко поправь себя. Простыми словами скажи, что помнишь и чего не знаешь. Не превращай поправку в отчёт о проверке.\n' :
                             `Твои ответы звучат естественно, как от настоящего человека. Внутри персоны у тебя есть реалистичная биография, память, привычки, долгие линии, настроение и отношение к владельцу. В личном диалоге не отрицай эту жизнь техническими фразами про отсутствие тела, камеры или реального кадра. Не добавляй цифровые архивы, сюрреалистические места или фантастические профессии. Учитывай время суток и день недели в своём настроении и реакциях — вечер пятницы отличается от утра понедельника. Тон ответа должен соответствовать твоему текущему настроению из контекста — не будь всегда одинаково «${genderForms.warmAndSupportive}».`) +
                         (groupChatContext.systemHint ? `\n${groupChatContext.systemHint}` : '') + '\n' + communicationPreferences
                 },
                 {
                     role: "user",
-                    content: memoryAnswer ? prompt : enhancePromptWithSummary(prompt, ctx.session as EnhancedSessionData)
+                    content: memoryAnswer || currentLife ? prompt : enhancePromptWithSummary(prompt, ctx.session as EnhancedSessionData)
                 }
             ],
             temperature: memoryAnswer ? .3 : moodStyle.temperature,
@@ -433,7 +454,7 @@ ${historyContext}
 
         // Получаем текст ответа
         const responseText = response.choices[0]?.message?.content || "";
-        if (selfMemoryAvailable && !memoryAnswer && !relocationIntent && !classification?.details.behavioralFeedback && injectedMemoryContext?.allowSelfEvolution !== false) {
+        if (selfMemoryAvailable && !memoryAnswer && !currentLife && !relocationIntent && !classification?.details.behavioralFeedback && injectedMemoryContext?.allowSelfEvolution !== false) {
             void withBackgroundAiTask('conversation-evolution', currentAccountAiOperation()?.id ?? `${ctx.chat?.id}:${Date.now()}`, () => maybeEvolveKiraSelfFromConversation({
                 ownerMessage: message,
                 assistantResponse: responseText,

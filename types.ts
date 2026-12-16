@@ -322,6 +322,7 @@ export interface SessionData {
     chatPromptWatchState?: ChatPromptWatchWizardState;
     /** Снимок последней оркестрации для LLM-дедупликации повторных запросов */
     lastIntentDedup?: {
+        characterMoment?: boolean;
         message: string;
         intent: string;
         confidenceLevel?: string;

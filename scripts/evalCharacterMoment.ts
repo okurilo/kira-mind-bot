@@ -29,7 +29,21 @@ const newsHistory: HistoryTurn[] = [
     { role: 'bot', content: 'Вот сводка новостей, можно обсудить её подробнее.' },
 ];
 
+const evasive: HistoryTurn[] = [
+    { role: 'user', content: 'Чем занимаешься?' },
+    { role: 'bot', content: 'Пишу тебе ответ.' },
+];
+const dialogueCases: EvalCase[] = [
+    { id: 'implicit-person', text: 'Чем занимаешься?', expected: 'talk' },
+    { id: 'outside-chat', text: 'А помимо этого?)', expected: 'talk', history: evasive },
+    { id: 'insistent-follow-up', text: 'Ну серьёзно, чего делаешь?', expected: 'talk', history: [...evasive,
+        { role: 'user', content: 'А кроме этого?' }, { role: 'bot', content: 'Да так, ничего особенного.' }] },
+    { id: 'personal-day', text: 'А весь день чем была занята?', expected: 'talk', history: evasive },
+    { id: 'new-subject', text: 'Что ты делаешь при ошибке соединения?', expected: 'none', history: evasive, forbidImage: true },
+    { id: 'owner-day', text: 'А у меня на сегодня какие планы?', expected: 'none', history: evasive, forbidImage: true },
+];
 const cases: EvalCase[] = [
+    ...dialogueCases,
     { id: 'where-shot', text: 'скинь фотку где ты сейчас', expected: 'photo' },
     { id: 'explicit-selfie', text: 'Пришли своё селфи', expected: 'selfie' },
     { id: 'selfie-while-busy', text: 'скинь селфи что делаешь)', expected: 'selfie' },
@@ -89,7 +103,7 @@ const cases: EvalCase[] = [
 
 async function main(): Promise<void> {
     if (!process.argv.includes('--live')) {
-        console.log('Синтетическая проверка классификатора. Для вызова модели запустите npx ts-node scripts/evalCharacterMoment.ts --live [--preset gpt-balanced].');
+        console.log('Синтетическая проверка классификатора. Для вызова модели запустите npx ts-node scripts/evalCharacterMoment.ts --live [--preset gpt-balanced] [--dialogue].');
         return;
     }
 
@@ -121,7 +135,7 @@ async function main(): Promise<void> {
         let total = 0;
         let failures = 0;
         await runWithChannelPreset(preset, async () => {
-            for (const item of cases) {
+            for (const item of process.argv.includes('--dialogue') ? dialogueCases : cases) {
                 const history: MessageHistory[] = (item.history ?? []).map((turn, index) => ({
                     ...turn, timestamp: new Date(Date.now() - (10 - index) * 30_000),
                 }));
@@ -140,7 +154,7 @@ async function main(): Promise<void> {
                         const knowledgeSource = classification.details.knowledgeSource;
                         const passed = actual === item.expected && (!expectedIntent || classification.intent === expectedIntent) &&
                             (!item.forbidImage || !intents.includes(imageIntent)) &&
-                            (item.expected === 'none' || knowledgeSource === 'assistant_self' && (mode !== 'fast' || fastMode === 'route'));
+                            (item.expected === 'none' || knowledgeSource === 'assistant_self' && classification.details.memoryTask !== 'lookup' && (mode !== 'fast' || fastMode === 'route'));
                         if (!passed) failures++;
                         console.log(JSON.stringify({ id: item.id, mode, passed, expected: item.expected,
                             actual, expectedIntent, intents, knowledgeSource, fastMode, elapsedMs: Date.now() - started }));

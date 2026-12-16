@@ -412,7 +412,9 @@ function normalizeIntentScores(classification: MessageClassification): MessageCl
         : "НЕОПРЕДЕЛЕНО";
     const rankedIntent = intentScores[0]?.intent;
     const typedHistory = rawIntent === 'ПРОВЕРКА_СООБЩЕНИЙ' && hasTelegramHistoryRequest(classification);
-    const intent = rankedIntent && rankedIntent !== 'НЕОПРЕДЕЛЕНО' && !(typedHistory && rankedIntent === 'ВЕБ_ПОИСК')
+    const personalTalk = rawIntent === 'РАЗГОВОР' && classification.details.characterMoment === 'talk' &&
+        classification.confidenceLevel === 'ВЫСОКИЙ' && !classification.subIntents?.length;
+    const intent = rankedIntent && rankedIntent !== 'НЕОПРЕДЕЛЕНО' && !((typedHistory || personalTalk) && rankedIntent === 'ВЕБ_ПОИСК')
         ? rankedIntent
         : rawIntent;
 
@@ -539,6 +541,8 @@ function saveSessionDedupSnapshot(ctx: any, params: {
         message,
         intent: classification.intent,
         confidenceLevel: classification.confidenceLevel,
+        ...(classification.details.characterMoment && !classification.subIntents?.length && result.operationStatus !== 'failed'
+            ? { characterMoment: true } : {}),
         planStepIds: plan.steps.map((s) => s.agentId),
         result,
         createdAt: Date.now(),
@@ -650,6 +654,8 @@ export async function classifyMessage(
             if (!result.subIntents?.length) {
                 result.details.knowledgeSource = 'assistant_self';
                 result.details.memoryNeed = 'none';
+                result.details.memoryTask = 'none';
+                result.details.relationshipRole = null;
             }
         } else {
             delete result.details.characterMoment;
@@ -895,16 +901,29 @@ async function processMessageInternal(
             details: { responseComplexity: 'routine', memoryNeed: 'none', relationshipRole: null },
         } : null;
         const behaviorContext = await getBehaviorMemoryContext(ctx);
+        // Telegram appends the current turn before routing. Keep four *previous* turns in fast mode.
+        const last = messageHistory.at(-1);
+        const prior = last?.role === 'user' && last.content.trim() === originalMessage.trim()
+            ? messageHistory.slice(0, -1) : messageHistory;
+        const previous = (ctx as BotContext).session?.lastIntentDedup;
+        const previousMoment = !replyContext && !isForwarded && !forwardContext && !ctx.arRoom &&
+            ctx.chat?.type === 'private' && ctx.from?.id === config.allowedUserId &&
+            previous?.characterMoment && previous.createdAt <= Date.now() && Date.now() - previous.createdAt < config.kiraLifeInnerDevelopmentIntervalMs &&
+            prior.at(-1)?.role === 'bot' && prior.at(-1)?.content === previous.result?.responseText &&
+            prior.at(-2)?.role === 'user' && prior.at(-2)?.content === previous.message;
+        const classifierContext = previousMoment
+            ? [behaviorContext, 'Предыдущий ответ относится к личному эпизоду персонажа. Учитывай это только при продолжении темы.'].filter(Boolean).join('\n')
+            : behaviorContext;
         let classification = deterministicReminderClassification
             ?? deterministicRelocationClassification
             ?? socialClassification
             ?? await classifyMessage(originalMessage, isForwarded, forwardFrom,
-                fastEligible ? messageHistory.slice(-4).map(item => ({ ...item,
+                fastEligible ? prior.slice(-4).map(item => ({ ...item,
                     content: item.content.slice(0, item.role !== 'user' && item.content === telegramOverview?.answer ? TELEGRAM_OVERVIEW_CLASSIFIER_CHARS : 700),
                 })) : messageHistory,
                 knownChatGroups, fastEligible ? { topic: fastTurn.currentTopic, room: ctx?.arRoom?.context, communicationContext: await communicationProfileContext(ctx), presentationContext: uiAnswerTextRules(ctx) } : undefined,
                 !isForwarded && !forwardContext ? pendingTelegramProfileQuestion(ctx, replyContext?.text) : undefined,
-                { context: behaviorContext, reply: replyContext ? JSON.stringify(replyContext) : undefined }, workspace, telegramOverview);
+                { context: classifierContext, reply: replyContext ? JSON.stringify(replyContext) : undefined }, workspace, telegramOverview);
         // Short references can accept a photo offered in the preceding turn.
         const useContextualFallback = deterministicContextualClassification && !classification.details.characterMoment &&
             classification.intent !== 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ' && !classification.subIntents?.length;

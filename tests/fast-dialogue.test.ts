@@ -83,6 +83,26 @@ test('a missing current activity routes to the personal conversation without tru
     assert.equal(read.mock.callCount(), 0);
 });
 
+test('a specific talk decision beats a stale web ranking and a contradictory memory lookup', async t => {
+    const value = classification();
+    value.details = { ...value.details, characterMoment: 'talk', memoryTask: 'lookup', memoryNeed: 'full' };
+    value.intentScores = [{ intent: 'ВЕБ_ПОИСК', score: .54 }, { intent: 'РАЗГОВОР', score: .46 }];
+    value.fastReply = { mode: 'defer' };
+    const calls = foreground(t, value);
+    const result = await processMessage(ctx(), 'Расскажи подробнее', false, '', [
+        { role: 'bot', content: 'Сводка с источниками https://example.test', timestamp: new Date() },
+        { role: 'user', content: 'Как проходит твой день?', timestamp: new Date() },
+        { role: 'bot', content: 'Настраиваю пианино.', timestamp: new Date() },
+    ], undefined, { fastDialogue: true });
+    assert.equal(result.responseText, 'Полный синхронный ответ.');
+    const routed: MessageClassification = (calls.answer.mock.calls[0].arguments as any[])[5];
+    assert.equal(routed.intent, 'РАЗГОВОР');
+    assert.equal(routed.details.memoryTask, 'none');
+    assert.equal(routed.details.knowledgeSource, 'assistant_self');
+    assert.equal((calls.recall.mock.calls[0].arguments as any[])[2].memoryNeed, 'none');
+    assert.equal(result.dialogueJobId, undefined);
+});
+
 test('a current activity question routes without exposing private data to the classifier', async t => {
     const now = new Date('2026-12-03T16:10:00Z');
     t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
