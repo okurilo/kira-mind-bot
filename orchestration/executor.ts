@@ -398,6 +398,7 @@ export interface ExecutePlanParams {
     isForwarded: boolean;
     forwardFrom: string;
     messageHistory: MessageHistory[];
+    replyContext?: import('../types').ConversationReplyContext;
     signal?: AbortSignal;
     classification: MessageClassification;
     lastLocation?: { latitude: number; longitude: number; address?: string };
@@ -573,7 +574,7 @@ export async function executePlan(params: ExecutePlanParams): Promise<Processing
                         return summaryResult;
                     }
                 }
-                const sharedMemoryContext = { domain: 'personal', context: enrichedContextFromMemory.trim() };
+                const sharedMemoryContext = { replyContext: params.replyContext, domain: 'personal', context: enrichedContextFromMemory.trim() };
                 const conv = await safeStep('conversation', () => conversationAgent(
                     ctx, message, isForwarded, forwardFrom, messageHistory, classification, sharedMemoryContext
                 ));
@@ -790,7 +791,7 @@ export async function executePlan(params: ExecutePlanParams): Promise<Processing
     // План выполнен, но ни один шаг не вернул ответ (только memory/resolveContact). Логируем и пробуем conversation как fallback.
     const stepIds = steps.map((s) => s.agentId);
     console.warn('[ORCH] executor: no response from plan steps:', stepIds.join(' → '), '| fallback to conversation');
-    const sharedMemoryContext = { domain: 'personal', context: enrichedContextFromMemory.trim() };
+    const sharedMemoryContext = { replyContext: params.replyContext, domain: 'personal', context: enrichedContextFromMemory.trim() };
     const conv = await conversationAgent(
         ctx,
         message,

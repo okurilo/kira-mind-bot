@@ -34,6 +34,10 @@ const evasive: HistoryTurn[] = [
     { role: 'bot', content: 'Пишу тебе ответ.' },
 ];
 const dialogueCases: EvalCase[] = [
+    { id: 'current-residence', text: 'В каком городе ты живёшь?', expected: 'talk' },
+    { id: 'reflect-on-day', text: 'Что тебе сегодня больше всего запомнилось?', expected: 'talk' },
+    { id: 'connected-questions', text: 'Чем ты занималась и как это повлияло на твоё настроение?', expected: 'talk' },
+    { id: 'move-request', text: 'Хочу, чтобы ты переехала в Казань', expected: 'none' },
     { id: 'implicit-person', text: 'Чем занимаешься?', expected: 'talk' },
     { id: 'outside-chat', text: 'А помимо этого?)', expected: 'talk', history: evasive },
     { id: 'insistent-follow-up', text: 'Ну серьёзно, чего делаешь?', expected: 'talk', history: [...evasive,

@@ -1,3 +1,6 @@
+import { AppDataSource } from '../data-source';
+import { TypeORMSessionStorage } from '../services/SessionStorage';
+import { sendResultToUser } from '../handlers/shared';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as completion from '../ai/chatCompletion';
@@ -34,6 +37,7 @@ test('a private character episode stays grounded across follow-ups while a new t
 
     const scene = 'После репетиции сижу в жёлтом кардигане у окна и чиню макет маяка. Утром подбирала прозрачную бумагу для фонаря.';
     const turns = [
+        { question: 'В каком городе ты живёшь?', answer: 'В синтетическом городе.' },
         { question: 'Чем ты сейчас занимаешься?', answer: 'Чиню макет маяка у окна.' },
         { question: 'Подробнее?', answer: 'Доделываю фонарь для макета.' },
         { question: 'А помимо этого?', answer: 'До этого у меня была репетиция.' },
@@ -49,7 +53,9 @@ test('a private character episode stays grounded across follow-ups while a new t
         fastReply: { mode: 'defer' },
     });
     const recalled = t.mock.method(memory, 'fetchAgentMemoryContext', async () => ({ domain: 'personal', context: '', recalledMemories: [] }));
-    const readScene = t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
+    const readScene = t.mock.method(life, 'getCharacterDay', async () => ({
+        city: 'Синтетический город', scene: { date: new Date().toISOString(), characterScene: scene }, chapters: [], partial: false,
+    }));
     const selfSearch = t.mock.method(selfMemory, 'searchKiraSelfEventsByQuery', async () => []);
     t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => []);
     t.mock.method(selfMemory, 'getKiraSelfMemoryState', async () => selfMemory.createDefaultKiraSelfState());
@@ -103,16 +109,41 @@ test('a private character episode stays grounded across follow-ups while a new t
         { role: 'bot', content: 'Вот сводка новостей городских выставок.', timestamp: new Date() },
     ];
     const ctx = {
+        reply: async () => ({ message_id: 123 }),
         from: { id: owner }, chat: { id: owner, type: 'private' },
         session: { messageHistory: [], reminders: [], domains: {}, dialogueSummary: '', lastSummarizedIndex: -1 },
     } as unknown as BotContext;
+    const storage = new TypeORMSessionStorage(true);
+    let row: unknown;
+    t.mock.method(AppDataSource, 'getRepository', (() => ({
+        findOne: async () => structuredClone(row),
+        upsert: async (value: unknown) => { row = JSON.parse(JSON.stringify(value)); },
+    })) as unknown as typeof AppDataSource.getRepository);
+    ctx.session.memoryRecallFocus = { ownerId: String(owner), channel: String(owner), people: [], query: 'Знакомые',
+        requestKind: 'people_list', expiresAt: Date.now() + 60_000, evidenceIds: ['synthetic'] };
     let turnId = 0;
     async function send(question: string) {
         ctx.dialogueTurnId = `synthetic-turn-${++turnId}`;
         history.push({ role: 'user', content: question, timestamp: new Date() });
         ctx.session.messageHistory = history.slice().reverse();
         const result = await processMessage(ctx, question, false, '', history, undefined, { fastDialogue: true, turn: { userText: question } });
-        history.push({ role: 'bot', content: result.responseText, timestamp: new Date() });
+        const entry: MessageHistory = { role: 'bot', content: result.responseText, timestamp: new Date() };
+        ctx.session.messageHistory.unshift(entry);
+        if (result.characterMomentGrounded) {
+            assert.equal(entry.characterMoment, undefined);
+            if (turnId === 1) {
+                const failing = { ...ctx, reply: async () => { throw new Error('delivery unavailable'); } } as unknown as BotContext;
+                await assert.rejects(sendResultToUser(failing, result));
+                assert.ok(ctx.session.memoryRecallFocus);
+                assert.equal(entry.characterMoment, undefined);
+            }
+            await sendResultToUser(ctx, result);
+            assert.equal(entry.characterMoment, true);
+            assert.equal(ctx.session.memoryRecallFocus, undefined);
+        }
+        await storage.write(String(owner), ctx.session);
+        ctx.session = (await storage.read(String(owner)))!;
+        history.splice(0, history.length, ...ctx.session.messageHistory.slice().reverse());
         return result;
     }
 
@@ -121,7 +152,8 @@ test('a private character episode stays grounded across follow-ups while a new t
         assert.equal(result.responseText, turn.answer);
         assert.equal(result.fastResponse, undefined);
         assert.equal(result.dialogueJobId, undefined);
-        assert.equal(recalled.mock.calls[index]?.arguments[2]?.memoryNeed, 'none');
+        assert.equal(recalled.mock.callCount(), 0);
+        assert.ok(answerPrompts[index]?.includes('Синтетический город'));
         assert.ok(answerPrompts[index]?.includes(scene));
         assert.ok(answerPrompts[index]?.includes(turn.question));
         assert.ok(!routingPrompts[index]?.includes(scene));

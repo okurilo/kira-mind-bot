@@ -322,7 +322,6 @@ export interface SessionData {
     chatPromptWatchState?: ChatPromptWatchWizardState;
     /** Снимок последней оркестрации для LLM-дедупликации повторных запросов */
     lastIntentDedup?: {
-        characterMoment?: boolean;
         message: string;
         intent: string;
         confidenceLevel?: string;
@@ -409,6 +408,7 @@ export type BotContext = Context & SessionFlavor<SessionData> & {
 
 // Интерфейс для хранения истории сообщений
 export interface MessageHistory {
+    characterMoment?: boolean;
     uiRefresh?: import('./generative-ui/contracts').UiRefreshMeta;
     /** API presentation metadata only; never appended to text, memory or model history. */
     ui?: import('./generative-ui/contracts').UiPayload;

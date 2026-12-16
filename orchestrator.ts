@@ -41,13 +41,13 @@ import { applyKnowledgeSourceDecision, buildKnowledgeSourcePrompt, decideKnowled
 import { decideContextualFollowUp } from "./utils/contextualFollowUp";
 import { getBotGenderedText } from "./persona";
 import { formatPromptDateTime } from "./utils/time";
-import { CHARACTER_DIALOGUE_STYLE, CHARACTER_MOMENT_RULES, type CharacterMoment } from "./utils/assistantSelfPhoto";
+import { CHARACTER_DIALOGUE_STYLE, CHARACTER_MOMENT_RULES, isPersonalTalk, type CharacterMoment } from "./utils/assistantSelfPhoto";
 import { createHash } from 'node:crypto';
 import {
     guardRecurringTaskClassification,
     guardRecurringTaskPlan,
 } from "./utils/recurringTaskPrompt";
-import { looksLikeKiraRelocationRequest } from "./utils/kiraResidence";
+import { isDirectKiraRelocationRequest } from "./utils/kiraResidence";
 import { config } from "./config";
 import type { RichBlock } from './utils/richMessage';
 import { canUseFastDialogue, fastDialogueInstructions, tryFastDialogueResult } from './orchestration/fastDialogue';
@@ -189,6 +189,7 @@ export interface ReminderCreationFailure {
 }
 
 export interface ProcessingResult {
+    characterMomentGrounded?: boolean;
     awaitingDeferredResult?: boolean;
     fastResponse?: boolean;
     dialogueJobId?: string;
@@ -412,8 +413,7 @@ function normalizeIntentScores(classification: MessageClassification): MessageCl
         : "НЕОПРЕДЕЛЕНО";
     const rankedIntent = intentScores[0]?.intent;
     const typedHistory = rawIntent === 'ПРОВЕРКА_СООБЩЕНИЙ' && hasTelegramHistoryRequest(classification);
-    const personalTalk = rawIntent === 'РАЗГОВОР' && classification.details.characterMoment === 'talk' &&
-        classification.confidenceLevel === 'ВЫСОКИЙ' && !classification.subIntents?.length;
+    const personalTalk = isPersonalTalk(classification);
     const intent = rankedIntent && rankedIntent !== 'НЕОПРЕДЕЛЕНО' && !((typedHistory || personalTalk) && rankedIntent === 'ВЕБ_ПОИСК')
         ? rankedIntent
         : rawIntent;
@@ -541,8 +541,6 @@ function saveSessionDedupSnapshot(ctx: any, params: {
         message,
         intent: classification.intent,
         confidenceLevel: classification.confidenceLevel,
-        ...(classification.details.characterMoment && !classification.subIntents?.length && result.operationStatus !== 'failed'
-            ? { characterMoment: true } : {}),
         planStepIds: plan.steps.map((s) => s.agentId),
         result,
         createdAt: Date.now(),
@@ -638,7 +636,11 @@ export async function classifyMessage(
         if (!parsedResponse) {
             throw new Error("Could not parse JSON from AI response");
         }
-        const result = normalizeIntentScores(normalizeMcpSelection(parsedResponse, Object.keys(mcpConfiguration)));
+        const selected = normalizeMcpSelection(parsedResponse, Object.keys(mcpConfiguration));
+        if (selected.details.characterMoment === 'talk' && hasCompoundActionRequest(message, 'operations')) {
+            delete selected.details.characterMoment;
+        }
+        const result = normalizeIntentScores(selected);
         const moment = result.details.characterMoment;
         const image = 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ';
         const uncertainPhoto = (moment === 'photo' || moment === 'selfie') && result.confidenceLevel !== 'ВЫСОКИЙ';
@@ -647,7 +649,7 @@ export async function classifyMessage(
             result.subIntents = result.subIntents?.filter(item => item.intent !== image);
             result.intentScores = result.intentScores?.filter(item => item.intent !== image);
         }
-        const matches = moment === 'talk' ? result.intent === 'РАЗГОВОР'
+        const matches = moment === 'talk' ? isPersonalTalk(result)
             : (moment === 'photo' || moment === 'selfie') && (result.intent === image || result.subIntents?.some(item => item.intent === image));
         if (!isForwarded && matches && result.confidenceLevel === 'ВЫСОКИЙ') {
             result.fastReply = { mode: 'route' };
@@ -847,7 +849,7 @@ async function processMessageInternal(
             !BROWSER_CONTINUATION_RE.test(message) &&
             !explicitRemember &&
             ctx?.from?.id === config.allowedUserId &&
-            looksLikeKiraRelocationRequest(originalMessage)
+            isDirectKiraRelocationRequest(originalMessage)
                 ? {
                     intent: "РАЗГОВОР",
                     confidenceLevel: "ВЫСОКИЙ",
@@ -905,12 +907,12 @@ async function processMessageInternal(
         const last = messageHistory.at(-1);
         const prior = last?.role === 'user' && last.content.trim() === originalMessage.trim()
             ? messageHistory.slice(0, -1) : messageHistory;
-        const previous = (ctx as BotContext).session?.lastIntentDedup;
+        const previous = prior.at(-1);
+        const age = previous ? Date.now() - new Date(previous.timestamp).getTime() : NaN;
         const previousMoment = !replyContext && !isForwarded && !forwardContext && !ctx.arRoom &&
             ctx.chat?.type === 'private' && ctx.from?.id === config.allowedUserId &&
-            previous?.characterMoment && previous.createdAt <= Date.now() && Date.now() - previous.createdAt < config.kiraLifeInnerDevelopmentIntervalMs &&
-            prior.at(-1)?.role === 'bot' && prior.at(-1)?.content === previous.result?.responseText &&
-            prior.at(-2)?.role === 'user' && prior.at(-2)?.content === previous.message;
+            previous?.role === 'bot' && previous.characterMoment && prior.at(-2)?.role === 'user' &&
+            age >= 0 && age < config.kiraLifeInnerDevelopmentIntervalMs;
         const classifierContext = previousMoment
             ? [behaviorContext, 'Предыдущий ответ относится к личному эпизоду персонажа. Учитывай это только при продолжении темы.'].filter(Boolean).join('\n')
             : behaviorContext;
@@ -1176,11 +1178,15 @@ async function processMessageInternal(
         }
 
         // Подтягиваем память после классификации, переиспользуя её сигналы.
-        const initialMemory = await fetchAgentMemoryContext(ctx, originalMessage, {
-            memoryNeed: classification.details.memoryTask === 'lookup' ? 'full' : classification.details.memoryNeed,
-            replyPerson: replyContext ? { personId: replyContext.personId, contactId: replyContext.contactId, contactName: replyContext.contactName } : undefined,
-            includeTodayImportance: !classification.details.characterMoment && !isTodayImportanceRequest(originalMessage),
-        });
+        const privateTalk = isPersonalTalk(classification) && !isForwarded && !forwardContext && !ctx.arRoom &&
+            !options.recurringTaskRun && ctx.chat?.type === 'private' && ctx.from?.id === config.allowedUserId;
+        const initialMemory: import('./utils/agentMemoryContext').AgentMemoryContext = privateTalk
+            ? { domain: 'personal', context: '' }
+            : await fetchAgentMemoryContext(ctx, originalMessage, {
+                memoryNeed: classification.details.memoryTask === 'lookup' ? 'full' : classification.details.memoryNeed,
+                replyPerson: replyContext ? { personId: replyContext.personId, contactId: replyContext.contactId, contactName: replyContext.contactName } : undefined,
+                includeTodayImportance: !classification.details.characterMoment && !isTodayImportanceRequest(originalMessage),
+            });
         const initialBlock = buildMemoryContextBlock(initialMemory);
         let enrichedContextFromMemory = initialBlock ? initialBlock + '\n\n' : '';
         const knowledgeBlock = buildKnowledgeSourcePrompt(knowledgeDecision);
@@ -1294,6 +1300,7 @@ async function processMessageInternal(
             isForwarded,
             forwardFrom,
             messageHistory,
+            replyContext,
             classification,
             lastLocation,
             enrichedContextFromMemory,

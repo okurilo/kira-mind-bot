@@ -37,18 +37,19 @@ export async function setSetting(key: string, value: string): Promise<void> {
 }
 
 
-export async function getGlobalSetting(key: string, defaultValue: string): Promise<string> {
+export async function getGlobalSetting(key: string, defaultValue: string, fresh = false): Promise<string> {
     const scopedKey = globalKey(key);
-    const cached = globalCache.get(scopedKey);
+    const cached = fresh ? undefined : globalCache.get(scopedKey);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
 
     try {
         const repo = AppDataSource.getRepository(BotSettingEntity);
         const entry = await repo.findOneBy({ key: scopedKey });
         const value = entry?.value ?? defaultValue;
-        globalCache.set(scopedKey, { value, expiresAt: Date.now() + GLOBAL_CACHE_TTL_MS });
+        if (!fresh) globalCache.set(scopedKey, { value, expiresAt: Date.now() + GLOBAL_CACHE_TTL_MS });
         return value;
-    } catch {
+    } catch (error) {
+        if (fresh) throw error;
         if (cached) return cached.value;
         return defaultValue;
     }

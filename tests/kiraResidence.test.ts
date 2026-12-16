@@ -4,6 +4,7 @@ import {
   buildKiraResidenceUpdate,
   extractDirectKiraRelocationCity,
   looksLikeKiraRelocationRequest,
+  isDirectKiraRelocationRequest,
   normalizeKiraResidenceCity,
   parseKiraResidenceSetting,
 } from "../utils/kiraResidence";
@@ -13,6 +14,12 @@ test("recognizes an explicit relocation request addressed to Kira", () => {
   assert.equal(looksLikeKiraRelocationRequest("Кира, переедь в Москву"), true);
   assert.equal(looksLikeKiraRelocationRequest("Хочу, чтобы ты жила в Казани"), true);
   assert.equal(looksLikeKiraRelocationRequest("Кира, может, переедешь в Калининград?"), true);
+  for (const question of ["В каком городе ты живёшь?", "Ты живёшь в Москве?", "Когда ты переехала в Казань?", "Ты переедешь в Псков?", "Ты переедешь в Псков"]) {
+    assert.equal(isDirectKiraRelocationRequest(question), false);
+    assert.equal(extractDirectKiraRelocationCity(question), null);
+  }
+  assert.ok(looksLikeKiraRelocationRequest("С сегодняшнего дня ты живёшь в Пскове"));
+  assert.ok(looksLikeKiraRelocationRequest("Мне бы хотелось, чтобы ты переехала в Псков"));
   assert.equal(looksLikeKiraRelocationRequest("Я переезжаю в Москву"), false);
   assert.equal(looksLikeKiraRelocationRequest("Не переезжай в Москву"), false);
   assert.equal(looksLikeKiraRelocationRequest("Как тебе идея переезда в Москву?"), false);

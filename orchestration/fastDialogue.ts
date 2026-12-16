@@ -3,7 +3,7 @@ import type { MessageClassification, ProcessingResult } from '../orchestrator';
 import { config } from '../config';
 import { getBotPersona, getCommunicationStyle } from '../persona';
 import { extractExplicitRememberFact } from '../utils/enhancedFactExtraction';
-import { looksLikeKiraRelocationRequest } from '../utils/kiraResidence';
+import { isDirectKiraRelocationRequest } from '../utils/kiraResidence';
 import { needsRuntimeTools, isMcpRequest } from './runtime/authorization';
 import { DialogueJobRepository } from '../services/DialogueJobRepository';
 import { getActiveAiPresetName } from '../services/aiRuntimeConfigService';
@@ -20,7 +20,7 @@ export function fastDialogueEnabled(): boolean {
 export function canUseFastDialogue(ctx: BotContext, turn: ConversationTurn): boolean {
     if (!fastDialogueEnabled() || !ctx.dialogueTurnId || ctx.from?.id !== config.allowedUserId || ctx.chat?.type !== 'private') return false;
     if (turn.replyContext || turn.forwardContext || turn.activePeople?.length || turn.isForwardOnly || turn.userText.length > 4000) return false;
-    if (extractExplicitRememberFact(turn.userText) || looksLikeKiraRelocationRequest(turn.userText)) return false;
+    if (extractExplicitRememberFact(turn.userText) || isDirectKiraRelocationRequest(turn.userText)) return false;
     const session = ctx.session as unknown as Record<string, unknown>;
     if (Object.keys(session).some(key => /^(?:pending|activeBrowser|messageEditing|studyChatRequest|chatAnalysisPeriodRequest)/.test(key) && session[key])) return false;
     return session.agentRuntime == null || ctx.session.agentRuntime?.status === 'completed' || ctx.session.agentRuntime?.status === 'failed';

@@ -11,6 +11,7 @@ import { validMemoryFocus, isMemoryContinuation, saveMemoryFocus } from './memor
 import { applyMemoryReadCoverage, collectMemoryReads, readMemoryOr } from './memoryReadCoverage';
 
 export interface AgentMemoryContext {
+    replyContext?: import('../types').ConversationReplyContext;
     /** The new kernel handles mutations through tools, so synthesis is read-only. */
     allowSideEffects?: boolean;
     allowSelfEvolution?: boolean;
