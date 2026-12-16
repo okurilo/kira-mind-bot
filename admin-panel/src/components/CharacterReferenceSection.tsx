@@ -2,6 +2,13 @@ import { useEffect, useState } from 'react';
 import { Alert, Box, Button, Card, CardContent, CircularProgress, Stack, Typography } from '@mui/material';
 import { apiFetch, fetchImageGeneration, removeCharacterReference, uploadCharacterReference, referenceUrl, type ReferenceSlot, type ImageGenerationConfig } from '../api';
 
+const slotDetails = {
+  waist: { label: 'По пояс', hint: 'Выберите фото, где хорошо видно лицо', alt: 'Текущий эталон внешности персонажа' },
+  full: { label: 'В полный рост', hint: 'Выберите фото от головы до ступней', alt: 'Персонаж в полный рост' },
+  side: { label: 'Сбоку', hint: 'Выберите фото персонажа сбоку', alt: 'Персонаж сбоку' },
+  back: { label: 'Со спины', hint: 'Выберите фото персонажа со спины', alt: 'Персонаж со спины' },
+} satisfies Record<ReferenceSlot, { label: string; hint: string; alt: string }>;
+
 interface Props {
   onToast: (message: string, severity: 'success' | 'error') => void;
   assistantName: string;
@@ -40,12 +47,12 @@ export function CharacterReferenceSection({ onToast, assistantName }: Props) {
       <Typography variant="subtitle1" component="h2" fontWeight={600}>Образ персонажа</Typography>
       {error && <Alert severity="error" action={<Button color="inherit" size="small" disabled={busy || loading} onClick={() => void load()}>Повторить</Button>}>{error}</Alert>}
       <Typography variant="body2" color="text.secondary">
-        Загрузите одно или оба фото одного персонажа. Для селфи и сцен с персонажем модель получит все загруженные образцы. Для остальных изображений они не используются.
+        Загрузите фото одного персонажа. Для кадров сбоку и со спины используются соответствующие фото. Если нужного фото нет, модель использует доступные референсы.
       </Typography>
       {loading ? <CircularProgress size={20} aria-label="Загрузка образа персонажа" /> : config && (
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 3 }}>
-          {(['waist', 'full'] as const).map(slot => (
-            <PhotoSlot key={slot} slot={slot} reference={slot === 'waist' ? config.reference : config.fullBody}
+          {(['waist', 'full', 'side', 'back'] as const).map(slot => (
+            <PhotoSlot key={slot} slot={slot} reference={{ waist: config.reference, full: config.fullBody, side: config.side, back: config.back }[slot]}
               busy={busy} setError={setError}
               onUpload={file => void act(() => uploadCharacterReference(file, slot), 'Фото сохранено')}
               onDelete={() => void act(() => removeCharacterReference(slot), 'Фото удалено')} />
@@ -70,8 +77,7 @@ interface PhotoSlotProps {
 }
 
 function PhotoSlot({ slot, reference, busy, setError, onUpload, onDelete }: PhotoSlotProps) {
-  const waist = slot === 'waist';
-  const label = waist ? 'По пояс' : 'В полный рост';
+  const { label, hint, alt } = slotDetails[slot];
   const [preview, setPreview] = useState('');
   const [previewFailed, setPreviewFailed] = useState(false);
   useEffect(() => {
@@ -96,14 +102,14 @@ function PhotoSlot({ slot, reference, busy, setError, onUpload, onDelete }: Phot
   return <Stack spacing={1.5} role="group" aria-label={label}>
     <Typography variant="subtitle2" component="h3">{label}</Typography>
     <Box sx={{ height: 280, display: 'grid', placeItems: 'center', bgcolor: 'background.default', borderRadius: 1, overflow: 'hidden' }}>
-      {preview ? <Box component="img" src={preview} alt={waist ? 'Текущий эталон внешности персонажа' : 'Персонаж в полный рост'}
+      {preview ? <Box component="img" src={preview} alt={alt}
         onError={() => { setPreview(''); setPreviewFailed(true); }}
         sx={{ display: 'block', maxHeight: 280, maxWidth: '100%', objectFit: 'contain' }} />
         : <Typography variant="body2" color="text.secondary" sx={{ px: 2, textAlign: 'center' }}>
           {reference?.unavailable && reference.source === 'default' ? 'Стандартный образ недоступен. Загрузите своё фото.'
             : reference?.unavailable ? 'Не удалось прочитать фото. Замените или удалите его.'
             : previewFailed ? 'Не удалось показать фото. Обновите страницу или замените файл.'
-            : reference?.present ? 'Загрузка изображения…' : waist ? 'Выберите фото, где хорошо видно лицо' : 'Выберите фото от головы до ступней'}
+            : reference?.present ? 'Загрузка изображения…' : hint}
         </Typography>}
     </Box>
     <Typography variant="body2" color="text.secondary">

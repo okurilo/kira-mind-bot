@@ -24,6 +24,7 @@ async function main() {
   page.on('pageerror', error => pageErrors.push(error.message));
   let current = { ...profile };
   let fullPhoto;
+  const anglePhotos = new Map();
   let unreadable = false;
   const sample = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
   let delayedRefresh;
@@ -56,10 +57,18 @@ async function main() {
         settings: { enabled: false, model: 'gpt-image-1', size: '1024x1024', quality: 'low' },
         models: [], sizes: [], qualities: [], connection: { configured: false, baseUrlSource: '', keySource: '' },
         fullBody: { present: Boolean(fullPhoto), unavailable: unreadable, source: unreadable || fullPhoto ? 'custom' : undefined },
+        ...Object.fromEntries(['side', 'back'].map(slot => [slot, { present: anglePhotos.has(slot), source: anglePhotos.has(slot) ? 'custom' : undefined }])),
         reference: { present: current.characterName === 'Лев', source: 'custom' },
       } });
       if (url.pathname === '/api/image-generation/reference') {
-        if (url.searchParams.get('slot') !== 'full') return route.fulfill({ contentType: 'image/png', body: sample });
+        const slot = url.searchParams.get('slot');
+        if (slot === 'side' || slot === 'back') {
+          if (route.request().method() === 'GET') return route.fulfill({ contentType: 'image/png', body: anglePhotos.get(slot) });
+          if (route.request().method() === 'DELETE') anglePhotos.delete(slot);
+          else anglePhotos.set(slot, route.request().postDataBuffer());
+          return route.fulfill({ json: { success: true } });
+        }
+        if (slot !== 'full') return route.fulfill({ contentType: 'image/png', body: sample });
         if (route.request().method() === 'GET') return route.fulfill({ contentType: 'image/png', body: fullPhoto });
         unreadable = false;
         fullPhoto = route.request().method() === 'DELETE' ? undefined : route.request().postDataBuffer();
@@ -88,7 +97,7 @@ async function main() {
     await page.getByRole('combobox', { name: 'Род персонажа' }).click();
     await page.getByRole('option', { name: 'Мужской' }).click();
     await page.getByRole('tab', { name: 'Внешность' }).click();
-    for (const name of ['По пояс', 'В полный рост']) await page.getByRole('group', { name }).getByText('Фото не добавлено').waitFor();
+    for (const name of ['По пояс', 'В полный рост', 'Сбоку', 'Со спины']) await page.getByRole('group', { name }).getByText('Фото не добавлено').waitFor();
     await page.getByRole('tab', { name: 'Характер' }).click();
     unreadable = true;
     await page.getByLabel('Имя ассистента').fill('Лев');
@@ -126,6 +135,16 @@ async function main() {
     await fullSlot.getByText('Фото не добавлено').waitFor();
     assert.equal(fullPhoto, undefined);
     await page.getByRole('group', { name: 'По пояс' }).getByRole('img').waitFor();
+    for (const [slot, label] of [['side', 'Сбоку'], ['back', 'Со спины']]) {
+      const group = page.getByRole('group', { name: label });
+      await group.locator('input[type=file]').setInputFiles({ name: `${slot}.png`, mimeType: 'image/png', buffer: sample });
+      await group.getByRole('img').waitFor();
+      assert.deepEqual(anglePhotos.get(slot), sample);
+    }
+    await page.getByRole('group', { name: 'Сбоку' }).getByRole('button', { name: 'Удалить фото' }).click();
+    await page.getByRole('group', { name: 'Сбоку' }).getByText('Фото не добавлено').waitFor();
+    assert.equal(anglePhotos.has('side'), false);
+    await page.getByRole('group', { name: 'Со спины' }).getByRole('img').waitFor();
     await page.getByRole('button', { name: 'Настройки' }).first().click();
     await page.getByRole('tab', { name: 'Система' }).click();
     await page.getByText('Проактивность и переписки').click();

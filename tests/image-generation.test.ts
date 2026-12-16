@@ -32,6 +32,9 @@ test('one planning response carries both the scene and character presence; ambig
   assert.throws(() => parseImagePromptPlan('{"prompt":"", "includesCharacter":true}'));
   assert.deepEqual(parseImagePromptPlan('{"prompt":"Full-length photo in a library","includesCharacter":true,"referenceFraming":"full","photoReply":"  Листаю книгу.  "}'),
     { prompt: 'Full-length photo in a library', includesCharacter: true, referenceFraming: 'full', photoReply: 'Листаю книгу.' });
+  for (const [referenceFraming, prompt] of [['side', 'Profile portrait'], ['back', 'Full-length view from behind']]) {
+    assert.equal(parseImagePromptPlan(JSON.stringify({ prompt, includesCharacter: true, referenceFraming })).referenceFraming, referenceFraming);
+  }
   assert.deepEqual(parseImagePromptPlan('{"prompt":"Portrait","includesCharacter":true,"referenceFraming":"unknown","photoReply":"A private English prompt"}'),
     { prompt: 'Portrait', includesCharacter: true });
 });
@@ -250,6 +253,37 @@ test('runtime requires a reference for character scenes and transports generated
 
   await assert.rejects(service.generateOpenAiImage('Expired retry', false, 'both', undefined, undefined, settings, '2000-01-01'));
   assert.equal(requests.length, 6);
+  await t.test('side and back scenes send the matching image and fall back to existing photos', async () => {
+    const singlePhoto = async (prompt: string, slot: 'side' | 'back' | 'waist') => {
+      await service.generateOpenAiImage(prompt, true, slot);
+      const body = requests.pop()!.body as FormData;
+      assert.equal(body.getAll('image[]').length, 0);
+      return { bytes: Buffer.from(await (body.get('image') as Blob).arrayBuffer()), prompt: String(body.get('prompt')) };
+    };
+    await saveReference(directory, fullBody, 'side');
+    const back = png;
+    await saveReference(directory, png);
+    await saveReference(directory, back, 'back');
+    const sidePhoto = await singlePhoto('The character in profile', 'side');
+    assert.deepEqual(sidePhoto.bytes, fullBody);
+    assert.match(sidePhoto.prompt, /reference shows the character from the side/);
+    const rearPhoto = await singlePhoto('The character seen from behind', 'back');
+    assert.deepEqual(rearPhoto.bytes, back);
+    assert.match(rearPhoto.prompt, /reference shows the character from the back/);
+    assert.deepEqual((await singlePhoto('An ordinary selfie', 'waist')).bytes, png);
+    await service.generateOpenAiImage('Forest', false, 'back');
+    assert.deepEqual(JSON.parse(requests.pop()!.body as string).prompt, 'Forest');
+    const snapshot = await service.loadPhotoReferences();
+    await saveReference(directory, png.subarray(0, 30), 'back');
+    await assert.rejects(service.generateOpenAiImage('Back view', true, 'back', undefined, snapshot), /Образцы внешности изменились/);
+    assert.deepEqual((await singlePhoto('Back view', 'back')).bytes, png);
+    await deleteReference(directory, 'back');
+    assert.deepEqual((await singlePhoto('The character seen from behind', 'back')).bytes, png);
+    await deleteReference(directory, 'waist');
+    assert.deepEqual((await singlePhoto('Character portrait', 'waist')).bytes, fullBody);
+    await deleteReference(directory, 'side');
+  });
+
   const generated = path.dirname(filename);
   const originalFiles = (await fs.readdir(generated)).sort();
   const reply = () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
@@ -346,7 +380,7 @@ test('settings refresh reads once per pending connection, times out and can reco
   ]);
 });
 
-test('admin can manage two private photos independently and never mixes a custom body with the default face', async t => {
+test('admin can manage private photos independently and never mixes them with the default face', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'assistant-photos-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const app = require('../admin-panel/node_modules/express')();
@@ -369,6 +403,21 @@ test('admin can manage two private photos independently and never mixes a custom
   const other = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
   assert.equal((await fetch(base + full)).status, 401);
   assert.equal((await api('/reference?slot=../invalid', 'POST', png)).status, 400);
+  for (const slot of ['side', 'back']) {
+    const url = `/reference?slot=${slot}`;
+    assert.equal((await fetch(base + url)).status, 401);
+    assert.equal((await api(url)).status, 404);
+    assert.equal((await api(url, 'POST', other)).status, 200);
+    assert.equal((await api(waist)).status, 404);
+    assert.equal((await api(url, 'POST', png)).status, 200);
+    const preview = await api(url);
+    assert.equal(preview.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(Buffer.from(await preview.arrayBuffer()), png);
+    const state = await (await api('')).json() as any;
+    assert.equal(state[slot].source, 'custom');
+    assert.equal((await api(url, 'DELETE')).status, 200);
+    assert.equal((await api(url)).status, 404);
+  }
   assert.equal((await api(full, 'POST', other)).status, 200);
   assert.equal((await api(waist)).status, 404);
   assert.equal((await api(waist, 'POST', png)).status, 200);
