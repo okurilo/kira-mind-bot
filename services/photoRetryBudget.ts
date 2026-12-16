@@ -3,9 +3,9 @@ import { AppDataSource } from '../data-source';
 import { scopedBotKey } from '../utils/botIdentity';
 import { getZonedDateKey } from '../utils/time';
 
-/** A committed or uncertain reservation is never refunded to the day's allowance. */
-export async function reservePhotoRetry(signal?: AbortSignal): Promise<boolean> {
-    if (signal?.aborted || !AppDataSource.isInitialized) return false;
+/** A committed or uncertain reservation is never refunded. Return the usable reservation day. */
+export async function reservePhotoRetry(signal?: AbortSignal): Promise<string | undefined> {
+    if (signal?.aborted || !AppDataSource.isInitialized) return undefined;
     const timeout = AbortSignal.timeout(1500);
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let listener: ReturnType<typeof addAbortListener> | undefined;
@@ -29,9 +29,9 @@ export async function reservePhotoRetry(signal?: AbortSignal): Promise<boolean> 
             return rows.length === 1 ? day : undefined;
         });
         const day = await Promise.race([stopped, reserved]);
-        return day !== undefined && !deadline.aborted && day === getZonedDateKey(new Date());
+        return !deadline.aborted && day === getZonedDateKey(new Date()) ? day : undefined;
     } catch {
-        return false;
+        return undefined;
     } finally {
         listener?.[Symbol.dispose]();
     }

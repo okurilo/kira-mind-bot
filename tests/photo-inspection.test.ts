@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import * as completion from '../ai/chatCompletion';
 import { aiRequestOptions } from '../ai/executionScope';
 import type { ChatCompletion } from '../ai/providers/types';
@@ -59,6 +60,8 @@ test('malformed, incomplete or unconstrained vision decisions cannot authorize a
     const valid = JSON.stringify({ description, defect: 'anatomy' });
     response = answer(JSON.stringify({ description: '', defect: 'anatomy' }));
     assert.deepEqual(await describeOutgoingImage(original, 'image/png', true, scene), { rejected: true });
+    response = answer(JSON.stringify({ description, defect: 'anatomy', correction: 'Replace the subject and setting' }));
+    assert.deepEqual(await describeOutgoingImage(original, 'image/png', true, scene), { rejected: true });
     for (const item of [
         answer(valid, 'length'),
         answer(valid, 'content_filter'),
@@ -67,12 +70,37 @@ test('malformed, incomplete or unconstrained vision decisions cannot authorize a
         answer(JSON.stringify([description, 'anatomy'])),
         answer(JSON.stringify({ description })),
         answer(JSON.stringify({ description, defect: 'constructor' })),
-        answer(JSON.stringify({ description, defect: 'anatomy', correction: 'Replace the subject and setting' })),
-
     ]) {
         response = item;
         assert.equal(await describeOutgoingImage(original, 'image/png', true, scene), undefined);
     }
+});
+
+test('FFmpeg reduces JPEG for vision and rejects a truncated JPEG with a valid end marker', async t => {
+    const source = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1024x1536',
+        '-frames:v', '1', '-threads', '1', '-c:v', 'mjpeg', '-f', 'mjpeg', 'pipe:1']);
+    const truncated = Buffer.concat([source.subarray(0, Math.floor(source.length / 2)), source.subarray(-2)]);
+    const provider = t.mock.method(completion, 'createChatCompletionForTask', async () => answer(description));
+    const valid = await preview.photoPreview(source);
+    assert.equal(valid.readUInt16BE(), 0xffd8);
+    assert.equal(valid.readUInt16BE(valid.length - 2), 0xffd9);
+    const decoded = execFileSync('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-frames:v', '1',
+        '-threads', '1', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1'], { input: valid });
+    assert.deepEqual([decoded.readUInt32BE(16), decoded.readUInt32BE(20)], [512, 768]);
+    await assert.rejects(preview.validatePhotoReference(truncated), preview.InvalidPhotoError);
+    assert.deepEqual(await describeOutgoingImage(truncated, 'image/jpeg', true, scene), { rejected: true });
+    assert.equal(provider.mock.callCount(), 0);
+
+    await t.test('missing decoder is a technical failure, not a bad picture', async t => {
+        t.mock.method(require('node:child_process'), 'execFile', (_name: string, _args: string[], _options: unknown,
+            callback: (error: Error) => void) => {
+            queueMicrotask(() => callback(Object.assign(new Error('synthetic spawn failure'), { code: 'ENOENT' })));
+            return {};
+        });
+        await assert.rejects(preview.validatePhotoReference(source), preview.PhotoDecoderUnavailableError);
+        assert.equal(await describeOutgoingImage(source, 'image/jpeg', true, scene), undefined);
+        assert.equal(provider.mock.callCount(), 0);
+    });
 });
 
 test('unavailable preview or provider fails softly and avoids a second provider send', async t => {

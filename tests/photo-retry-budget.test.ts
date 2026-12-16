@@ -35,9 +35,9 @@ test('photo retries use a single durable conditional reservation for the bot and
         } });
     });
 
-    assert.deepEqual(await Promise.all(Array.from({ length: 3 }, () => reservePhotoRetry())), [true, true, false]);
+    assert.deepEqual(await Promise.all(Array.from({ length: 3 }, () => reservePhotoRetry())), ['2026-06-01', '2026-06-01', undefined]);
     t.mock.timers.setTime(midnight.getTime());
-    assert.equal(await reservePhotoRetry(), true);
+    assert.equal(await reservePhotoRetry(), '2026-06-02');
     assert.equal(transact.mock.callCount(), 4);
     assert.deepEqual(writes, [
         ...Array.from({ length: 3 }, () => [scopedBotKey('photo:retry-budget'), '2026-06-01']),
@@ -53,7 +53,20 @@ test('a reservation cannot authorize a retry if committing crosses local midnigh
         t.mock.timers.setTime(midnight.getTime());
         return result;
     });
-    assert.equal(await reservePhotoRetry(), false);
+    assert.equal(await reservePhotoRetry(), undefined);
+});
+
+test('a reservation reports the new day when the database becomes available after midnight', async t => {
+    const midnight = zonedDateTimeToDate(2026, 6, 2, 0, 0);
+    t.mock.timers.enable({ apis: ['Date'], now: midnight.getTime() - 1 });
+    useDatabase(t, async work => {
+        t.mock.timers.setTime(midnight.getTime());
+        return work({ query: async (_sql, params) => {
+            if (params) assert.equal(params[1], '2026-06-02');
+            return [{}];
+        } });
+    });
+    assert.equal(await reservePhotoRetry(), '2026-06-02');
 });
 
 test('failed and unavailable database operations cannot authorize a retry', async t => {
@@ -62,11 +75,11 @@ test('failed and unavailable database operations cannot authorize a retry', asyn
         throw Error('synthetic commit failure');
     });
     const canceled = AbortSignal.abort();
-    assert.equal(await reservePhotoRetry(canceled), false);
+    assert.equal(await reservePhotoRetry(canceled), undefined);
     assert.equal(transact.mock.callCount(), 0);
-    assert.equal(await reservePhotoRetry(), false);
+    assert.equal(await reservePhotoRetry(), undefined);
     Object.assign(AppDataSource, { isInitialized: false });
-    assert.equal(await reservePhotoRetry(), false);
+    assert.equal(await reservePhotoRetry(), undefined);
     assert.equal(transact.mock.callCount(), 1);
 });
 
@@ -82,7 +95,7 @@ test('cancellation and deadline stop the waiter without authorizing a late write
     const canceled = new AbortController();
     const pending = reservePhotoRetry(canceled.signal);
     canceled.abort();
-    assert.equal(await pending, false);
+    assert.equal(await pending, undefined);
     await assert.rejects(start(), { name: 'AbortError' });
     finish(undefined);
 
@@ -90,7 +103,7 @@ test('cancellation and deadline stop the waiter without authorizing a late write
     const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
     const timed = reservePhotoRetry();
     deadline.abort(new DOMException('synthetic deadline', 'TimeoutError'));
-    assert.equal(await timed, false);
+    assert.equal(await timed, undefined);
     await assert.rejects(start(), { name: 'TimeoutError' });
     finish(undefined);
     assert.equal(timeout.mock.callCount(), 1);
@@ -117,7 +130,7 @@ test('cancellation during the write rolls back the reservation when the database
     const pending = reservePhotoRetry(canceled.signal);
     await writing;
     canceled.abort();
-    assert.equal(await pending, false);
+    assert.equal(await pending, undefined);
     unblockWrite();
     await assert.rejects(transaction, { name: 'AbortError' });
 });

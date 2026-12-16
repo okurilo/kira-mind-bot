@@ -2,29 +2,46 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { AppDataSource } from '../data-source';
-import { BotSettingEntity } from '../entity/BotSettingEntity';
 import { RUNTIME_DATA_DIR } from '../utils/runtimeData';
 import { SETTING_KEY, defaultImageSettings, parseImageSettings, readReference, defaultReferenceForName, requestImage, type CharacterReference, type ImageSettings, type ReferenceSlot } from '../ai/imageGeneration';
 import { getZonedDateKey } from '../utils/time';
-import { photoPreview } from './photoPreview';
+import { PhotoDecoderUnavailableError, validatePhotoReference } from './photoPreview';
 import { config } from '../config';
 import { accountPolicyFetch,withAccountImageOperation } from '../ai/accountPolicy';
 
 let cached: ImageSettings | undefined;
 let refreshedAt = 0;
-export async function getImageSettings(): Promise<ImageSettings> {
+let settingsRead: Promise<ImageSettings> | undefined;
+export async function getImageSettings(fresh = false): Promise<ImageSettings> {
     if (!AppDataSource.isInitialized) return defaultImageSettings();
-    if (cached && Date.now() - refreshedAt < 5000) return cached;
-    let timer: NodeJS.Timeout | undefined;
-    const row = await Promise.race([
-        AppDataSource.getRepository(BotSettingEntity).findOneBy({ key: SETTING_KEY }),
-        new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Image settings timeout')), 3000);
-        }),
-    ]).finally(() => clearTimeout(timer));
-    cached = row ? parseImageSettings(row.value) : defaultImageSettings();
-    refreshedAt = Date.now();
-    return cached;
+    if (!fresh && cached && Date.now() - refreshedAt < 5000) return cached;
+    if (settingsRead) return settingsRead;
+    const deadline = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+            deadline.abort(new Error('Image settings timeout'));
+            reject(deadline.signal.reason);
+        }, 3000);
+    });
+    const read = AppDataSource.transaction(async tx => {
+        deadline.signal.throwIfAborted();
+        await tx.query("SET LOCAL statement_timeout = '1000ms'");
+        deadline.signal.throwIfAborted();
+        const [row] = await tx.query('SELECT value FROM bot_settings WHERE key = $1', [SETTING_KEY]);
+        return row ? parseImageSettings(row.value) : defaultImageSettings();
+    }).then(settings => {
+        deadline.signal.throwIfAborted();
+        cached = settings;
+        refreshedAt = Date.now();
+        return settings;
+    }).finally(() => {
+        // Keep all callers on this read until the transaction has returned its connection.
+        clearTimeout(timer);
+        settingsRead = undefined;
+    });
+    settingsRead = Promise.race([read, timeout]);
+    return settingsRead;
 }
 
 export class CharacterReferenceRequiredError extends Error {}
@@ -32,30 +49,42 @@ export type ReferenceFraming = ReferenceSlot | 'both';
 
 export async function loadPhotoReferences(signal?: AbortSignal) {
     let damaged = false;
+    let decoderUnavailable = false;
     const load = async (slot: ReferenceSlot, fallback: string | null = null) => {
         signal?.throwIfAborted();
         try {
             const photo = await readReference(RUNTIME_DATA_DIR, fallback, slot);
-            if (photo) await photoPreview(photo.data, signal);
+            if (photo) await validatePhotoReference(photo.data, signal);
             return photo;
         } catch (error) {
             signal?.throwIfAborted();
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw error;
-            damaged = true;
+            if (error instanceof PhotoDecoderUnavailableError) decoderUnavailable = true;
+            else damaged = true;
             return null;
         }
     };
     let [waist, full] = await Promise.all([load('waist'), load('full')]);
     const fallback = defaultReferenceForName(config.characterName);
-    if (!waist && !full && !damaged && fallback) waist = await load('waist', fallback);
-    return { waist, full, damaged };
+    if (!waist && !full && !damaged && !decoderUnavailable && fallback) waist = await load('waist', fallback);
+    return { waist, full, damaged, ...(decoderUnavailable ? { decoderUnavailable } : {}) };
 }
 type PhotoReferences = Awaited<ReturnType<typeof loadPhotoReferences>>;
 
-export function referenceNotice(damaged: boolean) {
+export function referenceNotice(damaged: boolean, decoderUnavailable = false) {
+    if (decoderUnavailable) return 'Сейчас не удалось проверить образец внешности. Попробуй запросить фото ещё раз.';
     return damaged
         ? 'Образцы внешности не читаются. Замени их в настройках ассистента → Личность → Внешность.'
         : 'В настройках ассистента нет образца внешности. Добавь его в разделе «Личность → Внешность».';
+}
+
+async function assertPhotoReferenceCurrent(photo: CharacterReference, slot: ReferenceSlot) {
+    try {
+        const fallback = photo.source === 'default' ? defaultReferenceForName(config.characterName) : null;
+        const full = fallback && await readReference(RUNTIME_DATA_DIR, null, 'full');
+        const current = full ? null : await readReference(RUNTIME_DATA_DIR, fallback, slot);
+        if (current && current.sha256 === photo.sha256 && current.source === photo.source) return;
+    } catch { /* a missing or unreadable replacement also invalidates the plan */ }
+    throw new CharacterReferenceRequiredError('Образцы внешности изменились. Запроси фото ещё раз.');
 }
 
 export async function generateOpenAiImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming = 'both',
@@ -66,23 +95,35 @@ export async function generateOpenAiImage(prompt: string, includesCharacter: boo
     signal?.throwIfAborted();
     const reference = framing === 'full' && photos?.full ? null : photos?.waist;
     const fullBody = framing === 'waist' && reference ? null : photos?.full;
-    if (includesCharacter && !reference && !fullBody) throw new CharacterReferenceRequiredError(referenceNotice(!!photos?.damaged));
+    if (includesCharacter && !reference && !fullBody) {
+        throw new CharacterReferenceRequiredError(referenceNotice(!!photos?.damaged, photos?.decoderUnavailable));
+    }
     return withAccountImageOperation(`image:${randomUUID()}`, () => generateImage(prompt, settings, reference, fullBody, signal, retryDay));
 }
 async function generateImage(prompt: string, settings: ImageSettings, reference?: CharacterReference | null,
     fullBody?: CharacterReference | null, signal?: AbortSignal, retryDay?: string): Promise<string> {
     signal?.throwIfAborted();
-    const fetchImpl = accountPolicyFetch<typeof fetch>('openai', (input, init) => {
+    const assertCurrent = async () => {
+        signal?.throwIfAborted();
+        if (reference || fullBody) {
+            await Promise.all([
+                reference && assertPhotoReferenceCurrent(reference, 'waist'),
+                fullBody && assertPhotoReferenceCurrent(fullBody, 'full'),
+            ]);
+        }
         signal?.throwIfAborted();
         if (retryDay && retryDay !== getZonedDateKey(new Date())) throw new Error('Photo retry expired');
-        return fetch(input, init);
-    });
+    };
+    const send = accountPolicyFetch<typeof fetch>('openai', (input, init) => fetch(input, init),
+        reference || fullBody || retryDay ? assertCurrent : undefined);
     const image = await requestImage({ settings, prompt, reference, fullBody,
-        fetchImpl: signal ? (input, init) => fetchImpl(input, {
+        fetchImpl: signal ? (input, init) => send(input, {
             ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-        }) : fetchImpl,
+        }) : send,
     }).catch(error => {
         signal?.throwIfAborted();
+        const cause = (error as { cause?: unknown })?.cause;
+        if (cause instanceof CharacterReferenceRequiredError) throw cause;
         throw error;
     });
     signal?.throwIfAborted();

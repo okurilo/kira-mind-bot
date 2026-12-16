@@ -6,6 +6,7 @@ export const MODELS: string[];
 export const SIZES: string[];
 export const QUALITIES: string[];
 export const MAX_REFERENCE_BYTES: number;
+export const MAX_REFERENCE_PIXELS: number;
 export const DEFAULT_REFERENCE_PATH: string;
 export const IDENTITY_INSTRUCTION: string;
 export function parseImageSettings(raw: unknown): ImageSettings;

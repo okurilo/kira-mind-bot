@@ -1,3 +1,7 @@
+import type { WidgetApi } from '../generative-ui/telegram';
+import { getForwardedMessageInfo } from '../utils/forwardedMessage';
+import { bindAccountAiOperation } from '../ai/accountPolicy';
+import { cancelPersonalPhoto, hasActiveTelegramPhoto } from '../agents/imageGenerationAgent';
 import { InlineKeyboard } from 'grammy';
 import type { BotContext } from '../types';
 import { config } from '../config';
@@ -31,15 +35,53 @@ function telegramContext(ctx: BotContext) {
 }
 function active(ctx: BotContext) { return telegramContext(ctx) ? liveBrowserSessions.active(ctx.from!.id, browserContextScopeKey(ctx)) : null; }
 
+const detachedPhotoTurns = new Set<number>();
+
+/** Admit cancellation before other handlers can consume a callback or start a new turn. */
+export async function handleTelegramPhotoControl(ctx: BotContext): Promise<boolean> {
+    const owner = config.allowedUserId;
+    const widget = (ctx.update as { widget_query?: { id: string; from: { id: number }; chat?: { type: string } } }).widget_query;
+    if (widget?.from.id === owner && widget.chat?.type === 'private' && detachedPhotoTurns.has(owner)) {
+        const raw = ctx.api.raw as unknown as WidgetApi;
+        await raw.answerWidgetQuery({ widget_query_id: widget.id, data: JSON.stringify({ error: 'Дождись завершения предыдущего запроса.' }) }, AbortSignal.timeout(2500));
+        return true;
+    }
+    if (!telegramContext(ctx)) return false;
+    const message = ctx.message;
+    if (message?.text && /^\/cancel_photo(?:@\w+)?\s*$/i.test(message.text) && !getForwardedMessageInfo(message).isForwarded) {
+        await ctx.reply(cancelPersonalPhoto('telegram', owner) ? 'Останавливаю работу над снимком.' : 'Сейчас нет активного снимка.');
+        return true;
+    }
+    // A detached photo still owns its session and receipt until its final flush.
+    if (!detachedPhotoTurns.has(owner)) return false;
+    const text = 'Предыдущий запрос ещё завершается. Снимок можно отменить командой /cancel_photo.';
+    if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text });
+    else await ctx.reply(text);
+    return true;
+}
+
 /** The long agent turn keeps its existing pipeline; only Telegram's update reader is released when it starts. */
 export async function runTelegramBrowserResponsive(ctx: BotContext, work: () => Promise<void>) {
     if (!telegramContext(ctx)) return work();
+    if (detachedPhotoTurns.has(ctx.from!.id) && await handleTelegramPhotoControl(ctx)) return;
     let release!: () => void;
     const released = new Promise<void>(resolve => { release = resolve; });
     const old = ctx.releaseBrowserUpdate;
-    ctx.releaseBrowserUpdate = () => { old?.(); release(); };
+    const owner = ctx.from!.id;
+    let detachedPhoto = false;
+    ctx.releaseBrowserUpdate = () => {
+        if (hasActiveTelegramPhoto(owner)) {
+            detachedPhotoTurns.add(owner);
+            detachedPhoto = true;
+        }
+        old?.();
+        release();
+    };
     if (active(ctx)) release();
-    const running = work();
+    const running = bindAccountAiOperation(work)().finally(() => {
+        ctx.releaseBrowserUpdate = old;
+        if (detachedPhoto) detachedPhotoTurns.delete(owner);
+    });
     // Every caller retains its existing catch/finally/session-flush; no parallel browser executor is created.
     void running.catch(() => {});
     await Promise.race([running, released]);

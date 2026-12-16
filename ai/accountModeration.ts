@@ -6,7 +6,9 @@ const unavailable=()=>new ApiError(503,'moderation_unavailable','Проверк�
 const denied=()=>new ApiError(403,'content_policy_violation','Запрос остановлен проверкой безопасности.');
 
 /** Stateless request/output filter. No content, score or moderation body is logged or persisted. */
-export async function moderateAccountInputs(inputs:Input[],fetcher:any=require('node-fetch').default || require('node-fetch')):Promise<void>{
+export async function moderateAccountInputs(inputs:Input[],fetcher:any=require('node-fetch').default || require('node-fetch'),signal?:AbortSignal,
+    beforeImageSend?: () => Promise<void>):Promise<void>{
+    signal?.throwIfAborted();
     if(!inputs.length)return;
     const key=process.env.KIRA_PUBLIC_MODERATION_API_KEY || process.env.OPENAI_API_KEY;
     if(!key)throw unavailable();
@@ -21,15 +23,29 @@ export async function moderateAccountInputs(inputs:Input[],fetcher:any=require('
     if(text.length)batches.push(text);
     if(images.length)batches.push(images);
     for(const input of batches){
+        signal?.throwIfAborted();
         if(input.length>100 || JSON.stringify(input).length>24*1024*1024)throw unavailable();
+        const imageCheck = input[0].type === 'image_url' ? beforeImageSend : undefined;
+        if (imageCheck) {
+            await imageCheck();
+            signal?.throwIfAborted();
+        }
         await authorizeAccountOutbound('openai',url,false);
+        signal?.throwIfAborted();
+        if (imageCheck) {
+            await imageCheck();
+            signal?.throwIfAborted();
+        }
+        const timeout = AbortSignal.timeout(15_000);
         let response:any;
-        try{response=await fetcher(url,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15_000),
+        try{response=await fetcher(url,{method:'POST',redirect:'error',signal:signal ? AbortSignal.any([signal, timeout]) : timeout,
             headers:{authorization:`Bearer ${key}`,'content-type':'application/json'},body:JSON.stringify({model:'omni-moderation-latest',input})});}
-        catch{throw unavailable();}
+        catch{signal?.throwIfAborted();throw unavailable();}
+        signal?.throwIfAborted();
         if(!response.ok)throw unavailable();
         let body:any;
-        try{const raw=await response.text();if(raw.length>256*1024)throw unavailable();body=JSON.parse(raw);}catch{throw unavailable();}
+        try{const raw=await response.text();if(raw.length>256*1024)throw unavailable();body=JSON.parse(raw);}catch{signal?.throwIfAborted();throw unavailable();}
+        signal?.throwIfAborted();
         if(!Array.isArray(body.results) || !body.results.length || body.results.some((r:any)=>typeof r.flagged!=='boolean' || !r.categories || typeof r.categories!=='object'))throw unavailable();
         if(body.results.some((r:any)=>r.flagged))throw denied();
     }
@@ -58,31 +74,36 @@ export function moderationInputs(value:unknown):Input[]{
     return inputs;
 }
 
-export async function moderateAccountRequest(body:unknown,fetcher?:any):Promise<void>{
+export async function moderateAccountRequest(body:unknown,fetcher?:any,signal?:AbortSignal,beforeImageSend?:()=>Promise<void>):Promise<void>{
+    signal?.throwIfAborted();
     if(body && typeof body==='object' && typeof (body as any).entries==='function'){
         const inputs:Input[]=[];
         for(const [name,value]of (body as any).entries()){
+            signal?.throwIfAborted();
             if(typeof value==='string' && ['prompt','text','input'].includes(name))inputs.push({type:'text',text:value});
             else if(value && /^image\/(jpeg|png|webp)$/.test(value.type) && typeof value.arrayBuffer==='function'){
                 if(value.size>20*1024*1024)throw unavailable();
                 inputs.push({type:'image_url',image_url:{url:`data:${value.type};base64,${Buffer.from(await value.arrayBuffer()).toString('base64')}`}});
             }
         }
-        await moderateAccountInputs(inputs,fetcher);return;
+        await moderateAccountInputs(inputs,fetcher,signal,beforeImageSend);return;
     }
     if(typeof body!=='string')return; // Audio is checked through its returned transcript before downstream use.
     let parsed:unknown;try{parsed=JSON.parse(body);}catch{return;}
-    await moderateAccountInputs(moderationInputs(parsed),fetcher);
+    await moderateAccountInputs(moderationInputs(parsed),fetcher,signal,beforeImageSend);
 }
-export async function moderateAccountResponse(response:any,fetcher?:any):Promise<void>{
+export async function moderateAccountResponse(response:any,fetcher?:any,signal?:AbortSignal):Promise<void>{
+    signal?.throwIfAborted();
     if(!response.ok)return;
     const type=response.headers.get('content-type') || '';
     if(type.includes('text/event-stream'))throw unavailable(); // No unreviewed streaming tokens in the JSON API contract.
     if(type.includes('application/json')){
         const body=await response.clone().json();
-        await moderateAccountInputs(moderationInputs(body),fetcher);
+        signal?.throwIfAborted();
+        await moderateAccountInputs(moderationInputs(body),fetcher,signal);
     }else if(type.startsWith('text/')){
         const text=await response.clone().text();
-        if(text.trim())await moderateAccountInputs([{type:'text',text}],fetcher);
+        signal?.throwIfAborted();
+        if(text.trim())await moderateAccountInputs([{type:'text',text}],fetcher,signal);
     }
 }

@@ -8,7 +8,10 @@ import { defaultImageSettings, parseImageSettings, imageConnection, requestImage
 import { parseImagePromptPlan } from '../utils/imagePromptPlan';
 import { generatedImageInput } from '../utils/generatedImage';
 
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j/NkAAAAASUVORK5CYII=', 'base64');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAE0lEQVR4nGP8//8/AwMDCwMYAAAkFAMDuxa40wAAAABJRU5ErkJggg==', 'base64');
+const oversizedPng = Buffer.from(png);
+oversizedPng.writeUInt32BE(6500, 16);
+oversizedPng.writeUInt32BE(6500, 20);
 const env = { OPENAI_API_KEY: 'synthetic-key', OPENAI_BASE_URL: 'http://gateway.invalid/v1' };
 const settings = defaultImageSettings({});
 
@@ -95,6 +98,7 @@ test('canonical reference is private, atomic and refreshes immediately; invalid 
   const target = path.join(directory, 'image-generation', 'character-reference.image');
   assert.equal((await fs.stat(target)).mode & 0o777, 0o600);
   await assert.rejects(saveReference(directory, Buffer.from('<svg>not an image</svg>')));
+  await assert.rejects(saveReference(directory, oversizedPng), /40 мегапикселей/);
   assert.deepEqual((await readReference(directory))?.data, png);
   await deleteReference(directory);
   assert.equal(await readReference(directory, null), null);
@@ -176,14 +180,19 @@ test('runtime requires a reference for character scenes and transports generated
   await saveReference(directory, png);
   await t.test('a stalled decoder does not hide the other usable reference', async t => {
     const preview = require('../services/photoPreview');
-    const original = preview.photoPreview;
-    t.mock.method(preview, 'photoPreview', async (data: Buffer) => {
-      if (data.equals(png)) throw Object.assign(new Error('timeout'), { killed: true });
+    const original = preview.validatePhotoReference;
+    let bothUnavailable = false;
+    t.mock.method(preview, 'validatePhotoReference', async (data: Buffer) => {
+      if (bothUnavailable || data.equals(png)) throw new preview.PhotoDecoderUnavailableError();
       return original(data);
     });
     const result = await service.loadPhotoReferences();
     assert.equal(result.waist, null);
     assert.deepEqual(result.full?.data, fullBody);
+    assert.equal(result.decoderUnavailable, true);
+    bothUnavailable = true;
+    await assert.rejects(service.generateOpenAiImage('The character walking', true), /не удалось проверить образец/);
+    assert.equal(requests.length, 1);
   });
   await service.generateOpenAiImage('The character walking', true, 'both');
   const pair = requests[1].body as FormData;
@@ -204,11 +213,36 @@ test('runtime requires a reference for character scenes and transports generated
   await saveReference(directory, png.subarray(0, 30));
   await assert.rejects(service.generateOpenAiImage('Broken', true), /Замени/);
   assert.equal(requests.length, 4);
+  await assert.rejects(service.generateOpenAiImage('The character at the park, full length', true, 'full', undefined, partial), /Образцы внешности изменились/);
+  await saveReference(directory, fullBody);
+  await assert.rejects(service.generateOpenAiImage('The character at the park, full length', true, 'full', undefined, partial), /Образцы внешности изменились/);
+  assert.equal(requests.length, 4);
+  await saveReference(directory, png);
   await service.generateOpenAiImage('The character at the park, full length', true, 'full', undefined, partial);
   assert.match(String((requests[4].body as FormData).get('prompt')), /One waist-up identity photo/);
-  await saveReference(directory, png);
   await deleteReference(directory, 'full');
   assert.deepEqual(Buffer.from(await ((requests[4].body as FormData).get('image') as Blob).arrayBuffer()), png);
+  await t.test('deleting a reference while the account send is waiting suppresses the outbound request', async t => {
+    const policy = require('../ai/accountPolicy');
+    let admit!: () => void;
+    let waiting!: () => void;
+    const gate = new Promise<void>(resolve => { admit = resolve; });
+    const inPolicy = new Promise<void>(resolve => { waiting = resolve; });
+    t.mock.method(policy, 'accountPolicyFetch', (_provider: string, send: typeof fetch, assertCurrent: () => Promise<void>) =>
+      async (...args: Parameters<typeof fetch>) => {
+        await assertCurrent();
+        waiting();
+        await gate;
+        await assertCurrent();
+        return send(...args);
+      });
+    const pending = service.generateOpenAiImage('The character in the park', true, 'waist', undefined, partial);
+    await Promise.race([inPolicy, pending]);
+    await deleteReference(directory);
+    admit();
+    await assert.rejects(pending, /Образцы внешности изменились/);
+    assert.equal(requests.length, 5);
+  });
   await service.generateOpenAiImage('Forest', false, 'full');
   assert.equal(JSON.parse(requests[5].body as string).prompt, 'Forest');
   assert.equal(requests.length, 6);
@@ -277,6 +311,41 @@ test('runtime requires a reference for character scenes and transports generated
   });
 });
 
+test('settings refresh reads once per pending connection, times out and can recover', async t => {
+  const { AppDataSource } = await import('../data-source');
+  const { getImageSettings } = await import('../services/imageGenerationService');
+  const initialized = AppDataSource.isInitialized;
+  Object.assign(AppDataSource, { isInitialized: true });
+  t.after(() => Object.assign(AppDataSource, { isInitialized: initialized }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  type Transaction = (tx: { query: (sql: string, args?: unknown[]) => Promise<unknown> }) => Promise<unknown>;
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const query = t.mock.fn(async (_sql: string, args?: unknown[]) => args ? [{ value: settings }] : []);
+  let canConnect = false;
+  const transaction = t.mock.method(AppDataSource, 'transaction', async (work: Transaction) => {
+    if (!canConnect) await stalled;
+    return work({ query });
+  });
+  const first = getImageSettings(true);
+  const concurrent = getImageSettings(true);
+  const rejected = Promise.all([assert.rejects(first, /timeout/), assert.rejects(concurrent, /timeout/)]);
+  t.mock.timers.tick(3000);
+  await rejected;
+  await assert.rejects(getImageSettings(true), /timeout/);
+  assert.equal(transaction.mock.callCount(), 1);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(query.mock.callCount(), 0, 'an expired acquisition never starts a query');
+  canConnect = true;
+  assert.deepEqual(await getImageSettings(true), settings);
+  assert.equal(transaction.mock.callCount(), 2);
+  assert.deepEqual(query.mock.calls.map(call => call.arguments), [
+    ["SET LOCAL statement_timeout = '1000ms'"],
+    ['SELECT value FROM bot_settings WHERE key = $1', ['IMAGE_GENERATION_SETTINGS']],
+  ]);
+});
+
 test('admin can manage two private photos independently and never mixes a custom body with the default face', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'assistant-photos-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
@@ -304,6 +373,9 @@ test('admin can manage two private photos independently and never mixes a custom
   assert.equal((await api(waist)).status, 404);
   assert.equal((await api(waist, 'POST', png)).status, 200);
   assert.equal((await api(full, 'POST', Buffer.from('invalid'))).status, 400);
+  const badSize = await api(full, 'POST', oversizedPng);
+  assert.equal(badSize.status, 400);
+  assert.ok((await badSize.json() as { error: string }).error);
   const state = await (await api('')).json() as any;
   assert.equal(state.fullBody.source, 'custom');
   assert.equal(state.reference.source, 'custom');

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { BotContext, ConversationReplyContext, MessageHistory } from "../types";
 import { ProcessingResult } from "../orchestrator";
 import { getBotPersona, getCommunicationStyle, getBotBiography } from "../persona";
@@ -8,7 +9,7 @@ import { isAiContentSafetyError } from "../ai/contentSafety";
 import { reservePhotoRetry } from '../services/photoRetryBudget';
 import { loadPhotoReferences, referenceNotice, generateOpenAiImage, getImageSettings, CharacterReferenceRequiredError } from "../services/imageGenerationService";
 import { parseImagePromptPlan, characterImagePlanningInstruction } from "../utils/imagePromptPlan";
-import { formatPromptDateTime, getZonedDateKey } from "../utils/time";
+import { formatPromptDateTime } from "../utils/time";
 import { config } from "../config";
 import { promises as fs } from 'node:fs';
 import { describeOutgoingImage } from '../services/outgoingImageDescription';
@@ -18,6 +19,24 @@ import {
     type CharacterMoment,
     buildAssistantSelfPhotoPromptBrief,
 } from "../utils/assistantSelfPhoto";
+
+const apiPhotoRequest = new AsyncLocalStorage<string>();
+export function withPhotoApiRequest<T>(requestKey: string, work: () => T): T {
+    return apiPhotoRequest.run(requestKey, work);
+}
+
+const activePhotos = new Map<string, { controller: AbortController; requestKey?: string }>();
+
+export function hasActiveTelegramPhoto(ownerId: number) {
+    return activePhotos.has(`telegram:${ownerId}`);
+}
+
+export function cancelPersonalPhoto(channel: 'telegram' | 'api', ownerId: number, requestKey?: string): boolean {
+    const active = activePhotos.get(`${channel}:${ownerId}`);
+    if (!active || active.controller.signal.aborted || (channel === 'api' && (!requestKey || active.requestKey !== requestKey))) return false;
+    active.controller.abort();
+    return true;
+}
 
 /**
  * Агент для генерации изображений на основе запроса пользователя
@@ -37,37 +56,51 @@ export async function imageGenerationAgent(
     moment?: CharacterMoment,
     signal?: AbortSignal,
     reply?: ConversationReplyContext,
+    sourceRequest?: string,
 ): Promise<ProcessingResult> {
     const isSelfPhotoRequest = moment === 'selfie' || moment === 'photo';
     const stopped: ProcessingResult = { responseText: '', imageGenerated: false, operationStatus: 'failed' };
+    const cancelled = (): ProcessingResult => ({ ...stopped, responseText: 'Снимок отменён.' });
     if (signal?.aborted || isForwarded) return stopped;
-    // Detach this waiter without cancelling a chapter shared with another conversation.
-    const wait = async <T>(work: () => Promise<T>, shared = false): Promise<T> => {
-        if (!signal) return work();
-        signal.throwIfAborted();
+    // A surviving A-live waiter can take over if this request is cancelled.
+    const wait = async <T>(work: () => Promise<T>): Promise<T> => {
+        const currentSignal = signal;
+        if (!currentSignal) return work();
+        currentSignal.throwIfAborted();
         let abort!: () => void;
         const cancelled = new Promise<never>((_, reject) => {
-            abort = () => reject(signal.reason);
-            signal.addEventListener('abort', abort, { once: true });
+            abort = () => reject(currentSignal.reason);
+            currentSignal.addEventListener('abort', abort, { once: true });
         });
         try {
-            const task = shared ? work() : withAiExecutionScope({
-                signal, assertActive: () => signal.throwIfAborted(), onRequest: () => {},
+            const task = withAiExecutionScope({
+                signal: currentSignal, assertActive: () => currentSignal.throwIfAborted(), onRequest: () => {},
             }, work);
             return await Promise.race([task, cancelled]);
         } finally {
-            signal.removeEventListener('abort', abort);
+            currentSignal.removeEventListener('abort', abort);
         }
     };
+    const personal = isSelfPhotoRequest && ctx?.chat?.type === 'private' &&
+        ctx.from?.id === config.allowedUserId && !ctx.arRoom && !ctx.agentRuntimeStorageKey;
+    const api = personal && ctx.sessionStorageKey?.startsWith('api:');
+    const apiRequestKey = api ? apiPhotoRequest.getStore() : undefined;
+    const retryCancellable = Boolean(api ? apiRequestKey : ctx?.releaseBrowserUpdate);
+    const key = personal ? `${api ? 'api' : 'telegram'}:${ctx.from!.id}` : undefined;
+    const controller = key ? new AbortController() : undefined;
+    if (controller && key) {
+        if (activePhotos.has(key)) return { ...stopped, responseText: 'Снимок ещё обрабатывается. Его можно отменить командой /cancel_photo.' };
+        activePhotos.set(key, { controller, requestKey: apiRequestKey });
+        signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+        if (!api) ctx?.releaseBrowserUpdate?.();
+    }
     const currentDate = new Date();
     let activityReply = '';
     let missingNotice = '';
     try {
         const settings = await wait(getImageSettings);
         const { enabled } = settings;
-        const personal = isSelfPhotoRequest && ctx?.chat?.type === 'private' &&
-            ctx.from?.id === config.allowedUserId && !ctx.arRoom;
-        if (signal?.aborted) return stopped;
+        if (signal?.aborted) return controller?.signal.aborted ? cancelled() : stopped;
         if (!enabled) {
             return { responseText: isSelfPhotoRequest
                 ? 'Фото отключены в настройках.'
@@ -78,9 +111,9 @@ export async function imageGenerationAgent(
         const references = isSelfPhotoRequest ? await wait(() => loadPhotoReferences(signal)) : undefined;
         const views = [references?.waist && 'waist', references?.full && 'full'].filter(Boolean).join(', ');
         const unavailable = !!references && !views;
-        if (unavailable && moment === 'selfie') missingNotice = referenceNotice(references.damaged);
-        const scene = personal ? await wait(() => getCurrentCharacterScene(currentDate, !missingNotice), true) : undefined;
-        if (signal?.aborted) return stopped;
+        if (unavailable && moment === 'selfie') missingNotice = referenceNotice(references.damaged, references.decoderUnavailable);
+        const scene = personal ? await wait(() => getCurrentCharacterScene(currentDate, !missingNotice)) : undefined;
+        if (signal?.aborted) return controller?.signal.aborted ? cancelled() : stopped;
         if (scene) activityReply = scene;
         const history = isSelfPhotoRequest ? messageHistory.slice(-5) : messageHistory;
         let historyContext = "";
@@ -134,7 +167,7 @@ export async function imageGenerationAgent(
         Верни промпт и признак присутствия персонажа в JSON по указанной системной схеме.
         `;
 
-        if (signal?.aborted) return stopped;
+        if (signal?.aborted) return controller?.signal.aborted ? cancelled() : stopped;
         const response = await wait(() => createChatCompletionForTask('lightweightText', {
             messages: [
                 {
@@ -147,7 +180,10 @@ export async function imageGenerationAgent(
                 },
                 {
                     role: "user",
-                    content: promptOptimizationQuery + '\nЕсли пользователь просит изменить прежнюю картинку, сохрани её сюжет и все детали из последнего описания в истории, кроме явно запрошенных изменений. Меняй только указанные элементы, не заменяя персонажей, предметы, одежду или их действия без просьбы.',
+                    content: promptOptimizationQuery + (sourceRequest && sourceRequest !== message
+                        ? '\nИсходная реплика владельца: ' + JSON.stringify(sourceRequest) +
+                            '. Она имеет приоритет над выделенным фрагментом. Примени общие условия к выбранному изображению. Если его только упоминают, цитируют или отрицают, верни {}. Остальные поручения не выполняй в этом кадре.'
+                        : '') + '\nЕсли пользователь просит изменить прежнюю картинку, сохрани её сюжет и все детали из последнего описания в истории, кроме явно запрошенных изменений. Меняй только указанные элементы, не заменяя персонажей, предметы, одежду или их действия без просьбы.',
                 }
             ],
             temperature: 0.3,
@@ -155,25 +191,25 @@ export async function imageGenerationAgent(
             response_format: { type: "json_object" },
         }));
 
-        if (signal?.aborted) return stopped;
+        if (signal?.aborted) return controller?.signal.aborted ? cancelled() : stopped;
         const plan = parseImagePromptPlan(response.choices[0]?.message?.content, unavailable);
         // A direct self-photo request cannot silently lose the canonical identity.
         const includesCharacter = moment === 'selfie' || plan.includesCharacter;
         const defaultFraming = moment === 'selfie' ? 'waist' : 'both';
         const fullLength = /\b(?:head[- ]to[- ]toe|full[- ](?:body|length))\b/iu.test(plan.prompt);
         if (references && unavailable && includesCharacter) {
-            return { ...stopped, responseText: [plan.missingReferenceReply, referenceNotice(references.damaged)].filter(Boolean).join('\n\n') };
+            return { ...stopped, responseText: plan.missingReferenceReply ?? '', photoReferenceNotice: referenceNotice(references.damaged, references.decoderUnavailable) };
         }
         const framing = plan.referenceFraming ?? (fullLength ? 'full' : defaultFraming);
         let prompt = plan.prompt;
         let retryDay: string | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
             signal?.throwIfAborted();
-            const current = await wait(getImageSettings);
+            const current = await wait(() => getImageSettings(attempt > 0));
             if (!current.enabled || current.model !== settings.model || current.quality !== settings.quality || current.size !== settings.size) break;
             if (attempt) {
-                retryDay = getZonedDateKey(new Date());
-                if (!await wait(() => reservePhotoRetry(signal))) break;
+                retryDay = await wait(() => reservePhotoRetry(signal));
+                if (!retryDay) break;
             }
             const file = await generateOpenAiImage(prompt, includesCharacter, framing, signal, references, settings, retryDay);
             const mime = file.endsWith('.png') ? 'image/png' : file.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
@@ -192,16 +228,16 @@ export async function imageGenerationAgent(
                 };
             }
             await fs.unlink(file).catch(() => undefined);
-            if (signal?.aborted) return stopped;
-            if (attempt || !personal || !check?.correction) break;
+            if (signal?.aborted) return controller?.signal.aborted ? cancelled() : stopped;
+            if (attempt || !personal || !retryCancellable || !check?.correction) break;
             prompt = `${plan.prompt}\n${check.correction}`;
         }
         return { ...stopped, responseText: 'Кадр не получился.' };
 
     } catch (error) {
-        if (signal?.aborted) return stopped;
+        if (signal?.aborted) return controller?.signal.aborted ? cancelled() : stopped;
         if (accountPolicyError(error) || isAiContentSafetyError(error)) throw error;
-        if (missingNotice) return { ...stopped, responseText: missingNotice };
+        if (missingNotice) return { ...stopped, photoReferenceNotice: missingNotice };
         if (error instanceof CharacterReferenceRequiredError) {
             return { responseText: error.message, imageGenerated: false, operationStatus: 'failed' };
         }
@@ -216,5 +252,7 @@ export async function imageGenerationAgent(
             imageGenerated: false,
             operationStatus: 'failed',
         };
+    } finally {
+        if (key && activePhotos.get(key)?.controller === controller) activePhotos.delete(key);
     }
 }

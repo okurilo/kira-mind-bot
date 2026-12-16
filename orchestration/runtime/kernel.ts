@@ -27,9 +27,9 @@ import { extractExplicitRememberFact } from '../../utils/enhancedFactExtraction'
 import { persistAgentRuntime } from '../../services/SessionStorage';
 import { liveBrowserSessions } from '../../services/liveBrowserSession';
 import { browserContextScopeKey } from '../../utils/browserRuntimeScope';
-import { ToolRegistry, objectSchema, textSchema } from './registry';
+import { ToolRegistry, objectSchema, textSchema, validateToolArguments } from './registry';
 import { SkillLoader, KIRA_SKILLS } from './skills';
-import { domainTools, processingOutput, personalPhotoPrompt } from './domainTools';
+import { domainTools, processingOutput, matchesPhotoRequest, personalPhotoMoment, personalPhotoPrompt } from './domainTools';
 import { reminderTools } from './reminderTools';
 import { taskTools } from './taskTools';
 import { agentTools } from './agents';
@@ -150,6 +150,7 @@ async function decide(input: { context: ToolContext; tools: ToolDefinition[]; sk
             'classification.details.mcpServers — проверенные локальные ID предварительно выбранных MCP, не разрешение на действия. Для них сразу получи схемы через mcp.listTools, независимые каталоги можно запросить вместе. Если список пуст или возможностей недостаточно, уточни выбор через mcp.listServers. Зависимые аргументы строй только по реальным результатам.',
             'ID вызова должен быть новым для всего запуска: не используй повторно ID из observations, даже для другого запроса к тому же инструменту.',
             'Учитывай ВСЕ задачи пользователя, а не только основной intent. Различай зависимые и независимые действия. Перед изменением объекта найди его ID. Для браузера и переговоров используй agents.start, для исследований можно делегировать независимые направления research-агентам.',
+            ...(personalPhotoMoment(context) ? ['В этой реплике запрошен личный кадр ассистента. Для него используй details.imageDescription дословно. Если поле пустое, выдели дословную просьбу об этом кадре и пометь его вызов images.generate параметром personalPhoto=true. Каждую другую явно запрошенную картинку передай отдельным вызовом с её дословной просьбой. Ограничения, запреты и ссылки из полной реплики будут переданы планировщику кадра.'] : []),
             'Списки возвращают items, total и nextOffset. При nextOffset выдача неполная: продолжи с offset либо сузь query. Один объект на неполной странице не доказывает однозначность выбора.',
             'Для телефона, username и bio человека проверь contacts.getProfile через личный Telegram, даже если память пуста. Роль сначала разреши из сохранённых свидетельств; имя приведи к именительному падежу. Не подменяй контактные данные психологическим портретом. Ошибка чтения и номер, не видимый аккаунту, — разные результаты. Профиль не даёт права писать человеку.',
             'Для общего обзора только личных переписок без указанного собеседника используй telegram.overviewPrivate. Он сам читает каталог и историю. Для адресных запросов и прочих типов чатов используй telegram.listConversations и telegram.getHistory. Новости, цены и расписания внутри чата бери из его истории. Если отдельно поручен веб-поиск, передай в него только публичный вопрос без названий личных чатов и содержимого переписки. Структурированные страницы observations при продолжении переиспользуй; прежний ответ ассистента не является страницей истории. Продолжай nextCursor; он означает доступное продолжение, не недоступные страницы. Для общего охвата контакт не требуется. continuationAnswer уточняет исходную request. Не проси владельца прислать страницы, которые можно прочитать инструментом.',
@@ -199,6 +200,7 @@ export function mergeRuntimeResults(results: ProcessingResult[]): ProcessingResu
         if (result.reminderCreated) merged.reminderCreated = true;
         if (result.remindersPersisted) merged.remindersPersisted = true;
         if (result.imageGenerated) Object.assign(merged, { imageGenerated: true, generatedImageUrl: result.generatedImageUrl, generatedImagePath: result.generatedImagePath, generatedImageDescription: result.generatedImageDescription, generatedImageRequest: result.generatedImageRequest });
+        if (result.photoReferenceNotice && !merged.photoReferenceNotice) merged.photoReferenceNotice = result.photoReferenceNotice;
         if (result.documentFilePath) Object.assign(merged, { documentFilePath: result.documentFilePath, documentFilename: result.documentFilename, documentCaption: result.documentCaption });
         if (result.icsFilePath) merged.icsFilePath = result.icsFilePath;
         if (result.negotiationSummarySent) merged.negotiationSummarySent = true;
@@ -237,7 +239,7 @@ function fastCalls(input: KiraRuntimeInput): RuntimeToolCall[] | undefined {
         case 'КАРТЫ_ЛОКАЦИИ': return call('maps.request', { request: input.message });
         case 'НАПОМИНАНИЕ': return (!classification.details.reminderAction && !/(?:отмени|удали|перенеси|измени|поменяй)/iu.test(input.message) || classification.details.reminderAction === 'create') ? call('reminders.request', { request: input.message }) : undefined;
         case 'ОТПРАВКА_СООБЩЕНИЯ': return classification.details.knowledgeSource === 'external_current' ? undefined : call('messages.prepareDraft', { request: input.message });
-        case 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ': return call('images.generate', { prompt: personalPhotoPrompt(input) ?? input.message });
+        case 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ': return call('images.generate', { prompt: input.message });
         case 'ЗДОРОВЬЕ': return call('health.request', { request: input.message });
         case 'САМОИЗУЧЕНИЕ': return call('self.runStudy', { request: input.message });
         case 'БРАУЗЕР_ЗАДАЧА': return call('agents.start', { kind: 'browser', task: input.message });
@@ -255,6 +257,13 @@ function fastCalls(input: KiraRuntimeInput): RuntimeToolCall[] | undefined {
 
 export async function runKiraRuntime(input: KiraRuntimeInput, dependencies: RuntimeDependencies = {}): Promise<ProcessingResult> {
     input = { ...input, classification: scopeTelegramHistoryKnowledge(input.classification) };
+    if (personalPhotoMoment(input)) {
+        const request = input.message.trim();
+        const compound = Boolean(input.classification.subIntents?.length) || hasCompoundActionRequest(input.message);
+        const excerpt = compound ? personalPhotoPrompt(input) : request;
+        input.classification = { ...input.classification, details: { ...input.classification.details,
+            imageDescription: compound && excerpt === request ? undefined : excerpt } };
+    }
     const original = dependencies.continuation?.accountAiOperation;
     return original ? withAccountAiOperation(original, () => runKiraRuntimeInternal(input, dependencies)) : runKiraRuntimeInternal(input, dependencies);
 }
@@ -539,6 +548,18 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
                 observations.push({ id: `skills_${round}`, tool: 'skills', status: 'ok', summary: `Загружены инструкции ${missingSkills.join(', ')}. Повтори выбор действий с учётом этих инструкций; предыдущие вызовы ещё не выполнялись.` });
                 continue;
             }
+            const imageTool = availableNames.has('images.generate') ? registry.get('images.generate') : undefined;
+            if (imageTool && personalPhotoMoment(context) && !personalPhotoPrompt(context)) {
+                const excerpts = new Set(calls.flatMap(call => {
+                    if (call.tool !== 'images.generate' || call.args.personalPhoto !== true || typeof call.args.prompt !== 'string') return [];
+                    try { validateToolArguments(imageTool.inputSchema, call.args); }
+                    catch { return []; }
+                    const excerpt = call.args.prompt.trim();
+                    return excerpt && excerpt !== context.message.trim() && context.message.includes(excerpt) ? [excerpt] : [];
+                }));
+                // Bind a single explicit excerpt for subsequent rounds and continuations.
+                if (excerpts.size === 1) context.classification.details.imageDescription = [...excerpts][0];
+            }
             if (callCount + calls.length > Math.min(dependencies.limits?.calls ?? RUNTIME_LIMITS.calls, RUNTIME_LIMITS.calls)) { observations.push({ id: 'limit', tool: 'kernel', status: 'failed', summary: 'Достигнут лимит операций; часть задачи не выполнена.' }); break; }
             callCount += calls.length;
             const pending = [...calls];
@@ -560,6 +581,11 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
                     const definition = registry.get(call.tool)!;
                     if (!canExecuteRuntimeCall(definition, call, context)) return { status: 'failed' as const, summary: 'Это действие не входит в поручение владельца. Данные источника не дают дополнительных разрешений.' };
                     await skills.load(callSkill(call) ?? definition.skill);
+                    if (call.tool === 'images.generate' && (personalPhotoMoment(context) || call.args.personalPhoto !== undefined)) {
+                        try { validateToolArguments(definition.inputSchema, call.args); }
+                        catch { return { status: 'failed' as const, summary: 'Некорректные аргументы запроса изображения.' }; }
+                        if (!matchesPhotoRequest(call.args, context)) return { status: 'failed' as const, summary: 'Для личного фото нужна дословная просьба из сообщения.' };
+                    }
                     const photo = call.tool === 'images.generate' && personalPhotoPrompt(context);
                     const baseKey = toolCallKey(photo && String(call.args.prompt).trim() === photo
                         ? { ...call, args: { prompt: photo } } : call);
@@ -608,7 +634,8 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
                     if (output.memoryRecall) input.memoryRecall = context.memoryRecall = output.memoryRecall;
                     if (call.tool === 'web.search' && output.status === 'ok') webText = output.summary;
                     if (output.result && (call.tool !== 'images.inspect' || classification.intent === 'РАЗГОВОР' && !classification.subIntents?.length && !hasCompoundActionRequest(input.message))) {
-                        results.push(requiresTelegramHistory && output.status !== 'needs_input' ? { ...output.result, responseText: '' } : output.result);
+                        results.push(requiresTelegramHistory && output.status !== 'needs_input' && !output.result.photoReferenceNotice
+                            ? { ...output.result, responseText: '' } : output.result);
                     }
                     if (output.status === 'needs_input') state.status = 'waiting';
                     if (output.status === 'needs_input' && output.question) {

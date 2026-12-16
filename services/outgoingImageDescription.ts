@@ -63,11 +63,10 @@ export async function describeOutgoingImage(data: Buffer, mime = 'image/jpeg', s
         if (!inspection) return normalizeImageDescription(choice?.message?.content);
         if (choice?.finish_reason !== 'stop' || !choice.message.content) return undefined;
         const result = JSON.parse(choice.message.content);
-        if (!result || Object.keys(result).length !== 2) return undefined;
-        const description = normalizeImageDescription(result.description);
-        const correction = photoCorrections.get(result.defect);
-        if (correction && !description) return { rejected: true };
-        return description && (result.defect === null || correction) ? { description, correction } : undefined;
+        const correction = photoCorrections.get(result?.defect);
+        const description = normalizeImageDescription(result?.description);
+        if (!result || Object.keys(result).length !== 2 || !description) return correction ? { rejected: true } : undefined;
+        return (result.defect === null || correction) ? { description, correction } : undefined;
     } catch (error) {
         if (error instanceof InvalidPhotoError) return { rejected: true };
         // Provider errors can contain private pixels/prompts. Keep diagnostics content-free.

@@ -1,3 +1,7 @@
+import { imageGenerationAgent } from '../agents/imageGenerationAgent';
+import * as photoGeneration from '../services/imageGenerationService';
+import { config } from '../config';
+import type { BotContext } from '../types';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
@@ -224,4 +228,36 @@ test('unexpected failures do not disclose secrets or stack traces', async t => {
     const body = await res.text();
     assert.doesNotMatch(body, /synthetic-secret|private\/path|stack/);
     assert.ok(res.headers.get('x-request-id'));
+});
+
+test('authenticated photo cancellation bypasses the busy gate for its own conversation', async t => {
+    const owner = config.allowedUserId;
+    config.allowedUserId = options.ownerId;
+    t.after(() => { config.allowedUserId = owner; });
+    let started!: () => void;
+    const processing = new Promise<void>(resolve => { started = resolve; });
+    t.mock.method(photoGeneration, 'getImageSettings', () => {
+        started();
+        return new Promise(() => {});
+    });
+    const ctx = {
+        chat: { id: options.ownerId, type: 'private' }, from: { id: options.ownerId },
+        sessionStorageKey: `api:${options.ownerId}`,
+    } as BotContext;
+    const { request, post, url } = await fixture(t, { message: async () => {
+        const result = await imageGenerationAgent('Покажи своё лицо', false, '', [], '', ctx, 'selfie');
+        assert.equal(result.imageGenerated, false);
+        return { messages: [] };
+    } });
+    const turn = post('/messages', { text: 'Покажи своё лицо' });
+    await processing;
+    assert.equal((await fetch(url + '/photo-generation', { method: 'DELETE' })).status, 401);
+    assert.equal((await request('/photo-generation', { method: 'DELETE' })).status, 400);
+    const cancel = (key = 'synthetic-key-001') => request('/photo-generation', { method: 'DELETE', headers: { 'Idempotency-Key': key } });
+    assert.deepEqual(await (await cancel('another-turn-001')).json(), { cancelled: false });
+    const response = await cancel();
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { cancelled: true });
+    assert.equal((await turn).status, 200);
+    assert.deepEqual(await (await cancel()).json(), { cancelled: false });
 });

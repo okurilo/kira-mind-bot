@@ -1,3 +1,5 @@
+import { currentAccountAiOperation, withAccountAiOperation } from '../ai/accountPolicy';
+import { handleTelegramPhotoControl, runTelegramBrowserResponsive } from '../services/liveBrowserTelegram';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { promises as fs } from 'node:fs';
@@ -12,7 +14,7 @@ import * as agentMemory from '../utils/agentMemoryContext';
 import * as episodes from '../services/MemoryEpisodeService';
 import * as orchestrator from '../orchestrator';
 import * as storage from '../services/SessionStorage';
-import { imageGenerationAgent } from '../agents/imageGenerationAgent';
+import { imageGenerationAgent, cancelPersonalPhoto } from '../agents/imageGenerationAgent';
 import { mapsAgent } from '../agents/googleMapsAgent';
 import { GoogleMapsService } from '../services/googleMaps';
 import * as outgoingDescription from '../services/outgoingImageDescription';
@@ -34,7 +36,7 @@ import type { RecurringTask } from '../types/recurringTaskTypes';
 
 const cat = 'Я нарисовала кота-астронавта в белом скафандре с золотой рыбкой в лапах на фоне синего космоса. Получилось ярко и мечтательно.';
 const selfie = 'Я сижу у окна в кафе в зелёном свитере и держу чашку. Вокруг тёплый вечерний свет.';
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j/NkAAAAASUVORK5CYII=', 'base64');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAF0lEQVR4nGP8y0AaYCFR/aiGUQ1DSAMAaAABO/WgKQIAAAAASUVORK5CYII=', 'base64');
 const references = { waist: { data: png, mime: 'image/png' }, full: { data: png, mime: 'image/png' }, damaged: false };
 const { describeOutgoingImage } = outgoingDescription;
 const answer = (content: string): any => ({ choices: [{ message: { content } }] });
@@ -309,7 +311,7 @@ test('a portrait without usable references delivers the contextual reply and a s
             });
             const generate = t.mock.method(generation, 'generateOpenAiImage', async () => assert.fail('No usable appearance reference'));
             const result = await imageGenerationAgent(request, false, '', [], '', ctx, moment);
-            await sendResultToUser(ctx, result);
+            await sendResultToUser(ctx, result, true);
             assert.equal(result.imageGenerated, false);
             assert.equal(result.generatedImagePath, undefined);
             assert.equal(deliveries.length, 1);
@@ -322,7 +324,7 @@ test('a portrait without usable references delivers the contextual reply and a s
                 assert.equal(lifeRead.mock.calls[0].arguments[1], false);
                 planner.mock.mockImplementationOnce(async () => answer('{'));
                 const fallback = await imageGenerationAgent(request, false, '', [], '', ctx, moment);
-                assert.equal(fallback.responseText, lines[1]);
+                assert.equal(fallback.photoReferenceNotice, lines[1]);
             }
             assert.equal(generate.mock.callCount(), 0);
             assert.equal(lifeRead.mock.callCount(), moment === 'selfie' ? 2 : 1);
@@ -340,8 +342,10 @@ test('personal photo review discards rejected files and uses at most one correct
         { name: 'accepted replacement', permit: true, first: defect, second: { description: selfie }, generations: 2, accepted: 1 },
         { name: 'defective replacement', permit: true, first: defect, second: defect, generations: 2, accepted: -1 },
         { name: 'retry budget refused', permit: false, first: defect, second: undefined, generations: 1, accepted: -1 },
+        { name: 'channel cannot cancel a paid retry', permit: true, first: defect, second: undefined, generations: 1, accepted: -1, noControl: true },
         { name: 'defect without valid description', permit: true, first: { rejected: true }, second: undefined, generations: 1, accepted: -1 },
         { name: 'vision unavailable', permit: true, first: undefined, second: undefined, generations: 1, accepted: 0 },
+        { name: 'cancelled by the owner during vision', permit: true, first: defect, second: undefined, generations: 1, accepted: -1, ownerCancel: true },
         { name: 'cancelled during retry admission', permit: true, first: defect, second: undefined, generations: 1, accepted: -1, cancel: true },
     ] as const;
     for (const scenario of cases) {
@@ -353,6 +357,8 @@ test('personal photo review discards rejected files and uses at most one correct
             const available = { ...references, waist: null, damaged: true };
             const readRefs = enablePersonalPhotos(t, available);
             const controller = new AbortController();
+            if (!('noControl' in scenario)) ctx.releaseBrowserUpdate = () => {};
+            let operationSignal: AbortSignal | undefined;
             const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'kira-photo-review-'));
             t.after(() => fs.rm(directory, { recursive: true, force: true }));
             const filenames = ['first.png', 'replacement.png'].map(file => path.join(directory, file));
@@ -367,7 +373,8 @@ test('personal photo review discards rejected files and uses at most one correct
                 const filename = filenames[generated++];
                 assert.ok(filename);
                 assert.equal(args[1], true);
-                assert.equal(args[3], controller.signal);
+                operationSignal ??= args[3];
+                assert.equal(args[3], operationSignal);
                 assert.equal(args[4], available);
                 await fs.writeFile(filename, png);
                 return filename;
@@ -378,15 +385,20 @@ test('personal photo review discards rejected files and uses at most one correct
                     assert.deepEqual(data, png);
                     assert.equal(mime, 'image/png');
                     assert.equal(includesCharacter, true);
-                    assert.equal(options.signal, controller.signal);
+                    assert.equal(options.signal, operationSignal);
+                    if ('ownerCancel' in scenario) {
+                        assert.equal(cancelPersonalPhoto('api', config.allowedUserId), false);
+                        assert.equal(cancelPersonalPhoto('telegram', config.allowedUserId), true);
+                        assert.equal(cancelPersonalPhoto('telegram', config.allowedUserId), false);
+                    }
                     assert.equal(options.expectedScene, prompt);
                     return inspected++ === 0 ? scenario.first : scenario.second;
                 });
             const reserve = t.mock.method(retryBudget, 'reservePhotoRetry', async (signal?: AbortSignal) => {
-                assert.equal(signal, controller.signal);
+                assert.equal(signal, operationSignal);
                 await assert.rejects(fs.access(filenames[0]), { code: 'ENOENT' });
                 if ('cancel' in scenario) controller.abort();
-                return scenario.permit;
+                return scenario.permit ? '2026-12-16' : undefined;
             });
             const result = await imageGenerationAgent('Покажи открытки рядом с собой', false, '', [], '', ctx, 'photo', controller.signal);
             await sendResultToUser(ctx, result);
@@ -398,7 +410,7 @@ test('personal photo review discards rejected files and uses at most one correct
             assert.deepEqual(await fs.readdir(directory), remaining);
             assert.equal(generate.mock.callCount(), scenario.generations);
             assert.equal(review.mock.callCount(), scenario.generations);
-            assert.equal(reserve.mock.callCount(), scenario.first && 'correction' in scenario.first ? 1 : 0);
+            assert.equal(reserve.mock.callCount(), scenario.first && 'correction' in scenario.first && !('ownerCancel' in scenario) && !('noControl' in scenario) ? 1 : 0);
             assert.equal(lifeRead.mock.callCount(), 1);
             assert.equal(plan.mock.callCount(), 1);
             assert.equal(generate.mock.calls[0].arguments[0], prompt);
@@ -627,4 +639,48 @@ test('recurring runs persist both generated photos and browser photos without re
     assert.equal(contexts.filter(entry => entry.delivery === 'photo').length, 3);
     assert.ok(persisted.some(entry => entry[2] === cat));
     assert.ok(persisted.some(entry => entry[2] === selfie));
+});
+
+test('Telegram stop remains available while newer turns wait for session persistence', async t => {
+    const { ctx } = context();
+    const owner = config.allowedUserId;
+    config.allowedUserId = ctx.from!.id;
+    t.after(() => { config.allowedUserId = owner; });
+    t.mock.method(generation, 'getImageSettings', () => new Promise(() => {}));
+    let drain!: () => void;
+    const flush = new Promise<void>(resolve => { drain = resolve; });
+    let writes = 0;
+    async function update(text: string) {
+        const { ctx: updateContext, deliveries } = context();
+        Object.assign(updateContext, { message: { text }, update: {} });
+        if (!await handleTelegramPhotoControl(updateContext)) writes++;
+        return deliveries;
+    }
+    let foreground: string | undefined;
+    const work = withAccountAiOperation({ id: 'photo-turn', background: false }, () => runTelegramBrowserResponsive(ctx, async () => {
+        await imageGenerationAgent('Покажи своё лицо', false, '', [], '', ctx, 'selfie');
+        await flush;
+        foreground = currentAccountAiOperation()?.id;
+    }));
+    try {
+        await work;
+        assert.match((await update('Создай напоминание'))[0].text, /завершается/u);
+        const previouslyQueued = context();
+        Object.assign(previouslyQueued.ctx, { update: {} });
+        await runTelegramBrowserResponsive(previouslyQueued.ctx, async () => { writes++; });
+        assert.match(previouslyQueued.deliveries[0].text, /завершается/u);
+        let widgetAck = '';
+        assert.equal(await handleTelegramPhotoControl({
+            update: { widget_query: { id: 'widget', from: ctx.from, chat: ctx.chat } },
+            api: { raw: { answerWidgetQuery: async (params: { data: string }) => { widgetAck = params.data; } } },
+        } as never), true);
+        assert.match(widgetAck, /Дождись/u);
+        assert.match((await update('/cancel_photo'))[0].text, /Останавливаю/u);
+        assert.equal(writes, 0);
+        assert.match((await update('Новый запрос'))[0].text, /завершается/u);
+    } finally { drain(); }
+    await new Promise(resolve => setImmediate(resolve));
+    await update('Новый запрос');
+    assert.equal(writes, 1);
+    assert.equal(foreground, 'photo-turn');
 });

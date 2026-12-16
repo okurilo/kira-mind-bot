@@ -35,6 +35,7 @@ map "$request_method:$uri" $kira_api_route_allowed {
     "PUT:/api/v1/health-sync/consent" 1;
     "~^DELETE:/api/v1/workouts/(devices|plans)/[0-9a-f-]{36}$" 1;
     "DELETE:/api/v1/health-sync/data" 1;
+    "DELETE:/api/v1/photo-generation" 1;
     "~^DELETE:/api/v1/dialogue-jobs/[0-9a-f-]{36}$" 1;
 }
 

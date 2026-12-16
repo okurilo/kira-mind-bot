@@ -416,7 +416,7 @@ export async function sendResultToUser(
     result: ProcessingResult,
     voiceRequested = false,
 ): Promise<{ message_id: number }> {
-    const primary = canSendPrimaryTelegramWidget(ctx, result, voiceRequested);
+    const primary = !result.photoReferenceNotice && canSendPrimaryTelegramWidget(ctx, result, voiceRequested);
     const entry = ctx.session?.messageHistory?.[0];
     const sent = await recordResultDelivery(ctx, result, async () => {
         if (primary) {
@@ -439,6 +439,10 @@ export async function sendResultToUser(
 }
 
 async function sendResultPayload(ctx: BotContext, result: ProcessingResult, voiceRequested: boolean): Promise<{ message_id: number }> {
+    if (result.photoReferenceNotice) {
+        result = { ...result, responseText: [result.responseText.trim(), result.photoReferenceNotice].filter(Boolean).join('\n\n') };
+        voiceRequested = false;
+    }
     if (result.artifacts?.length) {
         const sent = await replyProcessingResult(ctx, result, voiceRequested);
         for (const artifact of result.artifacts) {

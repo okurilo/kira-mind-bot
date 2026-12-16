@@ -687,7 +687,7 @@ export function registerTextMessageHandler(bot: Bot<BotContext>, options: { imme
             // HTTP callers must await the same complete flow, including its session flush.
             if (options.immediate) await processText();
             else if (fastDialogueEnabled()) await runTelegramBrowserResponsive(ctx, processText);
-            else setTimeout(processText, 2000);
+            else setTimeout(() => { void runTelegramBrowserResponsive(ctx, processText); }, 2000);
         } catch (error) {
             console.error("Ошибка при обработке сообщения:", error);
             await ctx.reply("Что-то пошло не так... Давай попробуем еще раз? 💫");
