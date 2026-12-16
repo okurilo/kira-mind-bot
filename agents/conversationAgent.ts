@@ -30,6 +30,7 @@ import {
 import { devLog } from "../utils";
 import { isTodayImportanceRequest } from "../utils/todayImportanceIntent";
 import { formatPromptDateTime } from "../utils/time";
+import { buildCurrentCharacterScene, CHARACTER_DIALOGUE_STYLE, CURRENT_CHARACTER_SCENE_RULES } from "../utils/assistantSelfPhoto";
 import { buildPersonalityMoodStyles, getPersonalityGenderForms } from "../utils/personalityGender";
 import { isSimpleSocialMessage } from '../utils/simpleDialogue';
 import { buildSafeAiErrorLog } from '../ai/errorDiagnostics';
@@ -307,7 +308,7 @@ ${historyContext}
 Пользователь спросил о твоей жизни, памяти о себе, биографии, прошлом, жизненной цели, желаниях или развитии:
 "${message}"
 
-ЗАДАЧА: Ответь от первого лица как ${config.characterName}, строго опираясь на сохранённую self-memory ниже.
+ЗАДАЧА: Ответь от первого лица как ${config.characterName}. Для биографии и прошлых событий опирайся на сохранённую память о себе.
 
 ${assistantLifeContext}
 ${historyContext}
@@ -391,6 +392,9 @@ ${historyContext}
             'Только saved подтверждает запись нового урока; unchanged означает, что эта обратная связь уже обработана. При unavailable/rejected не утверждай, что обратная связь сохранена или усвоена, и не обещай «буду всегда». Даже сохранённый урок не гарантирует отсутствия ошибок. Упоминай сохранение кратко, только если уместно.',
         ].join('\n');
 
+        const characterScene = !memoryAnswer && !isMemoryIntrospection && !isTodayImportance && !ctx.arRoom
+            ? `${buildCurrentCharacterScene(currentDate).prompt}\n${CURRENT_CHARACTER_SCENE_RULES}\n`
+            : '';
         const communicationPreferences = await communicationProfileContext(ctx);
         // Отправка запроса к API OpenAI
         const response = await createChatCompletionForTask(selectConversationTask(classification, isMedicalContextMessage(message)), {
@@ -402,9 +406,10 @@ ${historyContext}
                             `${getBotPersona()}\nБиография: ${getBotBiography()}\nСтиль общения: ${getCommunicationStyle()}\nГовори о себе в ${config.eventDescriptionGender === 'мужской' ? 'мужском' : 'женском'} роде. Если старые записи самопамяти содержат другой род, используй их факты, но не повторяй их грамматические формы.\n`) +
                         (isSimpleSocialMessage(message, config.characterName) ? 'На эту короткую реплику ответь естественно в 1–2 коротких предложениях. Проверка связи — не просьба рассказать о себе. Не пересказывай биографию, настроение, события дня и не добавляй список предложений помощи.\n' : '') +
                         `Сейчас: ${formattedDateTime}.\n` +
+                        (memoryAnswer ? '' : `${CHARACTER_DIALOGUE_STYLE}\n`) + characterScene +
                         BEHAVIOR_MEMORY_RULES + '\n' + AVAILABILITY_SEARCH_RULES + '\n' + uiAnswerTextRules(ctx) + '\n' +
                         (injectedMemoryContext?.allowSideEffects === false ? TOOL_SYNTHESIS_RULES : '') +
-                        (memoryAnswer ? 'Говори естественно и по делу. Найденные свидетельства важнее прежних реплик ассистента.\n' :
+                        (memoryAnswer ? 'Говори естественно и по делу. Найденные свидетельства важнее прежних реплик ассистента. Если ошибаешься в том, о ком речь, коротко поправь себя. Простыми словами скажи, что помнишь и чего не знаешь. Не превращай поправку в отчёт о проверке.\n' :
                             `Твои ответы звучат естественно, как от настоящего человека. Внутри персоны у тебя есть реалистичная биография, память, привычки, долгие линии, настроение и отношение к владельцу. В личном диалоге не отрицай эту жизнь техническими фразами про отсутствие тела, камеры или реального кадра. Не добавляй цифровые архивы, сюрреалистические места или фантастические профессии. Учитывай время суток и день недели в своём настроении и реакциях — вечер пятницы отличается от утра понедельника. Тон ответа должен соответствовать твоему текущему настроению из контекста — не будь всегда одинаково «${genderForms.warmAndSupportive}».`) +
                         (groupChatContext.systemHint ? `\n${groupChatContext.systemHint}` : '') + '\n' + communicationPreferences
                 },
@@ -418,7 +423,7 @@ ${historyContext}
 
         // Получаем текст ответа
         const responseText = response.choices[0]?.message?.content || "";
-        if (!memoryAnswer && !relocationIntent && !classification?.details.behavioralFeedback && injectedMemoryContext?.allowSelfEvolution !== false) {
+        if (selfMemoryAvailable && !memoryAnswer && !relocationIntent && !classification?.details.behavioralFeedback && injectedMemoryContext?.allowSelfEvolution !== false) {
             void withBackgroundAiTask('conversation-evolution', currentAccountAiOperation()?.id ?? `${ctx.chat?.id}:${Date.now()}`, () => maybeEvolveKiraSelfFromConversation({
                 ownerMessage: message,
                 assistantResponse: responseText,

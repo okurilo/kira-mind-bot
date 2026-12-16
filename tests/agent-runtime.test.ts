@@ -9,6 +9,7 @@ import { saveRemindersFromResult } from '../handlers/shared';
 import { config } from '../config';
 import { reminderService } from '../services/ReminderService';
 import * as sessionStorage from '../services/SessionStorage';
+import * as imageAgent from '../agents/imageGenerationAgent';
 import * as webSearch from '../agents/webSearchAgent';
 import * as chatCompletion from '../ai/chatCompletion';
 
@@ -212,6 +213,29 @@ describe('adaptive task execution', () => {
         ]);
         assert.equal(result.artifacts?.length, 3);
         assert.deepEqual(result.artifacts?.map(artifact => artifact.kind), ['image', 'image', 'document']);
+    });
+
+    test('delivers a photo failure once while retaining the failed receipt', async t => {
+        const value = input('ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ');
+        value.message = 'Пришли своё селфи';
+        const text = 'Фото не получилось. Попробуем ещё раз?';
+        t.mock.method(imageAgent, 'imageGenerationAgent', async () => ({ responseText: text, imageGenerated: false }));
+        const result = await runKiraRuntime(value, { persist: async () => {}, respond: async () => assert.fail('Unexpected second answer') });
+        assert.equal(result.responseText, text);
+        assert.equal(result.operationStatus, 'failed');
+        assert.equal(value.ctx.session.agentRuntime!.receipts[0].status, 'failed');
+    });
+
+    test('does not present an unverified suggestion as a second answer', async () => {
+        const value = input();
+        value.classification.details.knowledgeSource = 'external_current';
+        value.classification.details.externalVerification = 'availability';
+        const result = await runKiraRuntime(value, { forceLoop: true, registry: new ToolRegistry([
+            tool('web.search', 'read', async () => ({ status: 'failed', summary: 'Непроверенный вариант https://example.test' })),
+        ], () => true), decide: scripted([{ calls: [{ id: 'lookup', tool: 'web.search', args: {} }] }, { finish: true }]), persist: async () => {} });
+        assert.equal(result.operationStatus, 'failed');
+        assert.match(result.responseText, /доступно ли/);
+        assert.doesNotMatch(result.responseText, /example.test|Непроверенный|шаги/);
     });
 
     test('requires current evidence before an action and does not answer from stale knowledge after search failure', async () => {

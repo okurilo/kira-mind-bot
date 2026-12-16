@@ -8,6 +8,7 @@ import { config } from '../config';
 import * as completion from '../ai/chatCompletion';
 import * as generation from '../services/imageGenerationService';
 import * as selfMemory from '../utils/kiraSelfMemory';
+import * as agentMemory from '../utils/agentMemoryContext';
 import * as episodes from '../services/MemoryEpisodeService';
 import * as orchestrator from '../orchestrator';
 import * as storage from '../services/SessionStorage';
@@ -24,6 +25,8 @@ import { FactExtractionService, type DialoguePair } from '../services/FactExtrac
 import { executeRecurringTask } from '../services/recurringTaskScheduler';
 import { RecurringTaskRepository } from '../services/RecurringTaskRepository';
 import { AppDataSource } from '../data-source';
+import { ChatGroupRepository } from '../services/ChatGroupRepository';
+import { buildCurrentCharacterScene } from '../utils/assistantSelfPhoto';
 import type { BotContext, MessageHistory, SentMessageContext, SessionData } from '../types';
 import type { RecurringTask } from '../types/recurringTaskTypes';
 
@@ -113,13 +116,76 @@ test('selfie details come from the photo rather than biography or the requested 
     await fs.writeFile(filename, png);
     t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
     t.mock.method(generation, 'generateOpenAiImage', async (_prompt: string, includesCharacter: boolean) => { assert.equal(includesCharacter, true); return filename; });
-    t.mock.method(selfMemory, 'getKiraSelfMemoryState', async () => { throw new Error('no self-memory in test'); });
-    t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => []);
-    t.mock.method(selfMemory, 'searchKiraSelfEventsByQuery', async () => []);
     t.mock.method(completion, 'createChatCompletionForTask', async (task: string) => answer(task === 'browserVision' ? selfie : '{"prompt":"An internal selfie scene", "includesCharacter":false}'));
     const result = await imageGenerationAgent('Скинь фото, где ты сейчас');
     assert.equal(result.imageGenerated, true);
+    assert.equal(result.responseText, 'Держи 🙂');
     assert.equal(result.generatedImageDescription, selfie);
+});
+
+test('direct selfie requests reach image delivery with shared presence, explicit framing, and a single failure reply', async t => {
+    const originalMode = process.env.KIRA_ORCHESTRATION_MODE;
+    process.env.KIRA_ORCHESTRATION_MODE = 'skills';
+    t.after(() => {
+        if (originalMode === undefined) delete process.env.KIRA_ORCHESTRATION_MODE;
+        else process.env.KIRA_ORCHESTRATION_MODE = originalMode;
+    });
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'kira-selfie-turn-'));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const filename = path.join(directory, 'scene.png');
+    await fs.writeFile(filename, png);
+    t.mock.method(ChatGroupRepository, 'findAll', async () => []);
+    t.mock.method(storage, 'persistAgentRuntime', async () => {});
+    t.mock.method(agentMemory, 'fetchAgentMemoryContext', async () => ({ domain: 'personal', context: 'Память владельца для теста' }));
+    t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => { throw new Error('synthetic unavailable past events'); });
+    t.mock.method(generation, 'getImageSettings', async () => ({ enabled: true } as any));
+    t.mock.method(completion, 'createJsonChatCompletionForTask', async () => { throw new Error('unexpected intent or planning inference'); });
+    let fails = false;
+    const prompts: string[] = [];
+    const generate = t.mock.method(generation, 'generateOpenAiImage', async (prompt: string, includesCharacter: boolean, framing: string) => {
+        assert.equal(includesCharacter, true);
+        assert.equal(framing, prompt === 'Head-to-toe portrait in red' ? 'full' : 'waist');
+        if (fails) throw new Error('synthetic provider body');
+        return filename;
+    });
+    t.mock.method(completion, 'createChatCompletionForTask', async (...[task, params]: Parameters<typeof completion.createChatCompletionForTask>) => {
+        if (task === 'browserVision') throw new Error('synthetic optional vision failure');
+        assert.equal(task, 'lightweightText');
+        const prompt = String(params.messages[1].content);
+        prompts.push(prompt);
+        assert.match(String(params.messages[0].content), /"full" when the scene calls for head-to-toe framing/);
+        assert.ok(prompt.includes(buildCurrentCharacterScene(new Date()).prompt));
+        assert.ok(!prompt.includes('Память владельца для теста'));
+        return answer(JSON.stringify(prompt.includes('в полный рост')
+            ? { prompt: 'Head-to-toe portrait in red', includesCharacter: true }
+            : { prompt: 'Window-side selfie', includesCharacter: true, photoReply: 'Отвлеклась на минутку и сижу у окна.' }));
+    });
+    const first = context();
+    const result = await orchestrator.processMessage(first.ctx, 'скинь селфи что делаешь)', false, '', [], undefined, { fastDialogue: true });
+    await sendResultToUser(first.ctx, result);
+    assert.equal(first.deliveries.length, 2);
+    assert.equal(first.deliveries[0].text, 'Отвлеклась на минутку и сижу у окна.');
+    assert.ok(first.deliveries[1].photo instanceof InputFile);
+    assert.equal(first.ctx.session.messageHistory[0].kind, 'image');
+    const second = context();
+    const full = await orchestrator.processMessage(second.ctx, 'Пришли селфи в полный рост в красной куртке', false, '', first.ctx.session.messageHistory);
+    await sendResultToUser(second.ctx, full);
+    assert.equal(second.deliveries[0].text, 'Держи 🙂');
+    assert.ok(second.deliveries[1].photo instanceof InputFile);
+    assert.match(prompts[1], /в красной куртке/);
+    fails = true;
+    const error = context();
+    const failed = await orchestrator.processMessage(error.ctx, 'Пришли своё селфи');
+    await sendResultToUser(error.ctx, failed);
+    assert.equal(failed.operationStatus, 'failed');
+    assert.deepEqual(error.deliveries.map(delivery => delivery.text), ['С фото сейчас не вышло.']);
+    const current = context();
+    const noPhoto = await orchestrator.processMessage(current.ctx, 'Скинь селфи, чем занимаешься?');
+    await sendResultToUser(current.ctx, noPhoto);
+    assert.deepEqual(current.deliveries.map(delivery => delivery.text),
+        [`Я сейчас ${buildCurrentCharacterScene(new Date()).activity}. А с фото не вышло.`]);
+    assert.equal(generate.mock.callCount(), 4);
+    assert.equal(prompts.length, 4);
 });
 
 test('map history describes the actual marker without a provider URL or API key', async t => {

@@ -27,6 +27,10 @@ test('one planning response carries both the scene and character presence; ambig
   assert.equal(parseImagePromptPlan('```json\n{"prompt":"The assistant with a cat", "includesCharacter":true}\n```').includesCharacter, true);
   assert.throws(() => parseImagePromptPlan('{"prompt":"A portrait"}'));
   assert.throws(() => parseImagePromptPlan('{"prompt":"", "includesCharacter":true}'));
+  assert.deepEqual(parseImagePromptPlan('{"prompt":"Full-length photo in a library","includesCharacter":true,"referenceFraming":"full","photoReply":"  Листаю книгу.  "}'),
+    { prompt: 'Full-length photo in a library', includesCharacter: true, referenceFraming: 'full', photoReply: 'Листаю книгу.' });
+  assert.deepEqual(parseImagePromptPlan('{"prompt":"Portrait","includesCharacter":true,"referenceFraming":"unknown","photoReply":"A private English prompt"}'),
+    { prompt: 'Portrait', includesCharacter: true });
 });
 
 test('generic image uses generations with base64 output and never sends a character reference', async () => {
@@ -157,17 +161,27 @@ test('runtime requires a reference for character scenes and transports generated
     return new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
   }) as typeof fetch;
   await saveReference(directory, fullBody, 'full');
-  await service.generateOpenAiImage('The character in the park', true);
+  await service.generateOpenAiImage('The character in the park', true, 'waist');
   const single = requests[0].body as FormData;
   assert.deepEqual(Buffer.from(await (single.get('image') as Blob).arrayBuffer()), fullBody);
   await saveReference(directory, png);
-  await service.generateOpenAiImage('The character walking', true);
+  await service.generateOpenAiImage('The character walking', true, 'both');
   const pair = requests[1].body as FormData;
   assert.match(String(pair.get('prompt')), /same character.*waist-up.*full-length/);
   assert.deepEqual(await Promise.all(pair.getAll('image[]').map(async photo => Buffer.from(await (photo as Blob).arrayBuffer()))), [png, fullBody]);
-  await service.generateOpenAiImage('Forest', false);
-  assert.equal(JSON.parse(requests[2].body as string).prompt, 'Forest');
-  assert.equal(requests.length, 3);
+  await service.generateOpenAiImage('An ordinary selfie', true, 'waist');
+  await service.generateOpenAiImage('A head-to-toe portrait', true, 'full');
+  for (const [index, bytes] of [[2, png], [3, fullBody]] as const) {
+    const body = requests[index].body as FormData;
+    assert.deepEqual(Buffer.from(await (body.get('image') as Blob).arrayBuffer()), bytes);
+    assert.equal(body.getAll('image[]').length, 0);
+  }
+  await deleteReference(directory, 'full');
+  await service.generateOpenAiImage('The character at the park, full length', true, 'full');
+  assert.deepEqual(Buffer.from(await ((requests[4].body as FormData).get('image') as Blob).arrayBuffer()), png);
+  await service.generateOpenAiImage('Forest', false, 'full');
+  assert.equal(JSON.parse(requests[5].body as string).prompt, 'Forest');
+  assert.equal(requests.length, 6);
   assert.equal(generatedImageInput({ generatedImageUrl: 'https://maps.invalid/static' }), 'https://maps.invalid/static');
 });
 

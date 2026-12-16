@@ -542,7 +542,7 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
                         const literalReminder = call.tool === 'reminders.create' && typeof call.args.text === 'string' && input.message.toLocaleLowerCase().includes(call.args.text.toLocaleLowerCase());
                         const requiresCurrentEvidence = requiresWeb && classification.intent !== 'БРАУЗЕР_ЗАДАЧА' && !independentMaintenance && !literalReminder;
                         const isResearch = call.tool === 'agents.start' && call.args.kind === 'research';
-                        if (requiresCurrentEvidence && !isResearch && !hasCurrentEvidence()) return { status: 'failed' as const, summary: 'Сначала получи проверенный веб-контекст; зависящее от него действие ещё не выполнено.' };
+                        if (requiresCurrentEvidence && !isResearch && !hasCurrentEvidence()) return { status: 'failed' as const, summary: 'Пока нет подтверждения, это действие пришлось отложить.' };
                         if (state.status === 'waiting') return { status: 'needs_input' as const, summary: 'Сначала требуется ответ на уже заданный вопрос.' };
                         if (input.recurringTaskRun && call.tool.startsWith('reminders.') && call.tool !== 'reminders.list' && !/(?:напомни|напоминани)/iu.test(input.message)) return { status: 'failed' as const, summary: 'Неявное напоминание в фоновом запуске запрещено.' };
                         state.receipts.push({ key, tool: call.tool, status: 'running' });
@@ -632,9 +632,16 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
         if (telegramCoverage) context.memoryContext += `\n${telegramCoverage} Не называй выжимку полной; перечисли только прочитанное.`;
         const missingRequiredWeb = requiresWeb && !hasCurrentEvidence();
         const hasTelegramPages = observations.some(isTelegramHistoryObservation);
+        // Availability reviews can rule out a candidate even when none is safe to recommend.
+        const exclusions = missingRequiredWeb && classification.details.externalVerification === 'availability'
+            ? failures.filter(f => f.tool === 'web.search' && f.status === 'failed').flatMap(f => f.summary.split('\n\n'))
+                .filter(block => block.includes(': по найденным сведениям недоступно; исключено из рекомендаций.\nИсточники: '))
+            : [];
         if (missingRequiredWeb) results.push({ responseText: mcpRequested
-            ? 'Не удалось получить запрошенные актуальные данные из MCP-сервиса. Зависящие от них действия не подтверждены.'
-            : 'Не удалось проверить актуальные сведения в интернете. Зависящие от них действия не подтверждены.' });
+            ? 'Сейчас не получается получить свежие данные из MCP-сервиса.'
+            : classification.details.externalVerification === 'availability'
+                ? [...new Set(exclusions)].join('\n\n') || 'Не удалось проверить в интернете, доступно ли это сейчас. Хочешь, поищу другие варианты?'
+                : 'Не удалось проверить это в интернете. Не хочу гадать.' });
         const inspectionAnswered = input.images?.length && results.length && !hasCompoundActionRequest(input.message) && !classification.subIntents?.length && classification.intent === 'РАЗГОВОР';
         if (privateOverviewReply && !context.signal.aborted) {
             results.unshift({ responseText: privateOverviewReply });
@@ -645,7 +652,19 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
             results.unshift(answer);
         }
         if (!requiresTelegramHistory && failures.length && results.length && !results.some(result => result.keyboard)) {
-            results.push({ responseText: `Не завершены некоторые шаги:\n${failures.map(failure => `• ${failure.summary}`).slice(0, 4).join('\n')}` });
+            // Keep receipts intact for recovery, but don't echo a tool's own reply or unverified search results.
+            const reported = new Set(results.map(result => result.responseText.trim()));
+            let added = 0;
+            for (const failure of failures) {
+                if (missingRequiredWeb && failure.status === 'failed' &&
+                    (failure.tool === 'web.search' || failure.id === 'missing_mcp_evidence')) continue;
+                const summary = failure.summary.trim();
+                if (summary && !reported.has(summary)) {
+                    results.push({ responseText: summary });
+                    reported.add(summary);
+                    if (++added === 4) break;
+                }
+            }
         }
         if (state.status !== 'waiting' && state.status !== 'failed') state.status = failures.length || stopped || missingRequiredWeb ? 'failed' : 'completed';
         const result = mergeRuntimeResults(results);

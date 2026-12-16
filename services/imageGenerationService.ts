@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { AppDataSource } from '../data-source';
 import { BotSettingEntity } from '../entity/BotSettingEntity';
 import { RUNTIME_DATA_DIR } from '../utils/runtimeData';
-import { SETTING_KEY, defaultImageSettings, parseImageSettings, readReference, defaultReferenceForName, requestImage, type ImageSettings } from '../ai/imageGeneration';
+import { SETTING_KEY, defaultImageSettings, parseImageSettings, readReference, defaultReferenceForName, requestImage, type CharacterReference, type ImageSettings, type ReferenceSlot } from '../ai/imageGeneration';
 import { config } from '../config';
 import { accountPolicyFetch,withAccountImageOperation } from '../ai/accountPolicy';
 
@@ -20,14 +20,22 @@ export async function getImageSettings(): Promise<ImageSettings> {
 }
 
 export class CharacterReferenceRequiredError extends Error {}
-export async function generateOpenAiImage(prompt: string, includesCharacter: boolean): Promise<string> {
-    return withAccountImageOperation(`image:${randomUUID()}`,()=>generateImage(prompt,includesCharacter));
+export type ReferenceFraming = ReferenceSlot | 'both';
+
+export async function generateOpenAiImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming = 'both'): Promise<string> {
+    return withAccountImageOperation(`image:${randomUUID()}`, () => generateImage(prompt, includesCharacter, framing));
 }
-async function generateImage(prompt:string,includesCharacter:boolean):Promise<string>{
+async function generateImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming): Promise<string> {
     const settings = await getImageSettings();
-    const fullBody = includesCharacter ? await readReference(RUNTIME_DATA_DIR, null, 'full') : null;
-    const reference = includesCharacter ? await readReference(RUNTIME_DATA_DIR, fullBody ? null : defaultReferenceForName(config.characterName)) : null;
-    if (includesCharacter && !reference && !fullBody) throw new CharacterReferenceRequiredError('Добавьте эталон внешности в админке: «Личность → Внешность → Образ персонажа».');
+    let reference: CharacterReference | null = null;
+    let fullBody: CharacterReference | null = null;
+    if (includesCharacter) {
+        if (framing !== 'full') reference = await readReference(RUNTIME_DATA_DIR);
+        if (framing !== 'waist' || !reference) fullBody = await readReference(RUNTIME_DATA_DIR, null, 'full');
+        if (framing === 'full' && !fullBody) reference = await readReference(RUNTIME_DATA_DIR);
+        if (!reference && !fullBody) reference = await readReference(RUNTIME_DATA_DIR, defaultReferenceForName(config.characterName));
+        if (!reference && !fullBody) throw new CharacterReferenceRequiredError('Добавьте эталон внешности в админке: «Личность → Внешность → Образ персонажа».');
+    }
     const image = await requestImage({ settings, prompt, reference, fullBody, fetchImpl: accountPolicyFetch('openai') });
     const directory = path.join(RUNTIME_DATA_DIR, 'image-generation', 'generated');
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });

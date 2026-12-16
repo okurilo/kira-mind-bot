@@ -30,7 +30,7 @@ test('Both cards attribute escaped source quotes and use the same server templat
             assert.match(card, /Лена &lt;Альфа&gt;/);
             assert.match(card, /А если &lt;макет&gt; &amp; ключ не готовы, можно приехать завтра\?[^\n]*Ты написал\(а\)/);
             assert.match(card, /Я предпочитаю утро\. Уточни, пожалуйста, срок\.[^\n]*Собеседник написал\(а\)/);
-            assert.match(card, /Уточни детали, если вопрос ещё открыт\./);
+            assert.match(card, /стоит уточнить детали, если вопрос ещё открыт\./);
             assert.doesNotMatch(card, /Приватная цитата/);
             assert.doesNotMatch(card, /Ты выбрал/);
         }
@@ -54,4 +54,22 @@ test('Plain fallback keeps the action and agreed time separate from optional adv
     assert.ok(plainAdvice.includes('Личная переписка'));
     assert.ok(plainAdvice.includes(ownerQuote.quote));
     assert.ok(plainAdvice.includes(requestQuote.quote));
+});
+
+test('Other suggestions give the owner room to choose, and a timed proposal asks for consent once', () => {
+    assert.match(renderPlainText(secretaryBlocks('', { ...advice, nextStep: 'confirm' })), /Можно заглянуть в переписку и сверить детали/);
+    assert.match(renderPlainText(secretaryBlocks('', { ...advice, nextStep: 'plan' })), /проще разобраться, если выбрать один ближайший шаг/);
+    const reminderAdvice = { ...advice, nextStep: 'set_reminder' as const };
+    assert.match(renderPlainText(secretaryBlocks('', reminderAdvice)), /Если хочешь, я могу напомнить/);
+    const combined = renderPlainText(proposalBlocks(proposal, reminderAdvice));
+    assert.doesNotMatch(combined, /я могу напомнить/);
+    assert.match(combined, /Создать это напоминание\?/);
+});
+
+test('the reason for a comparison follows the selected criterion', () => {
+    const route = renderPlainText(secretaryBlocks('', { ...advice, decisionApproach: 'compare_route' }));
+    assert.match(route, /сколько времени займёт дорога/);
+    const priorities = renderPlainText(secretaryBlocks('', { ...advice, decisionApproach: 'compare_facts' }));
+    assert.match(priorities, /без чего точно не обойтись/);
+    assert.doesNotMatch(priorities, /дорога|платежей/);
 });

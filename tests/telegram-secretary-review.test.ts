@@ -36,6 +36,18 @@ test('Opinion needs a fresh anchor, checked participation, valid next step and c
     ]) assert.equal(review(changes).opinion, undefined);
 });
 
+test('The choice approach is allowlisted and stays attached to verified decision advice', () => {
+    assert.equal(review({ decisionApproach: 'visit_options' }).opinion, undefined);
+    assert.equal(review({ kind: 'decision', decisionApproach: 'Диалог уже окончен' }).opinion, undefined);
+    for (const decisionApproach of ['compare_facts', 'compare_cost', 'visit_options', 'compare_route']) {
+        const normalized = review({ kind: 'decision', decisionApproach, nextStep: 'clarify', text: 'Текст модели' }).opinion;
+        assert.ok(normalized);
+        assert.equal(normalized.decisionApproach, decisionApproach);
+        assert.equal(normalized.participation.role, 'owner');
+        assert.ok(!('text' in normalized));
+    }
+});
+
 test('Every cited source must be attributable and safe to quote', () => {
     for (const metadata of [{ isForwarded: true }, { hasUnknownSender: true }, { hasNestedQuote: true }, { isOwn: undefined }]) {
         // Simulate malformed metadata entering normalization from an older caller.

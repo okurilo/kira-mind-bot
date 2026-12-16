@@ -15,17 +15,35 @@ function conversationTitle(chatTitle: string): string {
 }
 
 const nextSteps: Record<TelegramSecretaryOpinion['nextStep'], string> = {
-    clarify: 'Уточни детали, если вопрос ещё открыт.',
-    confirm: 'Сверь детали в переписке.',
-    plan: 'Если нужно, наметь следующий шаг.',
-    set_reminder: 'Если нужно напоминание, напиши, о чём и когда напомнить.',
+    clarify: 'Мне кажется, стоит уточнить детали, если вопрос ещё открыт.',
+    confirm: 'Можно заглянуть в переписку и сверить детали.',
+    plan: 'Мне кажется, с этим проще разобраться, если выбрать один ближайший шаг.',
+    set_reminder: 'Если хочешь, я могу напомнить. Напиши, о чём и когда.',
 };
 
-function adviceBlocks(opinion: TelegramSecretaryOpinion): RichBlock[] {
-    return [
-        ...opinion.evidence.map(({ role, quote }) => blockquote(esc(quote), role === 'owner' ? 'Ты написал(а)' : 'Собеседник написал(а)')),
-        paragraph(nextSteps[opinion.nextStep]),
-    ];
+const decisionViews: Record<NonNullable<TelegramSecretaryOpinion['decisionApproach']>, string> = {
+    compare_facts: 'Я за то, чтобы сначала понять, без чего точно не обойтись. Если вариант в этом не подходит, остальные плюсы уже мало что меняют.',
+    compare_cost: 'По мне, лучше сравнить, сколько в итоге уйдёт за один и тот же срок. Из-за разовых платежей самый дешёвый вариант может оказаться дороже.',
+    compare_route: 'Мне кажется, тут важно, как добираться. По километрам не всегда понятно, сколько времени займёт дорога.',
+    visit_options: 'Я за то, чтобы съездить и посмотреть вживую, если туда пускают. По описанию сложно понять, где тебе будет спокойнее и удобнее.',
+};
+
+function adviceBlocks(opinion: TelegramSecretaryOpinion, hasReminder = false): RichBlock[] {
+    const blocks: RichBlock[] = opinion.evidence.map(({ role, quote }) =>
+        blockquote(esc(quote), role === 'owner' ? 'Ты написал(а)' : 'Собеседник написал(а)'));
+    if (!opinion.decisionApproach) {
+        if (!hasReminder || opinion.nextStep !== 'set_reminder') blocks.push(paragraph(nextSteps[opinion.nextStep]));
+        return blocks;
+    }
+
+    blocks.push(paragraph(decisionViews[opinion.decisionApproach]));
+    if (!hasReminder) {
+        const offer = opinion.decisionApproach === 'visit_options' && opinion.nextStep === 'set_reminder'
+            ? 'Хочешь, напомню съездить и посмотреть варианты? Напиши, когда тебе удобно.'
+            : 'Хочешь, соберу в одну карточку, что уже известно о каждом варианте? Только факты из переписки.';
+        blocks.push(paragraph(offer));
+    }
+    return blocks;
 }
 
 export function secretaryBlocks(chatTitle: string, opinion: TelegramSecretaryOpinion): RichBlock[] {
@@ -35,7 +53,7 @@ export function secretaryBlocks(chatTitle: string, opinion: TelegramSecretaryOpi
 export function proposalBlocks(p: TelegramReminderProposal, opinion?: TelegramSecretaryOpinion): RichBlock[] {
     const timing = p.timing === 'suggested' ? 'Предлагаю напомнить' : 'Напомнить';
     const blocks: RichBlock[] = [heading(`⏰ ${conversationTitle(p.chatTitle)}`, 3)];
-    if (opinion) blocks.push(...adviceBlocks(opinion));
+    if (opinion) blocks.push(...adviceBlocks(opinion, true));
     blocks.push(
         paragraph(`<b>${esc(p.text)}</b>`),
         paragraph(`${timing}: <b>${esc(formatProposalTime(p.remindAt))}</b> (${esc(USER_TIMEZONE)}).`),

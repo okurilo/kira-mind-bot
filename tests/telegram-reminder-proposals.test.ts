@@ -191,14 +191,14 @@ test('private advice shares the daytime budget, survives restart and never creat
     assert.equal(await advise(3, [], async () => row?.value === before), false);
     assert.equal(row?.value, before);
     assert.equal(f.messages.length, 1);
-    assert.match(f.messages[0].body.html, /Уточни/);
+    assert.match(f.messages[0].body.html, /стоит уточнить детали/);
     // Standalone advice has feedback only. It cannot grant reminder consent.
     assert.deepEqual(f.messages[0].extra.reply_markup.inline_keyboard.flat().map((button: any) => button.text),
         ['Полезно', 'Неактуально', 'Не предлагать подобное 30 дней']);
     assert.ok(f.messages[0].extra.reply_markup.inline_keyboard.flat().every((button: any) => button.callback_data.startsWith('tgadv:')));
     await advise(3, [f.candidate(3)]);
     assert.equal(f.messages.length, 2);
-    assert.match(f.messages[1].body.html, /Уточни/);
+    assert.match(f.messages[1].body.html, /стоит уточнить детали/);
     assert.match(f.messages[1].body.html, /Создать/);
     await advise(5);
     assert.equal(f.messages.length, 2);
@@ -235,7 +235,7 @@ test('standalone and combined delivery rebuild source roles and ignore free text
     for (const card of f.messages) {
         assert.match(card.body.html, /А подходит ли утро\?<cite>Ты написал\(а\)/);
         assert.match(card.body.html, /Я предпочитаю вечер\. Уточни, пожалуйста, срок передачи\.<cite>Собеседник написал\(а\)/);
-        assert.match(card.body.html, /Уточни детали, если вопрос ещё открыт\./);
+        assert.match(card.body.html, /стоит уточнить детали, если вопрос ещё открыт\./);
         assert.doesNotMatch(card.body.html, /Ты выбрал/);
     }
     assert.doesNotMatch(f.messages[0].body.html, /Создать это напоминание/);
@@ -259,7 +259,7 @@ test('invalid advice never reserves its budget and leaves independent reminder c
     assert.equal(await apply([f.candidate()]), true);
     assert.equal(reserve.mock.callCount(), 0);
     assert.equal(f.messages.length, 1);
-    assert.doesNotMatch(f.messages[0].body.html, /Заберу сегодня|Ты написал|Уточни детали/);
+    assert.doesNotMatch(f.messages[0].body.html, /Заберу сегодня|Ты написал|стоит уточнить детали/);
     assert.match(f.messages[0].body.html, /Создать это напоминание/);
     const buttons = f.messages[0].extra.reply_markup.inline_keyboard.flat();
     assert.equal(buttons.length, 2);
@@ -284,7 +284,7 @@ test('declined or unrelated advice cannot be attached to a different consent but
     assert.equal(await apply([f.candidate(3, 'Забрать ключи')]), false);
     assert.equal(reserve.mock.callCount(), 0);
     assert.equal(f.messages.length, 2);
-    assert.doesNotMatch(f.messages[1].body.html, /Ты написал|Уточни/);
+    assert.doesNotMatch(f.messages[1].body.html, /Ты написал|стоит уточнить детали/);
 });
 
 test('assistant and proposal opt-outs are enforced separately before delivery', async t => {
@@ -299,11 +299,11 @@ test('assistant and proposal opt-outs are enforced separately before delivery', 
     assert.equal(f.messages.length, 0);
     enabled.add('personalAssistant');
     assert.equal(await apply([]), true);
-    assert.match(f.messages[0].body.html, /Уточни/);
+    assert.match(f.messages[0].body.html, /стоит уточнить детали/);
     assert.equal(f.store.state.proposals.length, 0);
     enabled.delete('personalAssistant'); enabled.add('reminderProposals');
     assert.equal(await apply([f.candidate()]), true);
-    assert.doesNotMatch(f.messages[1].body.html, /Уточни/);
+    assert.doesNotMatch(f.messages[1].body.html, /стоит уточнить детали/);
     assert.equal(f.store.state.proposals.length, 1);
 });
 
@@ -329,9 +329,9 @@ test('reminder advice uses a neutral step when proposals are off or turned off d
     revokeOnReserve = true;
     assert.equal(await advise(3), true);
 
-    assert.match(f.messages[1].body.html, /о чём и когда напомнить/);
+    assert.match(f.messages[1].body.html, /я могу напомнить\. Напиши, о чём и когда/);
     for (const card of [f.messages[0], f.messages[2]]) {
-        assert.match(card.body.html, /Уточни детали/);
+        assert.match(card.body.html, /стоит уточнить детали/);
         assert.doesNotMatch(card.body.html, /напомнить/);
     }
 });
@@ -380,7 +380,7 @@ test('advice voting is scoped to the owner, card, private contact and kind, surv
     assert.equal(await send(8, .97, '602'), true);
     assert.equal(await send(11, .97, '601', 'decision'), true);
     assert.equal(await send(14, .97, '601', 'obstacle', true), true);
-    assert.doesNotMatch(f.messages[3].body.html, /Ты написал|Уточни/);
+    assert.doesNotMatch(f.messages[3].body.html, /Ты написал|стоит уточнить детали/);
     assert.match(f.messages[3].body.html, /Создать/);
     assert.equal(f.store.state.proposals[0].status, 'pending');
     assert.doesNotMatch(JSON.stringify(f.store.state.advice), /документы|Контакт/);

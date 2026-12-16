@@ -10,6 +10,7 @@ import type { BotContext } from '../types';
 import { buildConversationFailureReply } from '../utils/conversationFailureReply';
 import { AI_CONTENT_SAFETY_REPLY, AiContentSafetyError } from '../ai/contentSafety';
 import { ApiError } from '../api/contracts';
+import { buildCurrentCharacterScene } from '../utils/assistantSelfPhoto';
 
 test('conversation reports context overflow safely and recovers on the next turn', async t => {
     t.mock.method(groupSettings, 'isGroupChatContextEnabled', async () => false);
@@ -80,4 +81,33 @@ test('conversation preserves account policy refusal for the common turn boundary
     const ctx = { from: { id: -100 }, chat: { id: -100, type: 'private' }, session: { messageHistory: [] } } as unknown as BotContext;
     await assert.rejects(conversationAgent(ctx, 'Объясни учебную теорему.', false, '', [], undefined, { domain: 'personal', context: '' }), error => error === refusal);
     assert.equal(completion.mock.callCount(), 1); assert.equal(evolve.mock.callCount(), 0);
+});
+
+test('a live scene remains available when narrative self-memory fails', async t => {
+    const now = new Date('2026-12-03T16:10:00Z');
+    t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
+    t.mock.method(groupSettings, 'isGroupChatContextEnabled', async () => false);
+    t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => []);
+    t.mock.method(selfMemory, 'searchKiraSelfEventsByQuery', async () => []);
+    t.mock.method(selfMemory, 'getKiraSelfMemoryState', async () => { throw new selfMemory.KiraSelfMemoryCorruptedError('synthetic-path'); });
+    t.mock.method(residence, 'getKiraResidence', async () => ({ city: 'Синтетический город' }) as any);
+    const evolve = t.mock.method(evolution, 'maybeEvolveKiraSelfFromConversation', async () => undefined);
+    const scene = buildCurrentCharacterScene(now);
+    let systemPrompt = '';
+    t.mock.method(completions, 'createChatCompletionForTask', async (_task: unknown, args: any) => {
+        systemPrompt = args.messages[0].content;
+        return { choices: [{ message: { content: `Сейчас ${scene.activity}.` } }] } as any;
+    });
+    const ctx = { from: { id: -100 }, chat: { id: -100, type: 'private' }, session: { messageHistory: [] } } as unknown as BotContext;
+    const memory = { domain: 'personal', context: '' };
+
+    const result = await conversationAgent(ctx, 'И где ты теперь, чем занята?', false, '', [], undefined, memory);
+    assert.equal(result.responseText, `Сейчас ${scene.activity}.`);
+    assert.ok(systemPrompt.includes(scene.prompt));
+    assert.doesNotMatch(systemPrompt, /synthetic-path/u);
+    assert.equal(evolve.mock.callCount(), 0);
+
+    ctx.arRoom = { context: 'Вы вместе в комнате пользователя.', frame: false };
+    await conversationAgent(ctx, 'Чем занята?', false, '', [], undefined, { ...memory, context: ctx.arRoom.context });
+    assert.doesNotMatch(systemPrompt, /Сцена персонажа сейчас/u);
 });

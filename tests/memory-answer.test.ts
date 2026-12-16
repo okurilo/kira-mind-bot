@@ -75,6 +75,8 @@ test('retrieval outcome and every selected fact reach the real kernel and conver
     const completion = t.mock.method(ai, 'createChatCompletionForTask', async (_task: string, request: any) => {
         assert.match(request.messages[0].content, /Исторические свидетельства разрешено рассказывать/);
         assert.ok(request.messages[0].content.includes(MEMORY_ANSWER_RULES));
+        assert.match(request.messages[0].content, /коротко поправь себя/);
+        assert.doesNotMatch(request.messages[0].content, /Сцена персонажа сейчас/);
         const prompt = request.messages[1].content;
         for (const detail of ['компилятор', 'учебных заданий', 'демонстрацию прототипа', '"state":"found"', '"evidenceCount":3']) assert.ok(prompt.includes(detail), detail);
         assert.doesNotMatch(prompt, /СТАРАЯ_СВОДКА|Текущее место жизни|Твоё настроение/);

@@ -6,6 +6,7 @@ import { Bot } from 'grammy';
 import { Api } from 'telegram';
 import { subscribeToNewMessages } from '../agents/readMessagesAgent';
 import * as completion from '../ai/chatCompletion';
+import * as triage from '../ai/reflectionTriage';
 import { registerCallback } from '../callbacks';
 import { config } from '../config';
 import * as features from '../services/backgroundFeatureService';
@@ -45,6 +46,7 @@ async function fixture(t: TestContext) {
     const disabled = new Set(['daytimeReflection']);
     const enabled = async (feature: string) => !disabled.has(feature);
     t.mock.method(features, 'isBackgroundFeatureEnabled', enabled);
+    t.mock.method(triage, 'needsPriorityReflection', async () => false);
     t.mock.method(settings, 'getSetting', async (_key: string, fallback: string) => fallback);
     t.mock.method(settings, 'setSetting', async () => {});
 
@@ -128,7 +130,7 @@ async function fixture(t: TestContext) {
             message: { message_id: delivery.id, date: 0, text: 'Synthetic proposal', chat: { id: owner, type: 'private', first_name: 'Synthetic' } } } });
         assert.equal(create.mock.callCount(), 1);
     }
-    return { append, review, deliveries, reserve, release, disabled, messages, candidate, confirm,
+    return { append, review, deliveries, reserve, release, disabled, messages, candidate, confirm, create,
         onReserve: (work: () => Promise<void>) => { onReserve = work; } };
 }
 
@@ -157,9 +159,70 @@ for (const combined of [false, true]) test(`Telegram delivers verified speaker q
     assertQuote(html, preference, 'Собеседник написал(а)');
     assertQuote(html, question, 'Ты написал(а)');
     assertQuote(html, request, 'Собеседник написал(а)');
-    assert.match(html, /Уточни детали, если вопрос ещё открыт\./);
+    assert.match(html, /стоит уточнить детали, если вопрос ещё открыт\./);
     assert.ok(buttons.some(data => data.startsWith('tgadv:')));
     assert.equal(buttons.some(data => data.startsWith('tgrem:y:')), combined);
+});
+
+test('A choice between tariffs offers a card with verifiable facts and keeps the model’s prose out', async t => {
+    const f = await fixture(t);
+    const options = 'На одном тарифе платят за год, на другом помесячно.';
+    const participation = 'Я сравню полную стоимость обоих тарифов, потом выберу.';
+    await f.append(1, options, false);
+    await f.append(2, participation, true);
+    await f.review({ ...opinion('owner_commitment', 2, participation, [evidence(1, options)]), decisionApproach: 'compare_cost' });
+
+    assert.equal(f.deliveries.length, 1);
+    const { html, buttons } = f.deliveries[0];
+    assert.match(html, /💬 Переписка · Контакт Макетов/);
+    assertQuote(html, options, 'Собеседник написал(а)');
+    assertQuote(html, participation, 'Ты написал(а)');
+    assert.match(html, /По мне, лучше сравнить[\s\S]*за один и тот же срок[\s\S]*разовых платежей/);
+    assert.match(html, /Хочешь, соберу в одну карточку[\s\S]*Только факты из переписки/);
+    assert.doesNotMatch(html, /Ты уже выбрал|напомню/);
+    assert.ok(buttons.every(data => data.startsWith('tgadv:')));
+    assert.equal(f.create.mock.callCount(), 0);
+});
+
+for (const mode of ['standalone', 'reminders disabled', 'dated proposal'] as const) {
+    test(`In-person choice gives a personal view and the right offer for ${mode}`, async t => {
+        const f = await fixture(t);
+        if (mode === 'reminders disabled') f.disabled.add('reminderProposals');
+        const options = 'У двух помещений похожие фотографии. Осталось выбрать между Альфой и Бетой.';
+        const dated = mode === 'dated proposal';
+        const participation = dated
+            ? 'Я завтра съезжу посмотреть оба помещения и после этого выберу.'
+            : 'Я съезжу посмотреть оба помещения и после этого выберу.';
+        await f.append(1, options, false);
+        await f.append(2, participation, true);
+        await f.review({ ...opinion('owner_commitment', 2, participation, [evidence(1, options)]),
+            decisionApproach: 'visit_options', nextStep: dated ? 'clarify' : 'set_reminder',
+        }, dated ? [{ ...f.candidate(2, participation), text: 'Посмотреть оба помещения', ownerRelevance: 'agreement' }] : []);
+
+        assert.equal(f.deliveries.length, 1);
+        const { html, buttons } = f.deliveries[0];
+        assert.match(html, /Я за то, чтобы съездить и посмотреть вживую, если туда пускают[\s\S]*спокойнее и удобнее/);
+        assert.equal(html.includes('Хочешь, напомню съездить'), mode === 'standalone');
+        assert.equal(html.includes('соберу в одну карточку'), mode === 'reminders disabled');
+        assert.equal(html.includes('Создать это напоминание?'), dated);
+        assert.equal(buttons.some(data => data.startsWith('tgrem:y:')), dated);
+        assert.equal(f.create.mock.callCount(), 0);
+    });
+}
+
+test('A later owner message blocks advice based on the earlier open choice', async t => {
+    const f = await fixture(t);
+    const options = 'У двух помещений похожие фотографии.';
+    const participation = 'Я съезжу посмотреть оба помещения и после этого выберу.';
+    const settled = 'Уже выбрал помещение Альфа и подписал договор.';
+    await f.append(1, options, false);
+    await f.append(2, participation, true);
+    await f.append(3, settled, true);
+    await f.review({ ...opinion('owner_commitment', 2, participation, [evidence(1, options)]),
+        anchorMessageId: 3, evidence: [evidence(1, options), evidence(2, participation), evidence(3, settled)], decisionApproach: 'visit_options' });
+
+    assert.deepEqual(f.deliveries, []);
+    assert.equal(f.reserve.mock.callCount(), 0);
 });
 
 test('a checked owner message remains eligible when the quoted reply is only in the Telegram header', async t => {

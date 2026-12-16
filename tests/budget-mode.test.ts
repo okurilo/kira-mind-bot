@@ -136,7 +136,7 @@ test('budget mode is shared, persistent, fail-closed and gates automatic AI', as
     await t.test('maximum mode uses free greeting and skips reflection, self-evolution, facts and scheduled claims', async () => {
         await setBudgetMode('maximum');
         let paidCalls = 0;
-        t.mock.method(chat, 'createChatCompletionForTask', async () => {
+        const greeting = t.mock.method(chat, 'createChatCompletionForTask', async () => {
             paidCalls++;
             throw new Error('paid AI must not run');
         });
@@ -167,6 +167,11 @@ test('budget mode is shared, persistent, fail-closed and gates automatic AI', as
         assert.equal(claims.mock.callCount(), 1, 'scheduled tasks resume when savings is disabled');
         await buildDigestGreeting(2);
         assert.equal(paidCalls, 1, 'normal mode restores the configured AI greeting route');
+        const [, request] = greeting.mock.calls[0].arguments as unknown as Parameters<typeof chat.createChatCompletionForTask>;
+        const prompt = String(request.messages[1].content);
+        assert.match(prompt, /2 напоминания/);
+        assert.match(prompt, /Не придумывай занятия и планы владельца/);
+        assert.match(prompt, /Без натужных шуток и указаний/);
     });
 });
 

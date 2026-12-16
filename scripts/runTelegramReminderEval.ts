@@ -30,6 +30,7 @@ async function main() {
                 assert.equal(opinion.participation.messageId, item.opinion.participationId);
                 assert.equal(opinion.participation.role, item.opinion.participationRole);
                 if (item.opinion.nextStep) assert.equal(opinion.nextStep, item.opinion.nextStep);
+                if (item.opinion.decisionApproach) assert.equal(opinion.decisionApproach, item.opinion.decisionApproach);
                 for (const id of item.opinion.evidenceIds ?? []) {
                     assert.ok(opinion.evidence.some(evidence => evidence.messageId === id), `Missing evidence from message ${id}`);
                 }

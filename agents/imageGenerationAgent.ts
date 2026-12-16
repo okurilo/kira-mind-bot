@@ -1,21 +1,18 @@
 import { MessageHistory } from "../types";
 import { ProcessingResult } from "../orchestrator";
-import { devLog } from "../utils";
-import { getBotGenderedText, getBotPersona, getCommunicationStyle, getBotBiography } from "../persona";
+import { getBotPersona, getCommunicationStyle, getBotBiography } from "../persona";
 import { createChatCompletionForTask } from "../ai/chatCompletion";
+import { accountPolicyError } from "../ai/accountPolicy";
+import { isAiContentSafetyError } from "../ai/contentSafety";
 import { generateOpenAiImage, getImageSettings, CharacterReferenceRequiredError } from "../services/imageGenerationService";
 import { parseImagePromptPlan, characterImagePlanningInstruction } from "../utils/imagePromptPlan";
 import { formatPromptDateTime } from "../utils/time";
 import { config } from "../config";
 import { promises as fs } from 'node:fs';
 import { describeOutgoingImage } from '../services/outgoingImageDescription';
+import { getRecentKiraSelfEvents } from "../utils/kiraSelfMemory";
 import {
-    getKiraSelfMemoryState,
-    getRecentKiraSelfEvents,
-    searchKiraSelfEventsByQuery,
-} from "../utils/kiraSelfMemory";
-import { buildAssistantLifeContext } from "../utils/conversationSelfMemoryFallback";
-import {
+    buildCurrentCharacterScene,
     buildAssistantSelfPhotoPromptBrief,
     isAssistantSelfPhotoRequest,
 } from "../utils/assistantSelfPhoto";
@@ -35,11 +32,18 @@ export async function imageGenerationAgent(
     messageHistory: MessageHistory[] = [],
     memoryContext: string = ""
 ): Promise<ProcessingResult> {
+    const isSelfPhotoRequest = isAssistantSelfPhotoRequest(message);
+    const currentDate = new Date();
+    const scene = isSelfPhotoRequest ? buildCurrentCharacterScene(currentDate) : undefined;
+    const activityReply = scene && /(?:что|чем)\s+(?:ты\s+)?(?:сейчас\s+)?(?:делаешь|занят[а]?|занимаешься)/iu.test(message)
+        ? `Я сейчас ${scene.activity}.` : '';
     try {
         if (!(await getImageSettings()).enabled) {
-            return { responseText: 'Генерация изображений выключена. Включи её в админке: «Настройки → Генерация изображений».', imageGenerated: false };
+            return { responseText: isSelfPhotoRequest
+                ? `${activityReply} Фото отключены в настройках.`.trim()
+                : 'Генерация изображений выключена. Включи её в админке: «Настройки → Генерация изображений».',
+            imageGenerated: false, operationStatus: 'failed' };
         }
-        const isSelfPhotoRequest = isAssistantSelfPhotoRequest(message);
 
         // Подготовка истории сообщений для контекста
         let historyContext = "";
@@ -51,36 +55,22 @@ export async function imageGenerationAgent(
         }
 
         // Текущая дата и время для контекста
-        const currentDate = new Date();
         const formattedDateTime = formatPromptDateTime(currentDate);
 
-        let selfLifeContext = "";
-        if (isSelfPhotoRequest) {
-            try {
-                const [selfState, recentSelfEvents, relevantSelfEvents] = await Promise.all([
-                    getKiraSelfMemoryState(),
-                    getRecentKiraSelfEvents(5),
-                    searchKiraSelfEventsByQuery(message, 3),
-                ]);
-                selfLifeContext = buildAssistantLifeContext(
-                    selfState,
-                    recentSelfEvents,
-                    relevantSelfEvents,
-                    currentDate,
-                );
-            } catch (error) {
-                devLog("[imageGeneration] self-memory unavailable, using stable biography");
-            }
-        }
+        const selfLifeContext = scene && messageHistory.length
+            ? await getRecentKiraSelfEvents(3).then(events => events
+                .map(event => `${event.date}: ${event.description.slice(0, 320)}`).join('\n')).catch(() => undefined)
+            : undefined;
 
         // Используем conversational LLM для улучшения и уточнения промпта генерации.
-        const promptOptimizationQuery = isSelfPhotoRequest
+        const promptOptimizationQuery = scene
             ? buildAssistantSelfPhotoPromptBrief({
                 message,
                 characterName: config.characterName,
                 characterGender: config.eventDescriptionGender === "мужской" ? "мужской" : "женский",
                 persona: getBotPersona(),
                 biography: getBotBiography(),
+                characterScene: scene.prompt,
                 selfLifeContext,
                 formattedDateTime,
             }) + historyContext
@@ -109,7 +99,7 @@ export async function imageGenerationAgent(
                 {
                     role: "system",
                     content: (isSelfPhotoRequest
-                        ? `${getBotPersona()}\nБиография: ${getBotBiography()}\nСтиль общения: ${getCommunicationStyle()}\nТы переводишь личный контекст ${config.characterName} в точный английский промпт для OpenAI GPT Image. Сохраняй одну и ту же внешность из биографии и визуально продолжай текущую жизненную ситуацию персонажа.`
+                        ? `${getBotPersona()}\nСтиль общения: ${getCommunicationStyle()}\nПодготовь описание кадра и короткую реплику ${config.characterName} как две части одной сцены. Внешность задаёт референс, кадр и реплику — пожелания пользователя и текущая сцена.`
                         : `${getBotPersona()} Стиль общения: ${getCommunicationStyle()} Ты - эксперт по составлению промптов для генерации изображений. Твоя задача - создать оптимальный промпт для OpenAI GPT Image, который точно отразит запрос пользователя и даст наилучший результат. Ты превращаешь простые запросы в детальные описания на английском языке.`) + '\n' + characterImagePlanningInstruction(config.characterName)
                 },
                 {
@@ -125,7 +115,9 @@ export async function imageGenerationAgent(
         const plan = parseImagePromptPlan(response.choices[0]?.message?.content);
         // A direct self-photo request cannot silently lose the canonical identity.
         const includesCharacter = isSelfPhotoRequest || plan.includesCharacter;
-        const imagePath = await generateOpenAiImage(plan.prompt, includesCharacter);
+        const defaultFraming = scene ? 'waist' : 'both';
+        const fullLength = /\b(?:head[- ]to[- ]toe|full[- ](?:body|length))\b/iu.test(plan.prompt);
+        const imagePath = await generateOpenAiImage(plan.prompt, includesCharacter, plan.referenceFraming ?? (fullLength ? 'full' : defaultFraming));
         // A failed read/vision pass must never discard a successful generation.
         const generatedImageDescription = await fs.readFile(imagePath)
             .then(data => describeOutgoingImage(data, imagePath.endsWith('.png') ? 'image/png' : imagePath.endsWith('.webp') ? 'image/webp' : 'image/jpeg', isSelfPhotoRequest))
@@ -133,12 +125,7 @@ export async function imageGenerationAgent(
 
         // Успешно сгенерировали изображение
         return {
-            responseText: isSelfPhotoRequest
-                ? "Вот, это я сейчас 🙂"
-                : getBotGenderedText(
-                    "Вот изображение, которое я создала по твоему запросу ✨",
-                    "Вот изображение, которое я создал по твоему запросу ✨",
-                ) + " Надеюсь, оно тебе понравится!",
+            responseText: (scene && plan.photoReply) || activityReply || "Держи 🙂",
             imageGenerated: true,
             generatedImagePath: imagePath,
             generatedImageDescription,
@@ -146,21 +133,20 @@ export async function imageGenerationAgent(
         };
 
     } catch (error) {
+        if (accountPolicyError(error) || isAiContentSafetyError(error)) throw error;
         if (error instanceof CharacterReferenceRequiredError) {
-            return { responseText: error.message, imageGenerated: false };
+            return { responseText: error.message, imageGenerated: false, operationStatus: 'failed' };
         }
         // Provider errors may contain request bodies or credentials; never log them.
         console.error("[imageGeneration] generation failed");
 
         // В случае ошибки возвращаем сообщение об ошибке
         return {
-            responseText: isAssistantSelfPhotoRequest(message)
-                ? "Фото сейчас не получилось отправить. Давай попробуем ещё раз чуть позже."
-                : getBotGenderedText(
-                    "Я очень хотела создать для тебя изображение,",
-                    "Я очень хотел создать для тебя изображение,",
-                ) + " но, к сожалению, произошла ошибка. Можем попробовать еще раз с другим описанием или позже? 🖼️",
-            imageGenerated: false
+            responseText: isSelfPhotoRequest
+                ? activityReply ? `${activityReply} А с фото не вышло.` : "С фото сейчас не вышло."
+                : "С картинкой сейчас не вышло.",
+            imageGenerated: false,
+            operationStatus: 'failed',
         };
     }
 }

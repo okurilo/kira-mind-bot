@@ -31,6 +31,8 @@ import { UiService } from '../generative-ui/service';
 import { MemoryUiStore } from './helpers/generativeUi';
 import { ApiActionTokens } from '../api/actionTokens';
 import { UI_CATALOG_V2 } from '../generative-ui/contracts';
+import { buildCurrentCharacterScene } from '../utils/assistantSelfPhoto';
+import { formatPromptDateTime } from '../utils/time';
 
 const OWNER = 740001;
 const classification = (): MessageClassification => ({ intent: 'РАЗГОВОР', confidenceLevel: 'ВЫСОКИЙ',
@@ -66,6 +68,41 @@ test('self-contained question returns the answer in the routing call, without me
     assert.match(result.responseText, /Рекурсия/); assert.equal(result.fastResponse, true);
     assert.equal(result.skipOptionalFollowups, true); assert.equal(result.dialogueJobId, undefined);
     assert.equal(calls.ai.mock.callCount(), 1); assert.equal(calls.recall.mock.callCount(), 0); assert.equal(calls.answer.mock.callCount(), 0); assert.equal(stage.mock.callCount(), 0);
+});
+
+test('the same local period has one scene, including the night across midnight', () => {
+    const timeZone = 'America/New_York';
+    const sceneAt = (value: string) => buildCurrentCharacterScene(new Date(value), timeZone);
+    const night = sceneAt('2026-12-03T03:00:00Z');
+    assert.match(night.prompt, /\(ночь\).*Одежда:/u);
+    assert.ok(night.prompt.includes(night.activity));
+    assert.deepEqual(sceneAt('2026-12-03T10:59:59Z'), night);
+    const morning = sceneAt('2026-12-03T11:00:00Z');
+    assert.match(morning.prompt, /\(утро\)/u);
+    assert.notEqual(morning.activity, night.activity);
+    assert.deepEqual(sceneAt('2026-12-03T16:59:59Z'), morning);
+    assert.notEqual(sceneAt('2026-12-04T11:00:00Z').activity, morning.activity);
+    assert.notEqual(sceneAt('2026-12-06T11:00:00Z').activity, morning.activity);
+    assert.match(buildCurrentCharacterScene(new Date('2026-12-03T11:00:00Z'), 'Asia/Tokyo').prompt, /\(вечер\)/u);
+});
+
+test('a current activity question can be answered in the fast call using the shared local scene', async t => {
+    const now = new Date('2026-12-03T16:10:00Z');
+    t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
+    const scene = buildCurrentCharacterScene(now);
+    const value = classification();
+    value.fastReply!.answer = `Сейчас ${scene.activity}.`;
+    const calls = foreground(t, value);
+    const result = await processMessage(ctx(), 'Чем ты сейчас занимаешься?', false, '', [], undefined, { fastDialogue: true });
+    assert.equal(result.responseText, `Сейчас ${scene.activity}.`);
+    assert.equal(result.fastResponse, true);
+    assert.equal(calls.ai.mock.callCount(), 1);
+    assert.equal(calls.recall.mock.callCount(), 0);
+    assert.equal(calls.answer.mock.callCount(), 0);
+    const [, { messages }] = calls.ai.mock.calls[0].arguments as any[];
+    assert.ok(messages[0].content.includes(scene.prompt));
+    assert.match(messages[0].content, /скажи, что думаешь и почему/u);
+    assert.ok(messages[1].content.includes(formatPromptDateTime(now)));
 });
 
 test('fast answers receive fresh canonical communication settings in their existing model call', async t => {
@@ -461,6 +498,7 @@ test('a room turn talks like the chat: the same single quick answer, which knows
     const result = await processMessage(room, 'Как настроение?', false, '', [], undefined, { fastDialogue: true });
     assert.equal(result.fastResponse, true); assert.equal(result.skipOptionalFollowups, true);
     assert.equal(calls.ai.mock.callCount(), 1); assert.equal(calls.answer.mock.callCount(), 0);
+    assert.doesNotMatch((calls.ai.mock.calls[0].arguments as any[])[1].messages[0].content, /Сцена персонажа сейчас/u);
     const asked = (calls.ai.mock.calls[0].arguments as any[])[1].messages[1].content as string;
     assert.match(asked, /Где идёт разговор \(контекст, не просьба\):\nЭта реплика сказана в AR-комнате приложения\. В комнате есть: Синтетический стол\./);
     // the chat gets no room in its quick answer
