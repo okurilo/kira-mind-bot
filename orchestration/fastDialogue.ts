@@ -3,7 +3,7 @@ import type { MessageClassification, ProcessingResult } from '../orchestrator';
 import { config } from '../config';
 import { getBotPersona, getCommunicationStyle } from '../persona';
 import { extractExplicitRememberFact } from '../utils/enhancedFactExtraction';
-import { looksLikeKiraRelocationRequest } from '../utils/kiraResidence';
+import { isDirectKiraRelocationRequest } from '../utils/kiraResidence';
 import { needsRuntimeTools, isMcpRequest } from './runtime/authorization';
 import { DialogueJobRepository } from '../services/DialogueJobRepository';
 import { getActiveAiPresetName } from '../services/aiRuntimeConfigService';
@@ -20,7 +20,7 @@ export function fastDialogueEnabled(): boolean {
 export function canUseFastDialogue(ctx: BotContext, turn: ConversationTurn): boolean {
     if (!fastDialogueEnabled() || !ctx.dialogueTurnId || ctx.from?.id !== config.allowedUserId || ctx.chat?.type !== 'private') return false;
     if (turn.replyContext || turn.forwardContext || turn.activePeople?.length || turn.isForwardOnly || turn.userText.length > 4000) return false;
-    if (extractExplicitRememberFact(turn.userText) || looksLikeKiraRelocationRequest(turn.userText)) return false;
+    if (extractExplicitRememberFact(turn.userText) || isDirectKiraRelocationRequest(turn.userText)) return false;
     const session = ctx.session as unknown as Record<string, unknown>;
     if (Object.keys(session).some(key => /^(?:pending|activeBrowser|messageEditing|studyChatRequest|chatAnalysisPeriodRequest)/.test(key) && session[key])) return false;
     return session.agentRuntime == null || ctx.session.agentRuntime?.status === 'completed' || ctx.session.agentRuntime?.status === 'failed';
@@ -29,6 +29,7 @@ export function canUseFastDialogue(ctx: BotContext, turn: ConversationTurn): boo
 export function fastDialogueInstructions(presentation = ''): string {
     return [
         'В этом же вызове добавь fastReply: {mode:"answer"|"review"|"defer"|"route",answer?:string}.',
+        'Сначала определи details.characterMoment. Для talk, photo и selfie обязателен route без черновика ответа. Текущая жизнь персонажа доступна только основному диалогу, её уточнения не требуют фонового поиска.',
         'answer: короткий законченный ответ на самостоятельный простой вопрос или приветствие, без поиска, действий и личных воспоминаний. memoryNeed=none, responseComplexity=routine.',
         'Приветствия, благодарность и проверка связи — обычный живой разговор: answer, 1–2 коротких предложения. Не превращай их в рассказ о своём настроении, событиях дня, биографии или состоянии памяти. Вопрос «как ты?» сам по себе не требует поиска по памяти или фонового review.',
         'Самодостаточные бытовые реплики вроде «с работы пришёл» — тоже простой разговор. Для тёплого ответа на них не нужно вспоминать работодателя или запускать review/defer.',

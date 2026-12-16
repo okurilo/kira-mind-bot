@@ -11,7 +11,6 @@ import {
   parseKiraResidenceSetting,
 } from "../utils/kiraResidence";
 import { evolveKiraSelfState } from "../utils/kiraSelfMemory";
-import { devLog } from "../utils";
 import { getGlobalSetting, setGlobalSettingStrict } from "./botSettingsService";
 
 interface RelocationAnalysis {
@@ -23,11 +22,12 @@ export interface KiraRelocationIntent {
   city: string;
 }
 
-export async function getKiraResidence(): Promise<KiraResidence> {
+export async function getKiraResidence(fresh = false): Promise<KiraResidence> {
   const fallbackCity = config.currentCity;
   const raw = await getGlobalSetting(
     KIRA_RESIDENCE_SETTING_KEY,
     JSON.stringify({ city: fallbackCity, source: "default" }),
+    fresh,
   );
   return parseKiraResidenceSetting(raw, fallbackCity);
 }
@@ -38,38 +38,26 @@ export async function detectKiraRelocationIntent(
 ): Promise<KiraRelocationIntent | null> {
   if (!looksLikeKiraRelocationRequest(message)) return null;
 
-  let result: RelocationAnalysis | null = null;
-  try {
-    result = await createJsonChatCompletionForTask<RelocationAnalysis>("messageAnalysis", {
-      messages: [
-        {
-          role: "system",
-          content: [
-            "Ты выделяешь только явную просьбу владельца персонажу сменить текущий город проживания.",
-            "shouldRelocate=true, если владелец прямо просит, предлагает или устанавливает переезд персонажа в конкретный город: «переедь», «давай ты переедешь», «теперь живи», «хочу, чтобы ты жил/жила». Ответь false для отрицания, обсуждения гипотезы, вопроса о плюсах города, переезда самого владельца или третьего лица.",
-            "city верни в общепринятой форме и именительном падеже, без слова «город», адреса, района и пояснений.",
-            "Верни только JSON: {\"shouldRelocate\": boolean, \"city\": string}.",
-          ].join(" "),
-        },
-        {
-          role: "user",
-          content: `Сейчас персонаж живёт в городе «${currentResidence.city}». Реплика владельца: «${message.slice(0, 600)}»`,
-        },
-      ],
-      temperature: 0.1,
-      response_format: { type: "json_object" },
-    });
-  } catch (error) {
-    devLog("[kira-relocation] intent analysis failed, using direct fallback:", error);
-    const fallbackCity = extractDirectKiraRelocationCity(message);
-    return fallbackCity ? { city: fallbackCity } : null;
-  }
-
-  if (!result) {
-    const fallbackCity = extractDirectKiraRelocationCity(message);
-    return fallbackCity ? { city: fallbackCity } : null;
-  }
-  if (!result.shouldRelocate) return null;
+  const result = await createJsonChatCompletionForTask<RelocationAnalysis>("messageAnalysis", {
+    messages: [
+      {
+        role: "system",
+        content: [
+          "Ты выделяешь только явную просьбу владельца персонажу сменить текущий город проживания.",
+          "shouldRelocate=true, если владелец прямо просит, предлагает или устанавливает переезд персонажа в конкретный город: «переедь», «давай ты переедешь», «теперь живи», «хочу, чтобы ты жил/жила». Ответь false для отрицания, обсуждения гипотезы, вопроса о плюсах города, переезда самого владельца или третьего лица.",
+          "city верни в общепринятой форме и именительном падеже, без слова «город», адреса, района и пояснений.",
+          "Верни только JSON: {\"shouldRelocate\": boolean, \"city\": string}.",
+        ].join(" "),
+      },
+      {
+        role: "user",
+        content: `Сейчас персонаж живёт в городе «${currentResidence.city}». Реплика владельца: «${message.slice(0, 600)}»`,
+      },
+    ],
+    temperature: 0.1,
+    response_format: { type: "json_object" },
+  });
+  if (result?.shouldRelocate !== true) return null;
   const city = normalizeKiraResidenceCity(result.city);
   if (city) return { city };
   const fallbackCity = extractDirectKiraRelocationCity(message);

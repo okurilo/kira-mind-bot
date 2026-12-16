@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { Bot } from 'grammy';
 import { config } from '../config';
-import { processMessage, type MessageClassification } from '../orchestrator';
+import { classifyMessage, processMessage, type MessageClassification } from '../orchestrator';
 import { canUseFastDialogue, tryFastDialogueResult } from '../orchestration/fastDialogue';
 import { executeDialogueJob, publicDialogueJob, registerDialogueLifecycle } from '../services/dialogueJobs';
 import { DialogueJobRepository } from '../services/DialogueJobRepository';
@@ -62,7 +62,7 @@ function foreground(t: TestContext, value = classification()) {
 }
 
 test('self-contained question returns the answer in the routing call, without memory or a second model', async t => {
-    const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
+    const lifeRead = t.mock.method(life, 'getCharacterDay', async () => ({ city: 'Город', scene: undefined, chapters: [], partial: false }));
     const calls = foreground(t);
     const stage = t.mock.method(DialogueJobRepository, 'stage', async () => { throw new Error('No background work needed'); });
     const result = await processMessage(ctx(), 'Объясни рекурсию', false, '', [], undefined, { fastDialogue: true });
@@ -73,7 +73,7 @@ test('self-contained question returns the answer in the routing call, without me
 });
 
 test('a missing current activity routes to the personal conversation without trusting an invented draft', async t => {
-    const read = t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
+    const read = t.mock.method(life, 'getCharacterDay', async () => ({ city: 'Город', scene: undefined, chapters: [], partial: false }));
     const value = classification();
     value.details.characterMoment = 'talk';
     const calls = foreground(t, value);
@@ -83,11 +83,31 @@ test('a missing current activity routes to the personal conversation without tru
     assert.equal(read.mock.callCount(), 0);
 });
 
+test('a specific talk decision beats a stale web ranking and a contradictory memory lookup', async t => {
+    const value = classification();
+    value.details = { ...value.details, characterMoment: 'talk', memoryTask: 'lookup', memoryNeed: 'full' };
+    value.intentScores = [{ intent: 'ВЕБ_ПОИСК', score: .54 }, { intent: 'РАЗГОВОР', score: .46 }];
+    value.fastReply = { mode: 'defer' };
+    const calls = foreground(t, value);
+    const result = await processMessage(ctx(), 'Расскажи подробнее', false, '', [
+        { role: 'bot', content: 'Сводка с источниками https://example.test', timestamp: new Date() },
+        { role: 'user', content: 'Как проходит твой день?', timestamp: new Date() },
+        { role: 'bot', content: 'Настраиваю пианино.', timestamp: new Date() },
+    ], undefined, { fastDialogue: true });
+    assert.equal(result.responseText, 'Полный синхронный ответ.');
+    const routed: MessageClassification = (calls.answer.mock.calls[0].arguments as any[])[5];
+    assert.equal(routed.intent, 'РАЗГОВОР');
+    assert.equal(routed.details.memoryTask, 'none');
+    assert.equal(routed.details.knowledgeSource, 'assistant_self');
+    assert.equal(calls.recall.mock.callCount(), 0);
+    assert.equal(result.dialogueJobId, undefined);
+});
+
 test('a current activity question routes without exposing private data to the classifier', async t => {
     const now = new Date('2026-12-03T16:10:00Z');
     t.mock.timers.enable({ apis: ['Date'], now: now.getTime() });
     const scene = 'Я на репетиции в студии. Испытываю новый микрофон.';
-    t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
+    t.mock.method(life, 'getCharacterDay', async () => ({ city: 'Город', scene: { date: now.toISOString(), characterScene: scene }, chapters: [], partial: false }));
     const value = classification();
     value.details.characterMoment = 'talk';
     value.fastReply!.answer = scene;
@@ -96,8 +116,7 @@ test('a current activity question routes without exposing private data to the cl
     assert.equal(result.responseText, 'Полный синхронный ответ.');
     assert.ok(!result.fastResponse);
     assert.equal(calls.ai.mock.callCount(), 1);
-    assert.equal(calls.recall.mock.callCount(), 1);
-    assert.equal((calls.recall.mock.calls[0].arguments as any[])[2].memoryNeed, 'none');
+    assert.equal(calls.recall.mock.callCount(), 0);
     assert.equal(calls.answer.mock.callCount(), 1);
     const [, { messages }] = calls.ai.mock.calls[0].arguments as any[];
     assert.ok(!messages[1].content.includes(scene));
@@ -604,4 +623,15 @@ test('Telegram biography questions deliver every part of a long memory response'
     assert.match(chunks[0], /Собираю/);
     assert.ok(chunks.length >= 3);
     assert.equal(chunks.slice(1).map(text => text.replace(/^Часть \d+\/\d+\n\n/, '')).join('\n'), lines.join('\n'));
+});
+
+test('a second request for current external information retains its web ranking', async t => {
+    const value = classification();
+    value.details.characterMoment = 'talk';
+    value.intentScores = [{ intent: 'ВЕБ_ПОИСК', score: .54 }, { intent: 'РАЗГОВОР', score: .46 }];
+    foreground(t, value);
+    const routed = await classifyMessage('Чем ты сегодня занималась и расскажи актуальное расписание городских выставок на выходные',
+        false, '', [], [], {});
+    assert.equal(routed.intent, 'ВЕБ_ПОИСК');
+    assert.equal(routed.details.characterMoment, undefined);
 });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { TestContext } from "node:test";
 import type { KiraResidence } from "../utils/kiraResidence";
+import { withAiExecutionScope } from "../ai/executionScope";
 
 process.env.USER_TIMEZONE = "Europe/Moscow";
 process.env.KIRA_INNER_DEVELOPMENT_INTERVAL_MS = "10800000";
@@ -90,7 +91,7 @@ test("the scene stays fresh at local midnight and its next chapter uses the new 
 });
 
 test("simultaneous personal requests share one write while other memory writes can proceed", { timeout: 5000 }, async (t) => {
-  const { addKiraSelfEvent, getRecentKiraSelfEvents, getCurrentCharacterScene } = await setup(t);
+  const { addKiraSelfEvent, getRecentKiraSelfEvents, getCurrentCharacterScene, getCharacterDay } = await setup(t);
   const laterStart = new Date(start.getTime() + 1_000);
   t.mock.timers.enable({ apis: ["Date"], now: laterStart });
   let markStarted!: () => void;
@@ -101,7 +102,7 @@ test("simultaneous personal requests share one write while other memory writes c
     markStarted();
     return response;
   });
-  const dialogue = getCurrentCharacterScene(laterStart, true);
+  const dialogue = getCharacterDay(laterStart);
   const selfie = getCurrentCharacterScene(start, true);
   await started;
   try {
@@ -110,7 +111,9 @@ test("simultaneous personal requests share one write while other memory writes c
   } finally {
     resolveModel({ characterScene: firstScene });
   }
-  assert.deepEqual(await Promise.all([dialogue, selfie]), [firstScene, firstScene]);
+  const [day, photo] = await Promise.all([dialogue, selfie]);
+  assert.equal(day.scene?.characterScene, firstScene);
+  assert.equal(photo, firstScene);
   assert.equal(await getCurrentCharacterScene(start, true), firstScene);
   assert.equal(model.mock.callCount(), 1);
   assert.equal((await getRecentKiraSelfEvents()).length, 2);
@@ -134,9 +137,110 @@ test("a move invalidates a still-fresh chapter and anchors the next one in the n
   assert.equal(await getCurrentCharacterScene(movedAt, false), relocatedScene);
   assert.equal(prompts.length, 2);
   assert.match(prompts[1], /Текущее место жизни: Псков/u);
+  assert.ok(!prompts[1].includes(firstScene));
   assert.deepEqual((await getRecentKiraSelfEvents(2, true)).map(event => [event.date, event.characterScene]), [
     [movedAt.toISOString(), relocatedScene], [start.toISOString(), firstScene],
   ]);
+});
+
+test("a move during generation leaves no old-city chapter available or persisted", async t => {
+  const { getCharacterDay, getRecentKiraSelfEvents, residence } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const model = mockModel(t, prompt => {
+    if (prompt.includes("Текущее место жизни: Тверь")) {
+      residence.mock.mockImplementation(async () => ({ city: "Псков", movedAt: start.toISOString(), source: "admin" }));
+      return { characterScene: firstScene };
+    }
+    return { characterScene: nextScene };
+  });
+  assert.deepEqual(await getCharacterDay(start), { city: "Псков", scene: undefined, chapters: [], partial: false });
+  assert.deepEqual(await getRecentKiraSelfEvents(), []);
+  const recovered = await getCharacterDay(start);
+  assert.equal(recovered.scene?.characterScene, nextScene);
+  assert.deepEqual(recovered.chapters, [recovered.scene]);
+  assert.equal(model.mock.callCount(), 2);
+});
+
+test("a move between the freshness check and snapshot removes the previously fresh episode", async t => {
+  const { getCharacterDay, addKiraSelfEvent, residence } = await setup(t);
+  const movedAt = new Date(start.getTime() + 1_000);
+  t.mock.timers.enable({ apis: ["Date"], now: movedAt });
+  await addKiraSelfEvent({ description: firstScene, characterScene: firstScene }, start);
+  residence.mock.mockImplementationOnce(async () => ({ city: "Тверь", source: "default" }));
+  residence.mock.mockImplementation(async () => ({ city: "Псков", movedAt: movedAt.toISOString(), source: "admin" }));
+  const model = mockModel(t, () => assert.fail("A valid fresh episode was observed before the move"));
+  assert.deepEqual(await getCharacterDay(movedAt), { city: "Псков", scene: undefined, chapters: [], partial: false });
+  assert.equal(model.mock.callCount(), 0);
+});
+
+test("the day filters before its limit, keeps the start and end, and shows partial coverage", async t => {
+  const { addKiraSelfEvent, getCharacterDay } = await setup(t);
+  const startOfDay = Date.parse("2026-03-15T21:00:00Z");
+  const hour = 60 * 60 * 1000;
+  for (let index = -1; index < 12; index++) {
+    const characterScene = `Синтетическая глава ${index}`;
+    await addKiraSelfEvent({ description: characterScene, characterScene }, new Date(startOfDay + index * hour));
+  }
+  const now = new Date(startOfDay + 10 * hour);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const model = mockModel(t, () => assert.fail("A valid fresh episode is already stored"));
+  const day = await getCharacterDay(now);
+  assert.equal(day.partial, true);
+  assert.equal(day.scene?.characterScene, "Синтетическая глава 10");
+  assert.deepEqual(day.chapters.map(({ characterScene }) => characterScene),
+    [0, 4, 5, 6, 7, 8, 9, 10].map(index => `Синтетическая глава ${index}`));
+  assert.equal(model.mock.callCount(), 0);
+});
+
+test("scene generation uses earlier records even when newer timestamps are in the future", async t => {
+  const { getCharacterDay, addKiraSelfEvent } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  await addKiraSelfEvent({ description: "Подклеиваю старый альбом.", characterScene: "Сижу с альбомом у окна." },
+    new Date(start.getTime() - 4 * 60 * 60 * 1000));
+  for (let index = 1; index <= 10; index++) {
+    await addKiraSelfEvent({ description: `Будущее описание ${index}`, characterScene: `Будущая глава ${index}` },
+      new Date(start.getTime() + index * 1000));
+  }
+  const model = mockModel(t, prompt => {
+    assert.match(prompt, /Последние события:[^\n]*Подклеиваю старый альбом/u);
+    assert.match(prompt, /Предыдущие главы,[^\n]*Сижу с альбомом у окна/u);
+    assert.doesNotMatch(prompt, /Будущее описание|Будущая глава/u);
+    return { characterScene: firstScene };
+  });
+  assert.equal((await getCharacterDay(start)).scene?.characterScene, firstScene);
+  assert.equal(model.mock.callCount(), 1);
+});
+
+test("abort after scene inference prevents publishing the generated episode", async t => {
+  const { getCharacterDay, getRecentKiraSelfEvents } = await setup(t);
+  const controller = new AbortController();
+  const model = mockModel(t, () => {
+    controller.abort();
+    return { characterScene: firstScene };
+  });
+  await assert.rejects(withAiExecutionScope({
+    signal: controller.signal, assertActive: () => controller.signal.throwIfAborted(), onRequest: () => {},
+  }, () => getCharacterDay(start)), { name: "AbortError" });
+  assert.deepEqual(await getRecentKiraSelfEvents(), []);
+  assert.equal(model.mock.callCount(), 1);
+});
+
+test("active subscribers share one replacement after the initiating turn is cancelled", async t => {
+  const { getCharacterDay, getRecentKiraSelfEvents } = await setup(t);
+  const controller = new AbortController();
+  const model = mockModel(t, () => {
+    if (controller.signal.aborted) return { characterScene: nextScene };
+    controller.abort();
+    return { characterScene: firstScene };
+  });
+  const first = withAiExecutionScope({
+    signal: controller.signal, assertActive: () => controller.signal.throwIfAborted(), onRequest: () => {},
+  }, () => getCharacterDay(start));
+  const [, a, b] = await Promise.all([assert.rejects(first, { name: "AbortError" }), getCharacterDay(start), getCharacterDay(start)]);
+  assert.equal(a.scene?.characterScene, nextScene);
+  assert.deepEqual(a, b);
+  assert.equal(model.mock.callCount(), 2);
+  assert.equal((await getRecentKiraSelfEvents()).length, 1);
 });
 
 test("failed persistence leaves no visible scene and a new request can retry", async (t) => {
@@ -152,12 +256,13 @@ test("failed persistence leaves no visible scene and a new request can retry", a
 });
 
 test("malformed output and provider failure create no scene, account and safety refusals propagate", async (t) => {
-  const { getCurrentCharacterScene, getRecentKiraSelfEvents } = await setup(t);
+  const { getCurrentCharacterScene, getCharacterDay, getRecentKiraSelfEvents } = await setup(t);
   const { ApiError } = require("../api/contracts");
   const { AiContentSafetyError } = require("../ai/contentSafety");
   const policyError = new ApiError(403, "consent_required", "Synthetic account refusal");
   const safetyError = new AiContentSafetyError();
-  const replies = [{ characterScene: 17 }, { characterScene: "Ты обещал заплатить." }, new Error("Synthetic provider error"), policyError, safetyError];
+  const replies = [{ characterScene: 17 }, { characterScene: "Ты обещал заплатить." }, new Error("Synthetic provider error"),
+    policyError, safetyError, policyError, safetyError];
   mockModel(t, () => {
     const reply = replies.shift();
     if (reply instanceof Error) throw reply;
@@ -166,11 +271,13 @@ test("malformed output and provider failure create no scene, account and safety 
   for (let count = 0; count < 3; count++) assert.equal(await getCurrentCharacterScene(start, true), undefined);
   await assert.rejects(getCurrentCharacterScene(start, true), (error) => error === policyError);
   await assert.rejects(getCurrentCharacterScene(start, true), (error) => error === safetyError);
+  await assert.rejects(getCharacterDay(start), (error) => error === policyError);
+  await assert.rejects(getCharacterDay(start), (error) => error === safetyError);
   assert.deepEqual(await getRecentKiraSelfEvents(), []);
 });
 
-test("the inner background cycle shares its scene with a concurrent personal request", { timeout: 5000 }, async (t) => {
-  const { getCurrentCharacterScene, getRecentKiraSelfEvents, startKiraLifeScheduler, web } = await setup(t);
+test("the inner background cycle shares its scene and survives cancellation of a waiting turn", { timeout: 5000 }, async (t) => {
+  const { getCharacterDay, getCurrentCharacterScene, getRecentKiraSelfEvents, startKiraLifeScheduler, web } = await setup(t);
   t.mock.timers.enable({ apis: ["Date"], now: start });
   t.mock.method(require("../services/backgroundFeatureService"), "isBackgroundFeatureEnabled", async () => true);
   const settings = require("../services/botSettingsService");
@@ -198,8 +305,14 @@ test("the inner background cycle shares its scene with a concurrent personal req
   timers.get(60_000)!();
   await started;
   const dialogue = getCurrentCharacterScene(new Date(start.getTime() - 1_000), true);
+  const controller = new AbortController();
+  const cancelled = withAiExecutionScope({
+    signal: controller.signal, assertActive: () => controller.signal.throwIfAborted(), onRequest: () => {},
+  }, () => getCharacterDay(start));
+  controller.abort();
   resolveModel({ characterScene: firstScene });
 
+  await assert.rejects(cancelled, { name: "AbortError" });
   assert.equal(await dialogue, firstScene);
   await saved;
   assert.equal(model.mock.callCount(), 1);
@@ -210,11 +323,23 @@ test("the inner background cycle shares its scene with a concurrent personal req
 });
 
 test("the private conversation and a later selfie use one persisted chapter", async t => {
-  const { file } = await setup(t);
+  const { file, addKiraSelfEvent, residence } = await setup(t);
+  const evening = new Date("2026-03-15T20:55:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: evening });
+  const earlierChapters = [
+    { date: "2026-03-14T20:15:00Z", scene: "Складываю бумажные фигурки на подоконник." },
+    { date: "2026-03-15T07:15:00Z", scene: "Убираю блокноты в чемодан перед переездом." },
+    { date: "2026-03-15T09:15:00Z", scene: "Подклеиваю корешок альбома. Потом, возможно, подберу рамку." },
+    { date: "2026-03-15T12:15:00Z", scene: "Рисую узор на бумажной закладке." },
+  ];
+  residence.mock.mockImplementation(async () => ({ city: "Тверь", previousCity: "Псков", movedAt: "2026-03-15T08:00:00Z", source: "admin" }));
+  for (const { date, scene } of earlierChapters) {
+    await addKiraSelfEvent({ description: "Дневная запись.", characterScene: scene }, new Date(date));
+  }
   const { config } = require("../config");
   const ctx = { chat: { id: 8, type: "private" }, from: { id: config.allowedUserId }, session: { messageHistory: [] } };
   t.mock.method(require("../services/groupChatFeatureSettings"), "isGroupChatContextEnabled", async () => false);
-  t.mock.method(require("../services/kiraSelfEvolutionService"), "maybeEvolveKiraSelfFromConversation", async () => false);
+  const evolve = t.mock.method(require("../services/kiraSelfEvolutionService"), "maybeEvolveKiraSelfFromConversation", async () => false);
   const images = require("../services/imageGenerationService");
   t.mock.method(images, "getImageSettings", async () => ({ enabled: true }));
   t.mock.method(images, "generateOpenAiImage", async () => join(tmpdir(), "synthetic-no-vision.png"));
@@ -222,18 +347,44 @@ test("the private conversation and a later selfie use one persisted chapter", as
   t.mock.method(require("../ai/chatCompletion"), "createChatCompletionForTask", async (_task: string, request: any) => {
     prompts.push(request.messages[1].content);
     const content = prompts.length === 1 ? JSON.stringify({ characterScene: firstScene })
-      : prompts.length === 2 ? "Перебираю открытки на кухне."
-      : JSON.stringify({ prompt: "Selfie with postcards", includesCharacter: true, photoReply: "Смотри, какую открытку нашла!" });
+      : prompts.length === 3 ? JSON.stringify({ prompt: "Selfie with postcards", includesCharacter: true, photoReply: "Смотри, какую открытку нашла!" })
+      : "Перебираю открытки на кухне.";
     return { choices: [{ message: { content } }] };
   });
   const { conversationAgent } = require("../agents/conversationAgent");
   const { imageGenerationAgent } = require("../agents/imageGenerationAgent");
-  const reply = await conversationAgent(ctx, "Чем ты сегодня занята и какие у тебя планы на вечер?", false, "", [], { intent: 'РАЗГОВОР', confidenceLevel: 'ВЫСОКИЙ', details: { characterMoment: 'talk' } }, { domain: "personal", context: "", allowSideEffects: false });
+  const moment = { intent: "РАЗГОВОР", confidenceLevel: "ВЫСОКИЙ", details: { characterMoment: "talk", memoryNeed: "none" } } as const;
+  const memoryContext = { domain: "personal", context: "Чужая повестка.", allowSideEffects: false };
+  const reply = await conversationAgent(ctx, "Как прошёл твой день?", false, "", [], moment, memoryContext);
   assert.equal(reply.responseText, "Перебираю открытки на кухне.");
+  assert.equal(reply.characterMomentGrounded, true);
   const selfie = await imageGenerationAgent("Пришли селфи", false, "", [], "", ctx, "selfie");
   assert.equal(selfie.responseText, "Смотри, какую открытку нашла!");
   assert.equal(prompts.length, 3);
+  assert.match(prompts[0], /самостоятельное занятие вне чата/u);
   assert.ok(prompts[1].includes(firstScene));
+  assert.match(prompts[1], /Текущий город проживания .*"Тверь"/u);
+  assert.match(prompts[1], /12:15.*Подклеиваю корешок альбома.*15:15.*Рисую узор/u);
+  assert.doesNotMatch(prompts[1], /Складываю бумажные фигурки|Убираю блокноты|Чужая повестка|Не придумывай дополнительные события/u);
   assert.ok(prompts[2].includes(firstScene));
-  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).events.map((e: { characterScene: string }) => e.characterScene), [firstScene]);
+  t.mock.timers.setTime(Date.parse("2026-03-15T21:05:00Z"));
+  await conversationAgent(ctx, "А сейчас?", false, "", [], moment, memoryContext);
+  assert.ok(prompts[3].includes(firstScene));
+  assert.match(prompts[3], /Сцена персонажа сейчас[^\n]*15 марта .+23:55/u);
+  assert.match(prompts[3], /Главы, начатые сегодня[^\n]*: \[\]/u);
+  assert.equal(prompts.length, 4);
+  assert.equal(evolve.mock.callCount(), 0);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).events.map((e: { characterScene: string }) => e.characterScene), [
+    ...earlierChapters.map(({ scene }) => scene), firstScene,
+  ]);
+
+  const earlyChapter = "Читаю книгу о реставрации бумаги.";
+  await addKiraSelfEvent({ description: "Дневная запись.", characterScene: earlyChapter }, new Date("2026-03-15T22:00:00Z"));
+  t.mock.timers.setTime(Date.parse("2026-03-16T02:00:00Z"));
+  // The next generated chapter has invalid JSON, so only the earlier record is available.
+  await conversationAgent(ctx, "Что ты делала с утра?", false, "", [], moment, memoryContext);
+  assert.match(prompts[5], /Сцена персонажа сейчас[^\n]*: null/u);
+  assert.ok(prompts[5].includes(earlyChapter));
+  assert.ok(!prompts[5].includes(firstScene));
+  assert.equal(prompts.length, 6);
 });

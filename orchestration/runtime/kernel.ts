@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'crypto';
 import { AI_CONTENT_SAFETY_REPLY, isAiContentSafetyError } from '../../ai/contentSafety';
 import { accountPolicyReply, currentAccountAiOperation, withAccountAiOperation } from '../../ai/accountPolicy';
 import { looksLikeIndependentRequest } from '../../utils/continuationInput';
-import { hasTelegramHistoryRequest, scopeTelegramHistoryKnowledge } from '../../utils/knowledgeSource';
+import { decideKnowledgeSource, hasTelegramHistoryRequest, scopeTelegramHistoryKnowledge } from '../../utils/knowledgeSource';
 import { continueTelegramProfileLookup, telegramProfileCandidates } from '../../services/telegramProfileService';
 import { createJsonChatCompletionForTask } from '../../ai/chatCompletion';
 import { conversationAgent } from '../../agents/conversationAgent';
@@ -20,7 +20,10 @@ import { formatPromptDateTime } from '../../utils/time';
 import { isTodayImportanceRequest } from '../../utils/todayImportanceIntent';
 import { buildTodayImportanceSnapshot, buildTodayImportanceText, buildTodayImportanceBlocks } from '../../utils/todayImportance';
 import { buildQuickChoiceKeyboard } from '../../utils/quickChoice';
-import { looksLikeKiraRelocationRequest } from '../../utils/kiraResidence';
+import { withAiExecutionScope } from '../../ai/executionScope';
+import { isDirectKiraRelocationRequest, looksLikeKiraRelocationRequest } from '../../utils/kiraResidence';
+import { isPersonalTalk } from '../../utils/assistantSelfPhoto';
+import { extractExplicitRememberFact } from '../../utils/enhancedFactExtraction';
 import { persistAgentRuntime } from '../../services/SessionStorage';
 import { liveBrowserSessions } from '../../services/liveBrowserSession';
 import { browserContextScopeKey } from '../../utils/browserRuntimeScope';
@@ -169,8 +172,10 @@ async function decide(input: { context: ToolContext; tools: ToolDefinition[]; sk
     return decision;
 }
 
-export function hasCompoundActionRequest(message: string): boolean {
-    const action = '(?:найди|поищи|узнай|проверь|напиши|отправь|подготовь|напомни|создай|сохрани|запиши|покажи|проанализируй|забронируй|открой|сравни|изучи|договорись|присылай|пришли|следи|измени|перенеси|отмени|удали|убери|добавь|поставь|включи|выключи|отключи|приостанови|возобнови|останови|запусти|обнови|поменяй|скачай|выгрузи|экспортируй|нарисуй|сгенерируй|расскажи|объясни|составь|сделай)';
+export function hasCompoundActionRequest(message: string, scope: 'all' | 'operations' = 'all'): boolean {
+    const operations = 'найди|поищи|узнай|проверь|напиши|отправь|подготовь|напомни|создай|сохрани|запиши|покажи|проанализируй|забронируй|открой|сравни|изучи|договорись|присылай|пришли|следи|измени|перенеси|отмени|удали|убери|добавь|поставь|включи|выключи|отключи|приостанови|возобнови|останови|запусти|обнови|поменяй|скачай|выгрузи|экспортируй|нарисуй|сгенерируй|составь|сделай';
+    // A second explanation can continue one subject, but current external data still requires tools.
+    const action = scope === 'all' || decideKnowledgeSource(message).requiresWeb ? `(?:${operations}|расскажи|объясни)` : `(?:${operations})`;
     return new RegExp(`(?:^|[\\s,;.!])(?:и|затем|потом|также|ещё|еще|после\\s+этого|а\\s+ещ[её])\\s+(?:ещ[её]\\s+)?${action}(?=\\s|$|[,;.!?])`, 'iu').test(message)
         || new RegExp(`[;\\n]\\s*${action}(?=\\s)`, 'iu').test(message);
 }
@@ -288,7 +293,11 @@ async function answerTelegramOverviewFollowup(
 async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: RuntimeDependencies): Promise<ProcessingResult> {
     await continueAnalyticsTask(input.ctx, dependencies.continuation?.analyticsTaskId);
     await observeClassification(input.ctx, input.classification);
-    const respond = dependencies.respond ?? (async (value, memoryContext, synthesisMode) => conversationAgent(value.ctx, value.message, value.isForwarded, value.forwardFrom, value.messageHistory, value.classification, { domain: 'personal', context: memoryContext, recall: value.memoryRecall, allowSideEffects: false, allowSelfEvolution: !synthesisMode && !value.readOnly && !value.recurringTaskRun, synthesisMode }));
+    const respond = dependencies.respond ?? (async (value, memoryContext, synthesisMode) => conversationAgent(
+        value.ctx, value.message, value.isForwarded, value.forwardFrom, value.messageHistory, value.classification,
+        { domain: 'personal', context: memoryContext, recall: value.memoryRecall, replyContext: value.replyContext,
+            allowSideEffects: false, allowSelfEvolution: !synthesisMode && !value.readOnly && !value.recurringTaskRun, synthesisMode },
+    ));
     const classification = input.classification;
     if (!dependencies.continuation && !input.readOnly && !input.recurringTaskRun && !input.images?.length && !input.isForwarded &&
         requestsTelegramOverviewFollowup(classification)) {
@@ -304,6 +313,25 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
         return result;
     }
     if (!mcpRequested && !dependencies.forceLoop && !dependencies.continuation && classification.intent === 'ВОЗМОЖНОСТИ_БОТА' && !classification.subIntents?.length && !hasCompoundActionRequest(input.message)) return { responseText: await answerCapabilitiesQuestion(input.message, { publicMode: input.ctx.from?.id !== config.allowedUserId }) };
+    if (!dependencies.forceLoop && !dependencies.continuation && !input.continuationAnswer && !input.confirmedMcpCall &&
+        !input.images?.length && !input.readOnly && !input.recurringTaskRun && !input.isForwarded && !input.ctx.arRoom &&
+        input.ctx.chat?.type === 'private' && isValidRuntimeOwnerId(config.allowedUserId) && input.ctx.from?.id === config.allowedUserId &&
+        isPersonalTalk(classification) && !mcpRequested && !isDirectKiraRelocationRequest(input.message) &&
+        !hasCompoundActionRequest(input.message, 'operations') && !(hasCompoundActionRequest(input.message) && needsRuntimeTools(input)) &&
+        !extractExplicitRememberFact(input.message)) {
+        const { signal } = dependencies;
+        const answer = () => respond(input, input.enrichedContextFromMemory ?? '');
+        if (!signal) return answer();
+        if (!signal.aborted) {
+            try {
+                const result = await withAiExecutionScope({ signal, assertActive: () => signal.throwIfAborted(), onRequest: () => {} }, answer);
+                if (!signal.aborted) return result;
+            } catch (error) {
+                if (!signal.aborted) throw error;
+            }
+        }
+        return { responseText: 'Разговор прерван.', operationStatus: 'failed', skipOptionalFollowups: true };
+    }
     if (!dependencies.forceLoop && !dependencies.continuation && !input.images?.length && classification.intent === 'РАЗГОВОР' && !classification.subIntents?.length && !hasCompoundActionRequest(input.message) && !needsRuntimeTools(input) && classification.details.knowledgeSource !== 'external_current') {
         if (isTodayImportanceRequest(input.message, classification)) {
             const snapshot = await buildTodayImportanceSnapshot(input.ctx, input.message);

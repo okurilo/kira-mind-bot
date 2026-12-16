@@ -11,7 +11,8 @@ export const DEFAULT_KIRA_CURRENT_CITY = "Санкт-Петербург";
 export const KIRA_RESIDENCE_SETTING_KEY = "KIRA_RESIDENCE";
 
 const DIRECT_RELOCATION_RE =
-  /(?:(?:^|[\s,.!?;:])(?:переезжай|переедь|перебирайся|поселись|переехать\s+тебе|тебе\s+переехать)(?=$|[\s,.!?;:])|(?:^|[\s,.!?;:])(?:ты|кира)(?=$|[\s,.!?;:])[^.!?]{0,90}(?:^|[\s,.!?;:])(?:переехала|переехал|переедешь|перебер[её]шься|поселишься|живи|жив[её]шь)(?=$|[\s,.!?;:])|(?:^|[\s,.!?;:])хочу\s*,?\s*чтобы\s+ты(?=$|[\s,.!?;:])[^.!?]{0,70}(?:^|[\s,.!?;:])(?:переехала|переехал|жила|жил)(?=$|[\s,.!?;:]))/iu;
+  /(?:(?:^|[\s,.!?;:])(?:переезжай|переедь|перебирайся|поселись|переехать\s+тебе|тебе\s+переехать)(?=$|[\s,.!?;:])|(?:^|[\s,.!?;:])хочу\s*,?\s*чтобы\s+ты(?=$|[\s,.!?;:])[^.!?]{0,70}(?:^|[\s,.!?;:])(?:переехала|переехал|жила|жил)(?=$|[\s,.!?;:]))/iu;
+const POSSIBLE_RELOCATION_RE = /(?:^|[\s,.!?;:])(?:ты|кира)(?=$|[\s,.!?;:])[^.!?]{0,90}(?:^|[\s,.!?;:])(?:переехала|переехал|переедешь|перебер[её]шься|поселишься|живи|жив[её]шь)(?=$|[\s,.!?;:])/iu;
 const DESTINATION_RE = /(?:^|[\s,.!?;:])(?:в|во)\s+[\p{L}]/iu;
 const NEGATED_RELOCATION_RE =
   /(?:^|[\s,.!?;:])(?:не|не\s+надо|не\s+нужно)\s+(?:переезжай|переезжать|переедь|перебирайся|поселяйся|живи)(?=$|[\s,.!?;:])/iu;
@@ -32,7 +33,12 @@ export function normalizeKiraResidenceCity(value: unknown): string | null {
 export function looksLikeKiraRelocationRequest(message: string): boolean {
   const normalized = message.trim();
   if (!normalized || NEGATED_RELOCATION_RE.test(normalized)) return false;
-  return DIRECT_RELOCATION_RE.test(normalized) && DESTINATION_RE.test(normalized);
+  return (DIRECT_RELOCATION_RE.test(normalized) || POSSIBLE_RELOCATION_RE.test(normalized)) && DESTINATION_RE.test(normalized);
+}
+
+// Только прямое поручение допускает обход общей классификации. Проверка намерения переезда обязательна.
+export function isDirectKiraRelocationRequest(message: string): boolean {
+  return DIRECT_RELOCATION_RE.test(message) && looksLikeKiraRelocationRequest(message);
 }
 
 function canonicalizeCommonRussianCity(value: string): string {
@@ -51,9 +57,9 @@ function canonicalizeCommonRussianCity(value: string): string {
   return aliases.find(([pattern]) => pattern.test(normalized))?.[1] || value;
 }
 
-/** Резерв только для уже распознанной прямой просьбы, если JSON-анализатор недоступен. */
+/** Извлечение города только для уже подтверждённой прямой просьбы. */
 export function extractDirectKiraRelocationCity(message: string): string | null {
-  if (!looksLikeKiraRelocationRequest(message)) return null;
+  if (!isDirectKiraRelocationRequest(message) || message.includes("?")) return null;
   const match = message.match(/(?:^|[\s,.!?;:])(?:в|во)\s+([^,.!?;:\n]{1,80})/iu);
   if (!match?.[1]) return null;
   const withoutTail = match[1]

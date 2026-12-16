@@ -417,6 +417,7 @@ export async function sendResultToUser(
     voiceRequested = false,
 ): Promise<{ message_id: number }> {
     const primary = canSendPrimaryTelegramWidget(ctx, result, voiceRequested);
+    const entry = ctx.session?.messageHistory?.[0];
     const sent = await recordResultDelivery(ctx, result, async () => {
         if (primary) {
             const widget = await sendPrimaryTelegramWidget(ctx, result);
@@ -428,6 +429,11 @@ export async function sendResultToUser(
         }
         return sendResultPayload(ctx, result, voiceRequested);
     });
+    if (result.characterMomentGrounded && result.operationStatus !== 'failed' &&
+        entry?.role === 'bot' && entry.content === result.responseText) {
+        entry.characterMoment = true;
+        if (ctx.session.messageHistory[0] === entry) delete ctx.session.memoryRecallFocus;
+    }
     if (!primary) await deliverTelegramResultWidget(ctx, result, sent.message_id);
     return sent;
 }
