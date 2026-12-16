@@ -53,8 +53,10 @@ test('a private character episode stays grounded across follow-ups while a new t
         fastReply: { mode: 'defer' },
     });
     const recalled = t.mock.method(memory, 'fetchAgentMemoryContext', async () => ({ domain: 'personal', context: '', recalledMemories: [] }));
+    const morning = new Date(Date.now() - 60 * 60_000).toISOString();
+    const sceneStart = new Date(Date.now() - 10_000).toISOString();
     const readScene = t.mock.method(life, 'getCharacterDay', async () => ({
-        city: 'Синтетический город', scene: { date: new Date().toISOString(), characterScene: scene }, chapters: [], partial: false,
+        city: 'Синтетический город', scene: { date: sceneStart, characterScene: scene }, chapters: [{ date: morning, characterScene: 'Подбираю бумагу для фонаря.' }, { date: sceneStart, characterScene: scene }], partial: false,
     }));
     const selfSearch = t.mock.method(selfMemory, 'searchKiraSelfEventsByQuery', async () => []);
     t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => []);
@@ -79,6 +81,7 @@ test('a private character episode stays grounded across follow-ups while a new t
         const schema = instructions.split('\n').find(line => line.startsWith('Формат: {"intent"'));
         assert.ok(schema);
         const format = JSON.parse(schema.slice(schema.indexOf('{'), schema.lastIndexOf('}') + 1));
+        assert.equal(format.details.photoFollowUp, false);
         assert.deepEqual(format.details.characterMoment.split('|').sort(), ['none', 'photo', 'selfie', 'talk']);
         const current = turns[routingPrompts.length];
         if (current) assert.equal(String(request.messages[1].content).split(current.question).length, 2,
@@ -135,14 +138,17 @@ test('a private character episode stays grounded across follow-ups while a new t
                 const failing = { ...ctx, reply: async () => { throw new Error('delivery unavailable'); } } as unknown as BotContext;
                 await assert.rejects(sendResultToUser(failing, result));
                 assert.ok(ctx.session.memoryRecallFocus);
+                assert.equal(entry.characterEpisodeDates, undefined);
                 assert.equal(entry.characterMoment, undefined);
             }
             await sendResultToUser(ctx, result);
             assert.equal(entry.characterMoment, true);
+            assert.equal(entry.messageId, 123);
             assert.equal(ctx.session.memoryRecallFocus, undefined);
         }
         await storage.write(String(owner), ctx.session);
         ctx.session = (await storage.read(String(owner)))!;
+        if (result.characterMomentGrounded) assert.deepEqual(ctx.session.messageHistory[0].characterEpisodeDates, [sceneStart, morning]);
         history.splice(0, history.length, ...ctx.session.messageHistory.slice().reverse());
         return result;
     }

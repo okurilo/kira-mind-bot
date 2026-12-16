@@ -61,18 +61,105 @@ test("the scene survives restart and advances with elapsed local time", async (t
   const persisted = await readFile(file, "utf8");
   reloadMemory();
   const restarted = openScheduler();
-  const atInterval = start.getTime() + 3 * 60 * 60 * 1000;
+  const atInterval = start.getTime() + 30 * 60 * 1000;
   assert.equal(await restarted.getCurrentCharacterScene(new Date(atInterval - 1), true), firstScene);
   assert.equal(await readFile(file, "utf8"), persisted);
   assert.equal(await restarted.getCurrentCharacterScene(new Date(atInterval), false), undefined);
   assert.equal(await restarted.getCurrentCharacterScene(new Date(atInterval), true), nextScene);
   assert.equal(prompts.length, 2);
   assert.match(prompts[1], /15:15/u);
-  assert.match(prompts[1], /18:15/u);
+  assert.match(prompts[1], /15:45/u);
   assert.match(prompts[1], /Тверь/u);
   assert.ok(prompts[1].includes(firstScene));
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")).state.biography, biography);
   assert.equal(web.mock.callCount(), 0);
+});
+
+test("after several hours a new chapter can describe a different activity", async t => {
+  const { getCharacterDay, addKiraSelfEvent } = await setup(t);
+  const now = new Date(start.getTime() + 188 * 60 * 1000);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  await addKiraSelfEvent({ description: firstScene, characterScene: firstScene }, start);
+  const differentActivity = "Я пересаживаю базилик на балконе и присматриваюсь к свежим листьям.";
+  const prompts: string[] = [];
+  mockModel(t, prompt => {
+    prompts.push(prompt);
+    return { characterScene: differentActivity };
+  });
+  const day = await getCharacterDay(now);
+  assert.match(prompts[0], /С начала последней главы прошло 188 мин/u);
+  assert.match(prompts[0], /выбери другое занятие/iu);
+  assert.ok(prompts[0].includes(firstScene));
+  assert.equal(day.scene?.characterScene, differentActivity);
+  assert.deepEqual(day.chapters.map(({ characterScene }) => characterScene), [firstScene, differentActivity]);
+  assert.equal((await getCharacterDay(new Date(now.getTime() + 10 * 60 * 1000))).scene?.characterScene, differentActivity);
+  assert.equal(prompts.length, 1);
+});
+
+test("overlapping turns before and at the expiry boundary publish one new chapter", async t => {
+  const { getCharacterDay, getCurrentCharacterScene, addKiraSelfEvent, getRecentKiraSelfEvents } = await setup(t);
+  const boundary = new Date(start.getTime() + 30 * 60_000);
+  t.mock.timers.enable({ apis: ["Date"], now: boundary });
+  await addKiraSelfEvent({ description: firstScene, characterScene: firstScene }, start);
+  const model = mockModel(t, () => ({ characterScene: nextScene }));
+  const [before, expired, photo] = await Promise.all([
+    getCharacterDay(new Date(boundary.getTime() - 1)),
+    getCharacterDay(boundary),
+    getCurrentCharacterScene(boundary, true),
+  ]);
+  assert.ok(before.scene?.characterScene === firstScene || before.scene?.characterScene === nextScene);
+  assert.equal(expired.scene?.characterScene, nextScene);
+  assert.equal(photo, nextScene);
+  assert.equal(model.mock.callCount(), 1);
+  assert.equal((await getRecentKiraSelfEvents(10, true)).length, 2);
+});
+
+test("a normalized repeat leaves no new scene and does not retry within the turn", async t => {
+  const { getCharacterDay, addKiraSelfEvent, getRecentKiraSelfEvents } = await setup(t);
+  const now = new Date(start.getTime() + 31 * 60_000);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  await addKiraSelfEvent({ description: firstScene, characterScene: firstScene }, start);
+  const model = mockModel(t, () => ({ characterScene: `  ${firstScene.toUpperCase().replace(/ /g, "   ")}  ` }));
+  const day = await getCharacterDay(now);
+  assert.equal(day.scene, undefined);
+  assert.deepEqual(day.chapters.map(({ characterScene }) => characterScene), [firstScene]);
+  assert.deepEqual((await getRecentKiraSelfEvents()).map(({ characterScene }) => characterScene), [firstScene]);
+  assert.equal(model.mock.callCount(), 1);
+});
+
+test("the fifth most recent chapter cannot be recycled as a fresh moment", async t => {
+  const { getCharacterDay, addKiraSelfEvent, getRecentKiraSelfEvents } = await setup(t);
+  const now = new Date(start.getTime() + 150 * 60_000);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  for (const [index, characterScene] of [firstScene, "Клею конверт.", "Иду на почту.", "Гуляю.", "Обедаю."].entries()) {
+    await addKiraSelfEvent({ description: characterScene, characterScene }, new Date(start.getTime() + index * 30 * 60_000));
+  }
+  mockModel(t, () => ({ characterScene: firstScene }));
+  assert.equal((await getCharacterDay(now)).scene, undefined);
+  assert.equal((await getRecentKiraSelfEvents(10, true)).length, 5);
+});
+
+test("regular chapter updates still prompt a change after two hours of similar activities", async t => {
+  const { getCharacterDay, addKiraSelfEvent } = await setup(t);
+  const now = new Date(start.getTime() + 124 * 60_000);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const similarScenes = ["красный", "синий", "зелёный", "жёлтый"].map(color =>
+    `Рисую открытку акварелью у кухонного окна. Пробую ${color} оттенок.`);
+  for (const [index, characterScene] of similarScenes.entries()) {
+    await addKiraSelfEvent({ description: characterScene, characterScene }, new Date(start.getTime() + index * 31 * 60_000));
+  }
+  const prompts: string[] = [];
+  const newActivity = "Поливаю травы на балконе. Базилик уже выпустил два листа.";
+  mockModel(t, prompt => {
+    prompts.push(prompt);
+    return { characterScene: newActivity };
+  });
+  const day = await getCharacterDay(now);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /С начала последней главы прошло 31 мин/u);
+  assert.match(prompts[0], /выбери другое занятие/iu);
+  for (const scene of similarScenes) assert.ok(prompts[0].includes(scene));
+  assert.equal(day.scene?.characterScene, newActivity);
 });
 
 test("the scene stays fresh at local midnight and its next chapter uses the new date", async (t) => {
@@ -276,9 +363,7 @@ test("malformed output and provider failure create no scene, account and safety 
   assert.deepEqual(await getRecentKiraSelfEvents(), []);
 });
 
-test("the inner background cycle shares its scene and survives cancellation of a waiting turn", { timeout: 5000 }, async (t) => {
-  const { getCharacterDay, getCurrentCharacterScene, getRecentKiraSelfEvents, startKiraLifeScheduler, web } = await setup(t);
-  t.mock.timers.enable({ apis: ["Date"], now: start });
+function prepareInnerCycle(t: TestContext, startKiraLifeScheduler: ReturnType<typeof openScheduler>["startKiraLifeScheduler"]) {
   t.mock.method(require("../services/backgroundFeatureService"), "isBackgroundFeatureEnabled", async () => true);
   const settings = require("../services/botSettingsService");
   t.mock.method(settings, "getSetting", async () => "0");
@@ -291,6 +376,27 @@ test("the inner background cycle shares its scene and survives cancellation of a
   startKiraLifeScheduler({} as any);
   timeout.mock.restore();
   interval.mock.restore();
+  return { run: timers.get(60_000)!, saved };
+}
+
+test("the inner background cycle keeps the previous freshness interval", { timeout: 5000 }, async t => {
+  const { getCurrentCharacterScene, getRecentKiraSelfEvents, addKiraSelfEvent, startKiraLifeScheduler } = await setup(t);
+  const now = new Date(start.getTime() + 31 * 60_000);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  await addKiraSelfEvent({ description: firstScene, characterScene: firstScene }, start);
+  const model = mockModel(t, () => ({ description: "Закончила зарисовку.", characterScene: nextScene }));
+  const cycle = prepareInnerCycle(t, startKiraLifeScheduler);
+  cycle.run();
+  await cycle.saved;
+  assert.equal(model.mock.callCount(), 1);
+  assert.deepEqual((await getRecentKiraSelfEvents(10, true)).map(({ characterScene }) => characterScene), [firstScene]);
+  assert.equal(await getCurrentCharacterScene(now, false), undefined);
+});
+
+test("the inner background cycle shares its scene and survives cancellation of a waiting turn", { timeout: 5000 }, async (t) => {
+  const { getCharacterDay, getCurrentCharacterScene, getRecentKiraSelfEvents, startKiraLifeScheduler, web } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const cycle = prepareInnerCycle(t, startKiraLifeScheduler);
 
   let markStarted!: () => void;
   const started = new Promise<void>((resolve) => { markStarted = resolve; });
@@ -302,7 +408,7 @@ test("the inner background cycle shares its scene and survives cancellation of a
     markStarted();
     return response;
   });
-  timers.get(60_000)!();
+  cycle.run();
   await started;
   const dialogue = getCurrentCharacterScene(new Date(start.getTime() - 1_000), true);
   const controller = new AbortController();
@@ -314,7 +420,7 @@ test("the inner background cycle shares its scene and survives cancellation of a
 
   await assert.rejects(cancelled, { name: "AbortError" });
   assert.equal(await dialogue, firstScene);
-  await saved;
+  await cycle.saved;
   assert.equal(model.mock.callCount(), 1);
   assert.deepEqual((await getRecentKiraSelfEvents()).map(({ description, source }) => ({ description, source })), [
     { description: firstScene, source: "background" },
@@ -346,11 +452,20 @@ test("the private conversation and a later selfie use one persisted chapter", as
   t.mock.method(images, "loadPhotoReferences", async () => refs);
   const generate = t.mock.method(images, "generateOpenAiImage", async () => join(dir, "synthetic-no-vision.png"));
   const prompts: string[] = [];
+  const responses = [
+    JSON.stringify({ characterScene: firstScene }),
+    "Перебираю открытки на кухне.",
+    JSON.stringify({ prompt: "Selfie with postcards", includesCharacter: true, photoReply: "Смотри, какую открытку нашла!" }),
+    "Перебираю открытки на кухне.",
+    "invalid JSON",
+    "Читала книгу о реставрации бумаги.",
+    JSON.stringify({ characterScene: nextScene }),
+    "Рисую открытку акварелью.",
+    JSON.stringify({ prompt: "Selfie with watercolors", includesCharacter: true, photoReply: "Вот мои краски!" }),
+  ];
   t.mock.method(require("../ai/chatCompletion"), "createChatCompletionForTask", async (_task: string, request: any) => {
     prompts.push(request.messages[1].content);
-    const content = prompts.length === 1 ? JSON.stringify({ characterScene: firstScene })
-      : prompts.length === 3 ? JSON.stringify({ prompt: "Selfie with postcards", includesCharacter: true, photoReply: "Смотри, какую открытку нашла!" })
-      : "Перебираю открытки на кухне.";
+    const content = responses.shift();
     return { choices: [{ message: { content } }] };
   });
   const { conversationAgent } = require("../agents/conversationAgent");
@@ -392,4 +507,18 @@ test("the private conversation and a later selfie use one persisted chapter", as
   assert.ok(prompts[5].includes(earlyChapter));
   assert.ok(!prompts[5].includes(firstScene));
   assert.equal(prompts.length, 6);
+
+  // A later successful turn replaces the stale chapter for both text and photos.
+  t.mock.timers.setTime(Date.parse("2026-03-16T02:05:00Z"));
+  const current = await conversationAgent(ctx, "А чем занята теперь?", false, "", [], moment, memoryContext);
+  assert.match(prompts[6], /прошло 245 мин/u);
+  assert.ok(prompts[7].split("\n").find(line => line.startsWith("Сцена персонажа сейчас"))?.includes(nextScene));
+  assert.equal(current.responseText, "Рисую открытку акварелью.");
+  t.mock.timers.setTime(Date.parse("2026-03-16T02:06:00Z"));
+  const photo = await imageGenerationAgent("Покажи себя", false, "", [], "", ctx, "selfie");
+  assert.ok(prompts[8].includes(nextScene));
+  assert.ok(!prompts[8].includes(earlyChapter));
+  assert.equal(photo.responseText, "Вот мои краски!");
+  assert.equal(photo.imageGenerated, true);
+  assert.equal(prompts.length, 9);
 });

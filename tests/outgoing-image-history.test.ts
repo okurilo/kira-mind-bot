@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { InputFile } from 'grammy';
 import { config } from '../config';
 import * as completion from '../ai/chatCompletion';
+import * as decisions from '../ai/decisionRouting';
 import * as generation from '../services/imageGenerationService';
 import * as selfMemory from '../utils/kiraSelfMemory';
 import * as agentMemory from '../utils/agentMemoryContext';
@@ -170,6 +171,167 @@ test('a forward, uncertain request or unrelated intent cannot inherit a personal
     assert.equal(generate.mock.callCount(), 0);
 });
 
+test('a follow-up photo can show the discussed chapter after the current scene has changed', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-03-16T13:00:00Z') });
+    const owner = config.allowedUserId;
+    config.allowedUserId = 730001;
+    t.after(() => { config.allowedUserId = owner; });
+    enablePersonalPhotos(t);
+    const old = 'Я разбираю открытки в мастерской в жёлтом кардигане.';
+    const fresh = 'Я пересаживаю базилик на балконе.';
+    const unrelated = 'Я читала путеводитель в прихожей.';
+    const sceneRead = t.mock.method(life, 'getCurrentCharacterScene', async (_date: Date, generate: boolean) => generate ? fresh : undefined);
+    const chapters = t.mock.method(life, 'readCharacterEpisodes', async () => ({ city: 'Тверь', scene: undefined, episodes: [
+        { date: '2026-03-16T12:56:00Z', characterScene: fresh },
+        { date: '2026-03-16T12:48:00Z', characterScene: unrelated },
+        { date: '2026-03-16T12:18:00Z', characterScene: old },
+    ] }));
+    const history: MessageHistory[] = [
+        { role: 'user', content: 'Чем занимаешься?', timestamp: new Date('2026-03-16T12:47:59Z') },
+        { role: 'bot', content: 'Хочешь, покажу открытки?', timestamp: new Date('2026-03-16T12:48:01Z'), characterMoment: true },
+    ];
+    const plans = [
+        { prompt: 'A postcard close-up in the workshop', includesCharacter: false, photoReply: 'Вот открытки.' },
+        { prompt: 'A close-up of basil on the balcony', includesCharacter: false, photoReply: 'Вот мой базилик.' },
+        { prompt: 'Postcards on the workbench', includesCharacter: false, photoReply: 'Открытки на столе.' },
+        { prompt: 'Workshop postcards after a background update', includesCharacter: false, photoReply: 'Видишь открытки?' },
+        { prompt: 'Earlier workshop', includesCharacter: false, photoReply: 'Вот мастерская.' },
+    ];
+    const planning = t.mock.method(completion, 'createChatCompletionForTask', async (...[task, params]: Parameters<typeof completion.createChatCompletionForTask>) => {
+        assert.equal(task, 'lightweightText');
+        const prompt = String(params.messages[1].content);
+        assert.equal(prompt.includes(fresh), plans.length !== 5);
+        assert.ok(prompt.includes(old));
+        assert.ok(!prompt.includes(unrelated));
+        assert.match(prompt, /личный эпизод/u);
+        assert.match(prompt, /accepting an offer to show something/u);
+        assert.match(prompt, /new view of what is happening now/u);
+        return answer(JSON.stringify(plans.shift()));
+    });
+    const generate = t.mock.method(generation, 'generateOpenAiImage', async () => path.join(os.tmpdir(), 'nonexistent-test-photo.png'));
+    const { ctx } = context();
+    const callback = await imageGenerationAgent('Да, покажи', false, '', history, '', ctx, 'photo', undefined, undefined, undefined, true);
+    assert.equal(sceneRead.mock.calls[0].arguments[1], false);
+    const current = await imageGenerationAgent('А чем занимаешься сейчас? Покажи.', false, '', history, '', ctx, 'photo');
+    const duringAnswer = await imageGenerationAgent('Да, покажи', false, '', [
+        { ...history[0], timestamp: new Date('2026-03-16T12:17:59Z') },
+        { ...history[1], timestamp: new Date('2026-03-16T12:18:01Z') },
+    ], '', ctx, 'photo');
+    const recorded = await imageGenerationAgent('Да, покажи', false, '', [
+        { ...history[0], timestamp: new Date('2026-03-16T12:48:00Z') },
+        { ...history[1], characterEpisodeDates: ['2026-03-16T12:18:00Z'] },
+    ], '', ctx, 'photo');
+    const recap = await imageGenerationAgent('Покажи', false, '', [
+        { ...history[0], content: 'Чем занималась раньше?', timestamp: new Date('2026-03-16T12:57:00Z') },
+        { ...history[1], content: 'Разбирала открытки в мастерской.', timestamp: new Date('2026-03-16T12:57:01Z'),
+            characterEpisodeDates: ['2026-03-16T12:56:00Z', '2026-03-16T12:18:00Z'] },
+    ], '', ctx, 'photo');
+    assert.equal(recap.responseText, 'Вот мастерская.');
+    assert.equal(sceneRead.mock.calls[1].arguments[1], true);
+    assert.equal(callback.responseText, 'Вот открытки.');
+    assert.equal(current.responseText, 'Вот мой базилик.');
+    assert.equal(duringAnswer.responseText, 'Открытки на столе.');
+    assert.equal(recorded.responseText, 'Видишь открытки?');
+    assert.deepEqual(generate.mock.calls.map(call => call.arguments[0]), [
+        'A postcard close-up in the workshop', 'A close-up of basil on the balcony', 'Postcards on the workbench',
+        'Workshop postcards after a background update', 'Earlier workshop',
+    ]);
+    assert.equal(chapters.mock.callCount(), 5);
+    assert.equal(sceneRead.mock.callCount(), 5);
+    assert.equal(planning.mock.callCount(), 5);
+});
+
+test('a new task after a personal episode retains the normal Decisions route', async t => {
+    const mode = process.env.KIRA_ORCHESTRATION_MODE;
+    process.env.KIRA_ORCHESTRATION_MODE = 'skills';
+    t.after(() => { if (mode === undefined) delete process.env.KIRA_ORCHESTRATION_MODE; else process.env.KIRA_ORCHESTRATION_MODE = mode; });
+    const categorical = t.mock.method(decisions, 'classifyWithDecisions', async () => ({
+        intent: 'ВЕБ_ПОИСК' as const, confidenceLevel: 'ВЫСОКИЙ' as const, details: {},
+    }));
+    const json = t.mock.method(completion, 'createJsonChatCompletionForTask', async () => assert.fail('Unexpected JSON classification'));
+    const result = await orchestrator.classifyMessage('Найди афишу филармонии на выходные', false, '', [
+        { role: 'bot', content: 'Подбираю рамку для акварели.', characterMoment: true, timestamp: new Date() },
+    ]);
+    assert.equal(result.intent, 'ВЕБ_ПОИСК');
+    assert.equal(categorical.mock.callCount(), 1);
+    assert.equal(json.mock.callCount(), 0);
+});
+
+test('a reply outside the last five turns selects the quoted episode without refreshing it', async t => {
+    const owner = config.allowedUserId;
+    config.allowedUserId = 730001;
+    t.after(() => { config.allowedUserId = owner; });
+    enablePersonalPhotos(t);
+    const old = 'Собираю модель маяка у зелёной стены.';
+    const date = '2026-03-16T08:00:00Z';
+    const history: MessageHistory[] = [
+        { role: 'bot', content: 'Показать маяк?', messageId: 7, timestamp: new Date(date), characterMoment: true, characterEpisodeDates: [date] },
+        { role: 'bot', content: 'Показать маяк?', messageId: 8, timestamp: new Date(), characterMoment: true, characterEpisodeDates: ['2026-03-16T10:00:00Z'] },
+        ...Array.from({ length: 6 }, (_, index) => ({ role: 'user', content: `Другая тема ${index}`, timestamp: new Date() })),
+    ];
+    const quote = { messageId: 7, text: history[0].content, kind: 'plain' as const };
+    const mode = process.env.KIRA_ORCHESTRATION_MODE;
+    process.env.KIRA_ORCHESTRATION_MODE = 'skills';
+    t.after(() => { if (mode === undefined) delete process.env.KIRA_ORCHESTRATION_MODE; else process.env.KIRA_ORCHESTRATION_MODE = mode; });
+    const json = t.mock.method(completion, 'createJsonChatCompletionForTask', async () => assert.fail('Unexpected JSON classification'));
+    const categorical = t.mock.method(decisions, 'classifyWithDecisions', async () => ({
+        ...characterImageClassification('photo'), details: { characterMoment: 'photo', photoFollowUp: true },
+    }));
+    const classified = await orchestrator.classifyMessage('Да, покажи маяк', false, '', history, undefined, undefined, undefined,
+        { context: '', reply: JSON.stringify(quote) });
+    assert.equal(categorical.mock.callCount(), 1);
+    assert.equal(json.mock.callCount(), 0);
+    assert.equal(classified.details.photoFollowUp, true);
+    const read = t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
+    t.mock.method(life, 'readCharacterEpisodes', async () => ({ city: 'Тверь', scene: undefined, episodes: [{ date, characterScene: old }] }));
+    t.mock.method(completion, 'createChatCompletionForTask', async (...[, params]: Parameters<typeof completion.createChatCompletionForTask>) => {
+        assert.ok(String(params.messages[1].content).includes(old));
+        return answer(JSON.stringify({ prompt: 'A lighthouse model against a green wall', includesCharacter: false, photoReply: 'Вот маяк.' }));
+    });
+    t.mock.method(generation, 'generateOpenAiImage', async () => path.join(os.tmpdir(), 'nonexistent-test-photo.png'));
+    const photo = await imageGenerationAgent('Да, покажи маяк', false, '', history, '', context().ctx, 'photo', undefined, quote, undefined, classified.details.photoFollowUp);
+    assert.equal(read.mock.calls[0].arguments[1], false);
+    assert.equal(photo.responseText, 'Вот маяк.');
+});
+
+test('a grounded turn does not promote an unrelated stale chapter when the current scene is unavailable', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-03-16T13:00:00Z') });
+    const owner = config.allowedUserId;
+    config.allowedUserId = 730001;
+    t.after(() => { config.allowedUserId = owner; });
+    enablePersonalPhotos(t);
+    t.mock.method(life, 'getCurrentCharacterScene', async () => undefined);
+    const stale = 'Я клею бумажную модель спутника.';
+    const newCityChapter = 'Я рассматриваю керамику в новой мастерской.';
+    const chapters = t.mock.method(life, 'readCharacterEpisodes', async () => ({ city: 'Тверь', scene: undefined, episodes: [
+        { date: '2026-03-16T10:00:00Z', characterScene: stale },
+    ] }));
+    const plan = t.mock.method(completion, 'createChatCompletionForTask', async (...[task, params]: Parameters<typeof completion.createChatCompletionForTask>) => {
+        assert.equal(task, 'lightweightText');
+        assert.match(String(params.messages[1].content), /No saved scene/u);
+        assert.ok(!String(params.messages[1].content).includes(stale));
+        assert.ok(!String(params.messages[1].content).includes(newCityChapter));
+        return answer('{}');
+    });
+    const generate = t.mock.method(generation, 'generateOpenAiImage', async () => assert.fail('Unexpected photo'));
+    const result = await imageGenerationAgent('Покажи', false, '', [
+        { role: 'bot', content: 'Могу показать, если хочешь.', timestamp: new Date('2026-03-16T12:19:00Z'), characterMoment: true },
+    ], '', context().ctx, 'photo');
+    assert.equal(result.imageGenerated, false);
+    assert.equal(result.responseText, 'С фото сейчас не вышло.');
+    chapters.mock.mockImplementation(async () => ({ city: 'Псков', scene: undefined, episodes: [
+        { date: '2026-03-16T12:15:00Z', characterScene: newCityChapter },
+    ] }));
+    const afterMove = await imageGenerationAgent('Покажи', false, '', [
+        { role: 'bot', content: 'Могу показать, если хочешь.', timestamp: new Date('2026-03-16T12:19:00Z'), characterMoment: true,
+            characterEpisodeDates: ['2026-03-16T12:14:00Z'] },
+    ], '', context().ctx, 'photo');
+    assert.equal(afterMove.imageGenerated, false);
+    assert.equal(afterMove.responseText, 'С фото сейчас не вышло.');
+    assert.equal(plan.mock.callCount(), 2);
+    assert.equal(generate.mock.callCount(), 0);
+});
+
 test('classified personal photos reach delivery with the current scene, requested perspective, and a single failure reply', async t => {
     const originalMode = process.env.KIRA_ORCHESTRATION_MODE;
     const originalFast = process.env.KIRA_FAST_DIALOGUE_ENABLED;
@@ -193,7 +355,8 @@ test('classified personal photos reach delivery with the current scene, requeste
     let characterMoment: 'selfie' | 'photo' = 'selfie';
     const classify = t.mock.method(completion, 'createJsonChatCompletionForTask', async (task: string) => {
         assert.ok(task === 'fastDialogue' || task === 'intentClassification', task);
-        return characterImageClassification(characterMoment);
+        const result = characterImageClassification(characterMoment);
+        return { ...result, details: { ...result.details, photoFollowUp: characterMoment === 'photo' && !fails && prompts.length === 4 } };
     });
     const owner = config.allowedUserId;
     config.allowedUserId = 730001;
@@ -254,7 +417,7 @@ test('classified personal photos reach delivery with the current scene, requeste
     characterMoment = 'photo';
     const angled = context();
     const side = await orchestrator.processMessage(angled.ctx, 'Пришли её', false, '', [
-        { role: 'bot', content: 'Хочешь фотографию с полки сбоку?', timestamp: new Date() },
+        { role: 'bot', content: 'Хочешь фотографию с полки сбоку?', timestamp: new Date(), characterMoment: true },
     ], undefined, { turn: { userText: 'Пришли её', replyContext: { messageId: 456, kind: 'plain', text: 'У окна лежит учебный макет.' } } });
     await sendResultToUser(angled.ctx, side);
     assert.equal(angled.deliveries[0].text, 'Держи 🙂');
@@ -272,7 +435,7 @@ test('classified personal photos reach delivery with the current scene, requeste
     assert.match(prompts[5], /твоими глазами/u);
 
     assert.deepEqual(classify.mock.calls.map(call => call.arguments[0]), ['fastDialogue', ...Array(5).fill('intentClassification')]);
-    assert.equal(scenes.mock.calls.filter(call => call.arguments[1] === true).length, 6);
+    assert.deepEqual(scenes.mock.calls.map(call => call.arguments[1]), [true, true, true, true, false, true]);
     assert.equal(prompts.length, 6);
     assert.equal(visionInstructions.length, 4);
     assert.match(visionInstructions[0], /опиши себя от первого лица/u);

@@ -409,6 +409,8 @@ export type BotContext = Context & SessionFlavor<SessionData> & {
 // Интерфейс для хранения истории сообщений
 export interface MessageHistory {
     characterMoment?: boolean;
+    characterEpisodeDates?: string[];
+    messageId?: number;
     uiRefresh?: import('./generative-ui/contracts').UiRefreshMeta;
     /** API presentation metadata only; never appended to text, memory or model history. */
     ui?: import('./generative-ui/contracts').UiPayload;

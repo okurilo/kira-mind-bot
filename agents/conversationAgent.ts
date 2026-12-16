@@ -465,7 +465,10 @@ ${historyContext}
         // Возвращаем результат обработки разговора
         return {
             responseText,
-            ...(day && (day.scene || day.chapters.length) ? { characterMomentGrounded: true } : {}),
+            ...(day && (day.scene || day.chapters.length) ? {
+                characterMomentGrounded: true,
+                characterEpisodeDates: [...new Set([...(day.scene ? [day.scene.date] : []), ...day.chapters.map(({ date }) => date)])],
+            } : {}),
             skipOptionalFollowups: classification?.details.memoryNeed === 'none',
         };
 
