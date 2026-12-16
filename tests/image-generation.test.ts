@@ -162,7 +162,7 @@ test('runtime requires a reference for character scenes and transports generated
   await deleteReference(directory);
   await assert.rejects(service.generateOpenAiImage('The same character without a personal reference', true), service.CharacterReferenceRequiredError);
   assert.equal(calls, 1);
-  const fullBody = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
+  const fullBody = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAF0lEQVR4nGP8y0AaYCFR/aiGUQ1DSAMAaAABO/WgKQIAAAAASUVORK5CYII=', 'base64');
   const requests: RequestInit[] = [];
   globalThis.fetch = (async (_url, init) => {
     requests.push(init!);
@@ -171,8 +171,20 @@ test('runtime requires a reference for character scenes and transports generated
   await saveReference(directory, fullBody, 'full');
   await service.generateOpenAiImage('The character in the park', true, 'waist');
   const single = requests[0].body as FormData;
+  assert.match(String(single.get('prompt')), /One full-length identity photo/);
   assert.deepEqual(Buffer.from(await (single.get('image') as Blob).arrayBuffer()), fullBody);
   await saveReference(directory, png);
+  await t.test('a stalled decoder does not hide the other usable reference', async t => {
+    const preview = require('../services/photoPreview');
+    const original = preview.photoPreview;
+    t.mock.method(preview, 'photoPreview', async (data: Buffer) => {
+      if (data.equals(png)) throw Object.assign(new Error('timeout'), { killed: true });
+      return original(data);
+    });
+    const result = await service.loadPhotoReferences();
+    assert.equal(result.waist, null);
+    assert.deepEqual(result.full?.data, fullBody);
+  });
   await service.generateOpenAiImage('The character walking', true, 'both');
   const pair = requests[1].body as FormData;
   assert.match(String(pair.get('prompt')), /same character.*waist-up.*full-length/);
@@ -184,14 +196,26 @@ test('runtime requires a reference for character scenes and transports generated
     assert.deepEqual(Buffer.from(await (body.get('image') as Blob).arrayBuffer()), bytes);
     assert.equal(body.getAll('image[]').length, 0);
   }
+  await saveReference(directory, png.subarray(0, 30), 'full');
+  const partial = await service.loadPhotoReferences();
+  assert.equal(partial.damaged, true);
+  assert.equal(partial.full, null);
+  assert.deepEqual(partial.waist.data, png);
+  await saveReference(directory, png.subarray(0, 30));
+  await assert.rejects(service.generateOpenAiImage('Broken', true), /Замени/);
+  assert.equal(requests.length, 4);
+  await service.generateOpenAiImage('The character at the park, full length', true, 'full', undefined, partial);
+  assert.match(String((requests[4].body as FormData).get('prompt')), /One waist-up identity photo/);
+  await saveReference(directory, png);
   await deleteReference(directory, 'full');
-  await service.generateOpenAiImage('The character at the park, full length', true, 'full');
   assert.deepEqual(Buffer.from(await ((requests[4].body as FormData).get('image') as Blob).arrayBuffer()), png);
   await service.generateOpenAiImage('Forest', false, 'full');
   assert.equal(JSON.parse(requests[5].body as string).prompt, 'Forest');
   assert.equal(requests.length, 6);
   assert.equal(generatedImageInput({ generatedImageUrl: 'https://maps.invalid/static' }), 'https://maps.invalid/static');
 
+  await assert.rejects(service.generateOpenAiImage('Expired retry', false, 'both', undefined, undefined, settings, '2000-01-01'));
+  assert.equal(requests.length, 6);
   const generated = path.dirname(filename);
   const originalFiles = (await fs.readdir(generated)).sort();
   const reply = () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));

@@ -43,6 +43,13 @@ function readTool(name: string, skill: string, description: string, schema: Tool
     return { name, skill, description, inputSchema: schema, effect: 'read', ownerOnly, execute };
 }
 
+export function personalPhotoPrompt({ message, classification }: Pick<ToolContext, 'message' | 'classification'>) {
+    const { characterMoment, imageDescription } = classification.details;
+    if (characterMoment !== 'photo' && characterMoment !== 'selfie') return undefined;
+    const excerpt = imageDescription?.trim();
+    return excerpt && message.includes(excerpt) ? excerpt : message.trim();
+}
+
 export function domainTools(): ToolDefinition[] {
     return [
         ...workoutTools(),
@@ -223,10 +230,12 @@ export function domainTools(): ToolDefinition[] {
             description: 'Сгенерировать изображение. Использует существующие настройки и обязательный референс персонажа.',
             inputSchema: objectSchema({ prompt: textSchema('Описание одного изображения. Для личного фото передай дословно соответствующую просьбу владельца.') }),
             async execute(args, context) {
-                const { characterMoment, imageDescription } = context.classification.details;
                 const prompt = String(args.prompt).trim();
-                const moment = prompt === context.message.trim() ||
-                    (prompt === imageDescription?.trim() && context.message.includes(prompt)) ? characterMoment : undefined;
+                const personal = personalPhotoPrompt(context);
+                if (personal && prompt !== personal && !context.message.split(personal).some(part => part.includes(prompt))) {
+                    return { status: 'failed', summary: 'Для личного фото нужна дословная просьба из сообщения.' };
+                }
+                const moment = personal === prompt ? context.classification.details.characterMoment : undefined;
                 return processingOutput(await imageGenerationAgent(
                     prompt,
                     context.isForwarded, context.forwardFrom, context.messageHistory, context.memoryContext,

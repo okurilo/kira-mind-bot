@@ -5,6 +5,8 @@ import { AppDataSource } from '../data-source';
 import { BotSettingEntity } from '../entity/BotSettingEntity';
 import { RUNTIME_DATA_DIR } from '../utils/runtimeData';
 import { SETTING_KEY, defaultImageSettings, parseImageSettings, readReference, defaultReferenceForName, requestImage, type CharacterReference, type ImageSettings, type ReferenceSlot } from '../ai/imageGeneration';
+import { getZonedDateKey } from '../utils/time';
+import { photoPreview } from './photoPreview';
 import { config } from '../config';
 import { accountPolicyFetch,withAccountImageOperation } from '../ai/accountPolicy';
 
@@ -13,7 +15,13 @@ let refreshedAt = 0;
 export async function getImageSettings(): Promise<ImageSettings> {
     if (!AppDataSource.isInitialized) return defaultImageSettings();
     if (cached && Date.now() - refreshedAt < 5000) return cached;
-    const row = await AppDataSource.getRepository(BotSettingEntity).findOneBy({ key: SETTING_KEY });
+    let timer: NodeJS.Timeout | undefined;
+    const row = await Promise.race([
+        AppDataSource.getRepository(BotSettingEntity).findOneBy({ key: SETTING_KEY }),
+        new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Image settings timeout')), 3000);
+        }),
+    ]).finally(() => clearTimeout(timer));
     cached = row ? parseImageSettings(row.value) : defaultImageSettings();
     refreshedAt = Date.now();
     return cached;
@@ -22,24 +30,53 @@ export async function getImageSettings(): Promise<ImageSettings> {
 export class CharacterReferenceRequiredError extends Error {}
 export type ReferenceFraming = ReferenceSlot | 'both';
 
-export async function generateOpenAiImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming = 'both', signal?: AbortSignal): Promise<string> {
-    signal?.throwIfAborted();
-    return withAccountImageOperation(`image:${randomUUID()}`, () => generateImage(prompt, includesCharacter, framing, signal));
+export async function loadPhotoReferences(signal?: AbortSignal) {
+    let damaged = false;
+    const load = async (slot: ReferenceSlot, fallback: string | null = null) => {
+        signal?.throwIfAborted();
+        try {
+            const photo = await readReference(RUNTIME_DATA_DIR, fallback, slot);
+            if (photo) await photoPreview(photo.data, signal);
+            return photo;
+        } catch (error) {
+            signal?.throwIfAborted();
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw error;
+            damaged = true;
+            return null;
+        }
+    };
+    let [waist, full] = await Promise.all([load('waist'), load('full')]);
+    const fallback = defaultReferenceForName(config.characterName);
+    if (!waist && !full && !damaged && fallback) waist = await load('waist', fallback);
+    return { waist, full, damaged };
 }
-async function generateImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming, signal?: AbortSignal): Promise<string> {
-    const settings = await getImageSettings();
+type PhotoReferences = Awaited<ReturnType<typeof loadPhotoReferences>>;
+
+export function referenceNotice(damaged: boolean) {
+    return damaged
+        ? 'Образцы внешности не читаются. Замени их в настройках ассистента → Личность → Внешность.'
+        : 'В настройках ассистента нет образца внешности. Добавь его в разделе «Личность → Внешность».';
+}
+
+export async function generateOpenAiImage(prompt: string, includesCharacter: boolean, framing: ReferenceFraming = 'both',
+    signal?: AbortSignal, snapshot?: PhotoReferences, plannedSettings?: ImageSettings, retryDay?: string): Promise<string> {
     signal?.throwIfAborted();
-    let reference: CharacterReference | null = null;
-    let fullBody: CharacterReference | null = null;
-    if (includesCharacter) {
-        if (framing !== 'full') reference = await readReference(RUNTIME_DATA_DIR);
-        if (framing !== 'waist' || !reference) fullBody = await readReference(RUNTIME_DATA_DIR, null, 'full');
-        if (framing === 'full' && !fullBody) reference = await readReference(RUNTIME_DATA_DIR);
-        if (!reference && !fullBody) reference = await readReference(RUNTIME_DATA_DIR, defaultReferenceForName(config.characterName));
-    }
+    const settings = plannedSettings ?? await getImageSettings();
+    const photos = includesCharacter ? snapshot ?? await loadPhotoReferences(signal) : undefined;
     signal?.throwIfAborted();
-    if (includesCharacter && !reference && !fullBody) throw new CharacterReferenceRequiredError('Добавьте эталон внешности в админке: «Личность → Внешность → Образ персонажа».');
-    const fetchImpl = accountPolicyFetch<typeof fetch>('openai');
+    const reference = framing === 'full' && photos?.full ? null : photos?.waist;
+    const fullBody = framing === 'waist' && reference ? null : photos?.full;
+    if (includesCharacter && !reference && !fullBody) throw new CharacterReferenceRequiredError(referenceNotice(!!photos?.damaged));
+    return withAccountImageOperation(`image:${randomUUID()}`, () => generateImage(prompt, settings, reference, fullBody, signal, retryDay));
+}
+async function generateImage(prompt: string, settings: ImageSettings, reference?: CharacterReference | null,
+    fullBody?: CharacterReference | null, signal?: AbortSignal, retryDay?: string): Promise<string> {
+    signal?.throwIfAborted();
+    const fetchImpl = accountPolicyFetch<typeof fetch>('openai', (input, init) => {
+        signal?.throwIfAborted();
+        if (retryDay && retryDay !== getZonedDateKey(new Date())) throw new Error('Photo retry expired');
+        return fetch(input, init);
+    });
     const image = await requestImage({ settings, prompt, reference, fullBody,
         fetchImpl: signal ? (input, init) => fetchImpl(input, {
             ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,

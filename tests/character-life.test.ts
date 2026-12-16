@@ -323,7 +323,7 @@ test("the inner background cycle shares its scene and survives cancellation of a
 });
 
 test("the private conversation and a later selfie use one persisted chapter", async t => {
-  const { file, addKiraSelfEvent, residence } = await setup(t);
+  const { dir, file, addKiraSelfEvent, residence } = await setup(t);
   const evening = new Date("2026-03-15T20:55:00Z");
   t.mock.timers.enable({ apis: ["Date"], now: evening });
   const earlierChapters = [
@@ -342,7 +342,9 @@ test("the private conversation and a later selfie use one persisted chapter", as
   const evolve = t.mock.method(require("../services/kiraSelfEvolutionService"), "maybeEvolveKiraSelfFromConversation", async () => false);
   const images = require("../services/imageGenerationService");
   t.mock.method(images, "getImageSettings", async () => ({ enabled: true }));
-  t.mock.method(images, "generateOpenAiImage", async () => join(tmpdir(), "synthetic-no-vision.png"));
+  const refs = { waist: { data: Buffer.from("synthetic reference"), mime: "image/png" }, full: null, damaged: false };
+  t.mock.method(images, "loadPhotoReferences", async () => refs);
+  const generate = t.mock.method(images, "generateOpenAiImage", async () => join(dir, "synthetic-no-vision.png"));
   const prompts: string[] = [];
   t.mock.method(require("../ai/chatCompletion"), "createChatCompletionForTask", async (_task: string, request: any) => {
     prompts.push(request.messages[1].content);
@@ -359,7 +361,10 @@ test("the private conversation and a later selfie use one persisted chapter", as
   assert.equal(reply.responseText, "Перебираю открытки на кухне.");
   assert.equal(reply.characterMomentGrounded, true);
   const selfie = await imageGenerationAgent("Пришли селфи", false, "", [], "", ctx, "selfie");
+  assert.equal(selfie.imageGenerated, true);
   assert.equal(selfie.responseText, "Смотри, какую открытку нашла!");
+  assert.equal(generate.mock.callCount(), 1);
+  assert.equal(generate.mock.calls[0].arguments[4], refs);
   assert.equal(prompts.length, 3);
   assert.match(prompts[0], /самостоятельное занятие вне чата/u);
   assert.ok(prompts[1].includes(firstScene));

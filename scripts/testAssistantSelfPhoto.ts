@@ -9,7 +9,6 @@ const input: AssistantSelfPhotoPromptInput = {
   message: "пришли селфи, где ты сейчас",
   characterName: "Алиса",
   characterGender: "женский",
-  persona: "Алиса воспринимает свою жизнь как непрерывную личную историю.",
   biography: "У Алисы короткие тёмные волосы и серые глаза.",
   characterScene: "День. Читает дома у окна. На ней зелёный кардиган.",
   selfLifeContext: "Вчера закончила повесть.",
@@ -35,13 +34,14 @@ assert.match(sidePhotoPrompt, /покажи, как ты читаешь, со с
 assert.match(sidePhotoPrompt, /side or rear view/iu);
 assert.match(sidePhotoPrompt, /читает дома у окна/iu);
 assert.match(sidePhotoPrompt, /supplied identity reference/iu);
+assert.match(sidePhotoPrompt, /who supports the camera.*each hand/iu);
+assert.match(sidePhotoPrompt, /first-person view.*entirely absent/iu);
 assert.doesNotMatch(sidePhotoPrompt, /spontaneous phone selfie/iu);
 
 const malePrompt = buildAssistantSelfPhotoPromptBrief({
   message: "сфоткайся",
   characterName: "Алекс",
   characterGender: "мужской",
-  persona: "Алекс живёт последовательной собственной жизнью.",
   biography: "У Алекса тёмные волосы и спортивное телосложение.",
   selfLifeContext: "",
   formattedDateTime: "24 июля 2026 г., пятница, 13:00",

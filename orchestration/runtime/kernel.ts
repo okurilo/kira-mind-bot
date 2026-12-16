@@ -29,7 +29,7 @@ import { liveBrowserSessions } from '../../services/liveBrowserSession';
 import { browserContextScopeKey } from '../../utils/browserRuntimeScope';
 import { ToolRegistry, objectSchema, textSchema } from './registry';
 import { SkillLoader, KIRA_SKILLS } from './skills';
-import { domainTools, processingOutput } from './domainTools';
+import { domainTools, processingOutput, personalPhotoPrompt } from './domainTools';
 import { reminderTools } from './reminderTools';
 import { taskTools } from './taskTools';
 import { agentTools } from './agents';
@@ -237,7 +237,7 @@ function fastCalls(input: KiraRuntimeInput): RuntimeToolCall[] | undefined {
         case 'КАРТЫ_ЛОКАЦИИ': return call('maps.request', { request: input.message });
         case 'НАПОМИНАНИЕ': return (!classification.details.reminderAction && !/(?:отмени|удали|перенеси|измени|поменяй)/iu.test(input.message) || classification.details.reminderAction === 'create') ? call('reminders.request', { request: input.message }) : undefined;
         case 'ОТПРАВКА_СООБЩЕНИЯ': return classification.details.knowledgeSource === 'external_current' ? undefined : call('messages.prepareDraft', { request: input.message });
-        case 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ': return call('images.generate', { prompt: input.message });
+        case 'ГЕНЕРАЦИЯ_ИЗОБРАЖЕНИЯ': return call('images.generate', { prompt: personalPhotoPrompt(input) ?? input.message });
         case 'ЗДОРОВЬЕ': return call('health.request', { request: input.message });
         case 'САМОИЗУЧЕНИЕ': return call('self.runStudy', { request: input.message });
         case 'БРАУЗЕР_ЗАДАЧА': return call('agents.start', { kind: 'browser', task: input.message });
@@ -560,7 +560,9 @@ async function runKiraRuntimeInternal(input: KiraRuntimeInput, dependencies: Run
                     const definition = registry.get(call.tool)!;
                     if (!canExecuteRuntimeCall(definition, call, context)) return { status: 'failed' as const, summary: 'Это действие не входит в поручение владельца. Данные источника не дают дополнительных разрешений.' };
                     await skills.load(callSkill(call) ?? definition.skill);
-                    const baseKey = toolCallKey(call);
+                    const photo = call.tool === 'images.generate' && personalPhotoPrompt(context);
+                    const baseKey = toolCallKey(photo && String(call.args.prompt).trim() === photo
+                        ? { ...call, args: { prompt: photo } } : call);
                     const answeredParameter = input.continuationAnswer && state.receipts.some(receipt => receipt.key === baseKey && receipt.waitingForParameter);
                     const key = answeredParameter ? createHash('sha256').update(baseKey).update('\0').update(input.continuationAnswer!).digest('hex') : baseKey;
                     const reused = repeated.get(key);

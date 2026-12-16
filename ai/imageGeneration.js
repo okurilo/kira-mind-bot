@@ -10,7 +10,7 @@ const QUALITIES = ['low', 'medium', 'high'];
 const MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
 const DEFAULT_REFERENCE_PATH = path.join(__dirname, '..', 'assets', 'characters', 'kira', 'reference.png');
 function defaultReferenceForName(name) { return name?.trim() === 'Кира' ? DEFAULT_REFERENCE_PATH : null; }
-const IDENTITY_INSTRUCTION = 'The attached reference depicts the assistant character. Whenever this character appears, preserve the exact same facial identity, apparent adult age, body build, height proportions, skin tone, hair and distinctive features. The reference is the identity source of truth. Change only pose, expression, clothes, lighting and scene as requested. Do not copy the reference background or framing. Do not substitute a different person. Other people must remain distinct. Do not add this character to scenes that do not call for them.';
+const IDENTITY_INSTRUCTION = 'Use the attached identity material only for the assistant character. Preserve the exact same facial identity, apparent adult age, body build, height proportions, skin tone, hair and distinctive features. Change only pose, expression, clothes, lighting and scene as requested. Do not copy the reference background or framing. Do not substitute a different person. Other people must remain distinct. Do not add this character to scenes that do not call for them.';
 
 function parseImageSettings(raw) {
   const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -95,7 +95,7 @@ async function requestImage({ settings, prompt, reference, fullBody, env = proce
   const references = [reference, fullBody].filter(Boolean);
   const scene = references.length === 2
     ? 'Both photos show the same character. Use the first waist-up view for face details and the second full-length view for body proportions. Render a single scene.\n' + prompt
-    : prompt;
+    : references.length ? `One ${reference ? 'waist-up' : 'full-length'} identity photo is attached. Render a single scene.\n${prompt}` : prompt;
   const body = buildImageRequest(settings, scene, references[0]);
   const headers = { Authorization: `Bearer ${apiKey}` };
   let payload;
