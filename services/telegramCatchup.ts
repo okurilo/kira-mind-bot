@@ -7,6 +7,7 @@ import { AppDataSource } from '../data-source';
 import { BotSettingEntity } from '../entity/BotSettingEntity';
 import { scopedBotKey } from '../utils/botIdentity';
 import { telegramDialogScope } from '../utils/telegramDialogScope';
+import { telegramAdviceSource } from '../utils/telegramAdviceSource';
 import { isBackgroundFeatureEnabled } from './backgroundFeatureService';
 import { initTelegramClient } from './telegram';
 import type { queueMessage } from './reflectionModeService';
@@ -76,8 +77,9 @@ export async function tickTelegramCatchup(queue: typeof queueMessage, restored: 
             if (!(m instanceof Api.Message) || !(m.peerId instanceof Api.PeerUser) || !m.peerId.userId.equals(peer.id)
                 || !Number.isSafeInteger(m.id) || m.id <= 0 || !m.message?.trim() || m.fwdFrom
                 || !Number.isFinite(m.date) || m.date * 1000 <= after || m.date * 1000 > now) continue;
-            await queue(id, name, m.message.trim().slice(0, 1200), new Date(m.date * 1000),
-                Boolean(m.out), m.id, { catchupEpoch: epoch });
+            const isOwn = Boolean(m.out);
+            const source = telegramAdviceSource(m, Number(id), isOwn ? owner : Number(id));
+            await queue(id, name, m.message.trim().slice(0, 1200), new Date(m.date * 1000), isOwn, m.id, { ...source, catchupEpoch: epoch });
         }
     }
     await checkpoint();

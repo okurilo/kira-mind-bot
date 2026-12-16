@@ -21,6 +21,7 @@ interface PersistedSession {
     telegramBotId?:string;
     agentRuntime?: SessionData['agentRuntime'];
     agentRuntimePending?: SessionData['agentRuntimePending'];
+    telegramOverviewFollowup?: SessionData['telegramOverviewFollowup'];
     apiActionVersion?: string;
     messageHistory: SessionData['messageHistory'];
     dialogueSummary: SessionData['dialogueSummary'];
@@ -183,6 +184,15 @@ function applyPersistedSessionDelta(
             if (!stored || before && stored.id === before.id && stored.operationId === before.operationId) delete merged[key];
             continue;
         }
+        if (key === 'telegramOverviewFollowup') {
+            const before = base.telegramOverviewFollowup, next = current.telegramOverviewFollowup, stored = latest.telegramOverviewFollowup;
+            // Keep the response and its source IDs together if an older turn flushes late.
+            if (jsonEquals(before, stored) || next && next.createdAt > (stored?.createdAt ?? 0)) {
+                if (next) merged[key] = next;
+                else delete merged[key];
+            }
+            continue;
+        }
         if (!(key in currentRecord) || currentRecord[key] === undefined) {
             delete merged[key];
             continue;
@@ -231,6 +241,9 @@ function extract(data: SessionData, key: string): PersistedSession {
     return {
         agentRuntime: data.agentRuntime,
         agentRuntimePending: data.agentRuntimePending?.slice(-4),
+        telegramOverviewFollowup: data.telegramOverviewFollowup && data.telegramOverviewFollowup.expiresAt > now
+            ? data.telegramOverviewFollowup
+            : undefined,
         apiActionVersion: data.apiActionVersion,
         // messageHistory is stored newest-first; keep the head or we persist the oldest messages.
         messageHistory: (data.messageHistory ?? []).slice(0, MAX_HISTORY),
@@ -299,6 +312,7 @@ function merge(initial: SessionData, persisted: PersistedSession): SessionData {
         ...initial,
         agentRuntime: persisted.agentRuntime ?? initial.agentRuntime,
         agentRuntimePending: persisted.agentRuntimePending ?? initial.agentRuntimePending,
+        telegramOverviewFollowup: persisted.telegramOverviewFollowup,
         messageHistory: persisted.messageHistory ?? initial.messageHistory,
         dialogueSummary: persisted.dialogueSummary ?? initial.dialogueSummary,
         lastSummarizedIndex: persisted.lastSummarizedIndex ?? initial.lastSummarizedIndex,
@@ -473,6 +487,9 @@ export class TypeORMSessionStorage implements StorageAdapter<SessionData> {
             }
             if (persisted.lastBrowserTask?.expiresAt && persisted.lastBrowserTask.expiresAt <= now) {
                 persisted.lastBrowserTask = undefined;
+            }
+            if (persisted.telegramOverviewFollowup && persisted.telegramOverviewFollowup.expiresAt <= now) {
+                persisted.telegramOverviewFollowup = undefined;
             }
             persisted.browserWorkspace = availableBrowserWorkspace(persisted.browserWorkspace, persisted.browserWorkspace?.owner ?? 0, key, now);
             persisted.pendingQuickChoices = prunePendingQuickChoices(persisted.pendingQuickChoices, now);

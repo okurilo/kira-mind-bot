@@ -48,7 +48,8 @@ function fixture(t: TestContext) {
             });
             return [msg(7, 4, 'Чужой чат', { peerId: new Api.PeerUser({ userId: bigInt(42) }) }),
                 msg(6, 4, 'Пересылка', { fwdFrom: {} }), msg(5, 5, 'Да', { out: true }),
-                msg(4, 6, 'Сможешь заехать на встречу?'), msg(3, 10, 'Более раннее сообщение'),
+                msg(4, 6, 'Сможешь заехать на встречу?', { entities: [new Api.MessageEntityBlockquote({ offset: 0, length: 10 })] }),
+                msg(3, 10, 'Более раннее сообщение', { fromId: new Api.PeerChannel({ channelId: bigInt(42) }) }),
                 msg(2, 70, 'Слишком давно')];
         },
     };
@@ -72,6 +73,7 @@ test('recovery is opt-in, starts from a healthy baseline and reads only recent u
     assert.deepEqual(history, [803, 804, 805]);
     assert.deepEqual(queued.map(q => q[5]), [3, 4, 5, 3, 4, 5, 3, 4, 5]);
     assert.deepEqual(queued.slice(0, 3).map(q => q[4]), [false, false, true]);
+    assert.deepEqual(queued.slice(0, 3).map(q => [q[6]?.hasUnknownSender, q[6]?.hasNestedQuote]), [[true, false], [false, true], [false, false]]);
     await tickTelegramCatchup(enqueue, true, now + 1000);
     assert.equal(history.length, 3);
     data.checkpoint = String(ago(15));

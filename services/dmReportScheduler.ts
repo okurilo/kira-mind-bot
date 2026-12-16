@@ -14,6 +14,8 @@ import { getZonedDateTimeParts } from "../utils/time";
 import { esc, heading, paragraph, RichBlock, sendStructured } from "../utils/richMessage";
 import { initTelegramClient } from "./telegram";
 import { telegramDialogScope } from "../utils/telegramDialogScope";
+import { getLocalTelegramReplyId } from "../utils/telegramMessageReply";
+import { telegramAdviceSource } from "../utils/telegramAdviceSource";
 
 const CHECK_INTERVAL_MS = 5 * 60_000;
 const MAX_UNREAD_PER_CHAT = 100;
@@ -91,16 +93,20 @@ export async function syncUnreadMessagesFromTelegram(
     const senderName = dialog.name || dialog.title || entity.username || `contact-${chatId}`;
     for (const message of messages) {
       if (!(message instanceof Api.Message) || message.out || message.id <= Number(rawDialog.readInboxMaxId ?? 0)) continue;
+      const text = mediaText(message);
       const stored: StoredMessage = {
         id: message.id,
         senderId: chatId,
         senderName,
         senderUsername: entity.username,
-        text: mediaText(message),
+        text,
         date: new Date(message.date * 1000),
         isRead: false,
         isBot: false,
+        isOwn: false,
+        ...telegramAdviceSource(message, Number(chatId), Number(chatId), text),
         isForwarded: Boolean(message.fwdFrom),
+        replyToMessageId: getLocalTelegramReplyId(message.replyTo),
       };
       store.addMessage(chatId, stored);
       confirmedUnread.add(dmMessageKey(chatId, message.id));

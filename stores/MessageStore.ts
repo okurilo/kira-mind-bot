@@ -1,7 +1,8 @@
 import { devLog } from "../utils";
+import type { TelegramAdviceSource } from "../utils/telegramAdviceSource";
 
 // Структура для хранения сообщений
-export interface StoredMessage {
+export interface StoredMessage extends TelegramAdviceSource {
     id: number;
     senderId: string | number;
     senderName: string;
@@ -13,12 +14,14 @@ export interface StoredMessage {
     isOwn?: boolean; // Исходящее сообщение от владельца бота
     isForwarded?: boolean; // Пересланное сообщение с неизвестным автором исходного текста
     forwardSource?: string; // Доступное имя/идентификатор исходного автора forward
+    replyToMessageId?: number; // Исходная реплика в том же чате
 }
 
 // Хранилище для сообщений
 export class MessageStore {
     private static instance: MessageStore;
     private messages: Map<string, StoredMessage[]> = new Map();
+    private readonly pendingOutgoing = new Set<{ chatId: string; id: number }>();
     private hasNewUnreadMessages: boolean = false;
 
     private constructor() { }
@@ -67,6 +70,20 @@ export class MessageStore {
     // Получение сообщений для чата
     getMessages(chatId: string): StoredMessage[] {
         return this.messages.get(chatId) || [];
+    }
+
+    /** An outgoing event counts for freshness while Telegram resolves its peer. */
+    beginOutgoingMessage(chatId: string, id: number): () => void {
+        const event = { chatId, id };
+        this.pendingOutgoing.add(event);
+        return () => { this.pendingOutgoing.delete(event); };
+    }
+
+    hasPendingOutgoingAfter(chatId: string, id: number): boolean {
+        for (const event of this.pendingOutgoing) {
+            if (event.chatId === chatId && event.id > id) return true;
+        }
+        return false;
     }
 
     // Удаление одного сообщения по идентификатору
@@ -169,6 +186,7 @@ export class MessageStore {
     // Полная очистка хранилища
     clear(): void {
         this.messages.clear();
+        this.pendingOutgoing.clear();
         this.hasNewUnreadMessages = false;
     }
 

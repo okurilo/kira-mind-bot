@@ -51,8 +51,8 @@ describe("MessageStore", () => {
     });
 
     test("keeps forward attribution metadata for incoming and outgoing messages", () => {
-        store.addMessage("chat", storedMessage({ id: 1, isForwarded: true, forwardSource: "Кирилл" }));
-        store.addMessage("chat", storedMessage({ id: 2, isOwn: true, isRead: true, isForwarded: true, forwardSource: "Кирилл" }));
+        store.addMessage("chat", storedMessage({ id: 1, date: new Date("2026-01-01T12:00:00Z"), isForwarded: true, forwardSource: "Кирилл" }));
+        store.addMessage("chat", storedMessage({ id: 2, date: new Date("2026-01-01T10:00:00Z"), isOwn: true, isRead: true, isForwarded: true, forwardSource: "Кирилл" }));
         assert.deepEqual(store.getMessages("chat").map(({ isOwn, isForwarded, forwardSource }) => ({
             isOwn,
             isForwarded,

@@ -38,7 +38,7 @@ function fixture(t: TestContext) {
     t.mock.method(features, 'getBackgroundFeaturePreference', async () => enabled);
     t.mock.method(features, 'setBackgroundFeatureEnabled', async (_key: string, value: boolean) => { enabled = value; });
     const peer = new Api.Channel({ id: bigInt(123), forum: true, megagroup: true, title: '<Форум>', accessHash: bigInt(87654321) } as any);
-    const user = new Api.User({ id: bigInt(555), firstName: 'Участник' } as any);
+    const user = new Api.User({ id: bigInt(555), firstName: 'Участник', lastName: 'Тестовый' } as any);
     const message = (id: number, topic: number, extra = {}) => new Api.Message({ id, message: 'Запланировали встречу ' + id,
         peerId: new Api.PeerChannel({ channelId: peer.id }), date: now / 1000 - 5, fromId: new Api.PeerUser({ userId: user.id }),
         replyTo: new Api.MessageReplyHeader({ forumTopic: true, replyToTopId: topic, replyToMsgId: 17 }), ...extra } as any);
@@ -94,6 +94,10 @@ test('private owner adds the exact topic and explicitly enables summaries, then 
     assert.equal(requests[0].minId, 100);
     assert.equal(calls[0].background, true);
     assert.deepEqual(calls[0].messages.map((m: any) => m.text), ['Запланировали встречу 103']);
+    assert.equal(calls[0].messages[0].senderName, 'Участник Тестовый');
+    assert.equal(calls[0].messages[0].senderId, '555');
+    assert.equal(calls[0].messages[0].messageId, 103);
+    assert.equal(calls[0].messages[0].replyToMessageId, 17);
     assert.equal(sent.mock.calls[2].arguments[1], owner);
     assert.match(JSON.stringify(sent.mock.calls[2].arguments[2]), /Встреча на неделе/);
     await pollTopics(bot, now + 60_000);

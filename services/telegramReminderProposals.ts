@@ -18,7 +18,8 @@ import { MessageStore } from '../stores/MessageStore';
 import { reserveDaytimeObservation } from "./inboxGuardianScheduler";
 import { proposalBlocks, secretaryBlocks, formatProposalTime } from "../utils/telegramSecretaryCard";
 import { paragraph, esc, sendStructured, editStructured } from '../utils/richMessage';
-import type { TelegramReminderCandidate, TelegramReminderReview } from '../ai/telegramReminderReview';
+import { normalizeSecretaryOpinion, type ReminderSourceMessage, type TelegramReminderCandidate, type TelegramReminderReview,
+    type TelegramSecretaryOpinion } from '../ai/telegramReminderReview';
 
 type Status = 'delivering' | 'pending' | 'accepted' | 'rejected' | 'superseded' | 'expired' | 'creating' | 'delivery_unknown';
 export interface TelegramReminderProposal {
@@ -116,13 +117,15 @@ export class TelegramReminderProposals {
     }
     /** Called with grounded output of the existing reflection prescreen, never a per-message model call. */
     async applyReview(bot: Bot<BotContext>, chatId: string, chatTitle: string, reviewedThroughId: number, review: TelegramReminderReview,
-        stillAllowed: () => Promise<boolean> = async () => true, attemptedSources?: Set<number>): Promise<boolean> {
+        stillAllowed: () => Promise<boolean> = async () => true, attemptedSources?: Set<number>,
+        opinionSources?: { messages: ReminderSourceMessage[]; newIds: Set<number> }): Promise<boolean> {
         if (!await this.deps.enabled('reflection') || !isValidRuntimeOwnerId(config.allowedUserId)) return false;
         const proposals = (review.candidates.length > 0 || review.invalidated.length > 0) && await this.deps.enabled('reminderProposals');
-        const adviceEnabled = review.opinion && await this.deps.enabled('personalAssistant');
-        if ((!proposals && !adviceEnabled) || !await stillAllowed()) return false;
+        const verifiedOpinion = opinionSources && review.opinion && await this.deps.enabled('personalAssistant')
+            ? normalizeSecretaryOpinion(review.opinion, opinionSources.messages, opinionSources.newIds) : undefined;
+        if ((!proposals && !verifiedOpinion) || !await stillAllowed()) return false;
         const now = this.deps.now();
-        const { deliver, opinion } = await this.store.update(state => {
+        const { deliver, opinion: eligibleOpinion } = await this.store.update(state => {
             state.proposals = state.proposals.filter(p => now - p.createdAt < 95 * 86400_000);
             state.sentAt = state.sentAt.filter(at => now - at < 86400_000);
             for (const p of state.proposals) {
@@ -153,13 +156,14 @@ export class TelegramReminderProposals {
                     createdAt: now, expiresAt, status: 'delivering' };
                 state.proposals.push(p); state.sentAt.push(now); fresh.push({ ...p });
             }
-            const advice = adviceEnabled && review.opinion && acceptsAdvice(state, config.allowedUserId, chatId, review.opinion, now)
-                ? review.opinion : undefined;
+            const advice = verifiedOpinion && acceptsAdvice(state, config.allowedUserId, chatId, verifiedOpinion, now)
+                ? verifiedOpinion : undefined;
             const blocked = advice && state.proposals.some(p => p.chatId === chatId
                 && ['rejected', 'accepted', 'creating'].includes(p.status)
                 && advice.evidence.some(e => e.messageId === p.anchorMessageId));
             return { deliver: fresh, opinion: blocked ? undefined : advice };
         });
+        const opinion = eligibleOpinion && await this.withAllowedNextStep(eligibleOpinion);
         // A suppressed or declined proposal must not reappear as unsolicited advice.
         const matching = deliver.find(p => p.anchorMessageId === opinion?.anchorMessageId);
         const reservation = opinion && (!review.candidates.length || matching)
@@ -168,10 +172,12 @@ export class TelegramReminderProposals {
         const feedback = reservation ? { id: randomUUID(), owner: config.allowedUserId, chat: chatId, kind: opinion.kind ?? 'other', sent: now } : undefined;
         const canSend = async () => await stillAllowed().catch(() => false) && !this.deps.newerMessages(chatId, reviewedThroughId);
         let adviceAttempted = false;
-        if (feedback && opinion && !deliver.length && await this.deps.enabled('personalAssistant').catch(() => false) && await canSend()) {
+        const standalone = feedback && opinion && !deliver.length && await this.deps.enabled('personalAssistant').catch(() => false)
+            ? await this.withAllowedNextStep(opinion) : undefined;
+        if (feedback && standalone && await canSend()) {
             try {
-                attemptedSources?.add(opinion.anchorMessageId);
-                const sent = await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, opinion.text),
+                attemptedSources?.add(standalone.anchorMessageId);
+                const sent = await sendStructured(bot.api as any, config.allowedUserId, secretaryBlocks(chatTitle, standalone),
                     { fallbackOnlyOnRejection: true, replyMarkup: feedbackButtons(feedback.id) }) as { message_id: number };
                 await this.store.update(state => bindAdvice(state, { ...feedback, message: sent.message_id }));
             } catch {
@@ -190,7 +196,7 @@ export class TelegramReminderProposals {
                 attemptedSources?.add(p.anchorMessageId);
                 sending = attempted = true;
                 if (advice) adviceAttempted = true;
-                const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, advice ? opinion?.text : undefined),
+                const sent = await sendStructured(bot.api as any, p.ownerId, proposalBlocks(p, advice ? opinion : undefined),
                     { fallbackOnlyOnRejection: true, replyMarkup: advice ? feedbackButtons(advice.id, keyboard) : keyboard }) as any;
                 if (!Number.isSafeInteger(sent?.message_id)) throw Error('Missing proposal delivery receipt');
                 await this.store.update(state => {
@@ -209,6 +215,12 @@ export class TelegramReminderProposals {
             await reservation().catch(() => console.warn('[telegram-reminders] Cannot release advice reservation'));
         }
         return attempted;
+    }
+    private async withAllowedNextStep(opinion: TelegramSecretaryOpinion): Promise<TelegramSecretaryOpinion> {
+        if (opinion.nextStep === 'set_reminder' && !await this.deps.enabled('reminderProposals').catch(() => false)) {
+            return { ...opinion, nextStep: 'clarify' };
+        }
+        return opinion;
     }
     private async cancelUnsent(p: TelegramReminderProposal) {
         await this.store.update(state => {

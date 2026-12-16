@@ -259,12 +259,14 @@ export function isLikelyBot(username?: string): boolean {
  * @param ctx Контекст бота
  * @param text Текст сообщения для отправки
  * @param options Дополнительные опции для отправки (markdown, клавиатура и т.д.)
+ * @param onSplitPartSent Получает ID каждой успешно отправленной части длинного сообщения
  * @returns Promise с результатом последней отправки
  */
 export async function sendMessage(
     ctx: BotContext,
     text: string,
-    options: any = {}
+    options: any = {},
+    onSplitPartSent?: (messageId: number) => void,
 ): Promise<any> {
     // Если сообщение короче максимальной длины, отправляем как обычно
     if (text.length <= MAX_MESSAGE_LENGTH) {
@@ -286,6 +288,7 @@ export async function sendMessage(
             // Для всех частей, кроме последней, опции не используем
             result = await ctx.reply(parts[i]);
         }
+        onSplitPartSent?.(result.message_id);
     }
 
     return result;
@@ -297,7 +300,7 @@ export async function sendMessage(
  * @param text Текст для разбивки
  * @returns Массив частей сообщения
  */
-function splitMessage(text: string): string[] {
+export function splitMessage(text: string): string[] {
     const parts: string[] = [];
 
     // Проверяем, нужно ли разбивать сообщение

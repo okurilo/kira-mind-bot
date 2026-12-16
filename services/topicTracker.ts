@@ -161,7 +161,9 @@ export async function pollTopics(bot: Bot<BotContext>, now = Date.now()) {
                 if (m.date * 1000 <= epoch || !m.message?.trim() || m.fwdFrom || !(m.fromId instanceof Api.PeerUser)) continue;
                 const sender = users.get(String(m.fromId.userId));
                 if (!sender || sender.deleted || sender.bot) continue;
-                messages.push({ senderName: (sender.firstName || 'Участник').slice(0, 60), isOwn: Boolean(m.out),
+                messages.push({ senderName: ([sender.firstName, sender.lastName].filter(Boolean).join(' ') || 'Участник').slice(0, 60),
+                    senderId: String(sender.id), messageId: m.id,
+                    replyToMessageId: m.replyTo.replyToPeerId ? undefined : m.replyTo.replyToMsgId, isOwn: Boolean(m.out),
                     text: m.message.trim().slice(0, 700), date: new Date(m.date * 1000) });
             }
             if (latest === topic.seen) continue;

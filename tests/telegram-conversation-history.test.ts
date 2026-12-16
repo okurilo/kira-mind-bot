@@ -8,7 +8,8 @@ import { ApiError } from '../api/contracts';
 import { openaiProviderAdapter } from '../ai/providers/openai';
 import { runWithChannelPreset } from '../services/aiRuntimeConfigService';
 import * as telegram from '../services/telegram';
-import { conversationRange, estimateTelegramConversation, listTelegramConversations, readTelegramConversation, readTelegramPrivateOverview } from '../services/telegramConversationHistory';
+import { conversationRange, estimateTelegramConversation, listTelegramConversations, readTelegramConversation,
+    readTelegramPrivateOverview, rereadTelegramPrivateOverview, telegramPrivateOverviewSource } from '../services/telegramConversationHistory';
 import { createKiraToolRegistry, runKiraRuntime } from '../orchestration/runtime/kernel';
 import type { ToolContext } from '../orchestration/runtime/types';
 import { config } from '../config';
@@ -55,12 +56,22 @@ test('history keeps equal-timestamp messages with offsetId, author/forward metad
     let calls = 0;
     t.mock.method(telegram, 'initTelegramClient', async () => ({ getMessages: async (id: string, args: any) => {
         assert.equal(id, '202');
-        if (++calls === 1) { assert.equal(args.offsetDate, Date.parse(range.until) / 1000); return [message(10, { out: true, fromId: { userId: 101 } }), message(9, { fromId: { userId: 202 }, fwdFrom: { fromName: 'Учебный автор' } }), message(8, { date: second })]; }
+        if (++calls === 1) {
+            assert.equal(args.offsetDate, Date.parse(range.until) / 1000);
+            return [
+                message(10, { out: true, fromId: { userId: 101 }, peerId: new Api.PeerUser({ userId: bigInt(202) }),
+                    replyTo: { replyToMsgId: 7, replyToPeerId: new Api.PeerUser({ userId: bigInt(203) }) } }),
+                message(9, { fromId: { userId: 202 }, fwdFrom: { fromName: 'Учебный автор' }, replyTo: { replyToMsgId: 8 } }),
+                message(8, { date: second }),
+            ];
+        }
         assert.equal(args.offsetId, 9); assert.equal(args.offsetDate, undefined);
         return [message(8, { date: second }), message(7, { date: second - 1 })];
     } }) as any);
     const first = await readTelegramConversation({ ...range, chatId: '202', limit: 2 });
     assert.equal(first.items[0].isOwn, true); assert.equal(first.items[1].senderId, '202'); assert.equal(first.items[1].isForwarded, true);
+    assert.equal(first.items[0].replyToMessageId, undefined);
+    assert.equal(first.items[1].replyToMessageId, 8);
     assert.equal(first.complete, false);
     const next = await readTelegramConversation({ chatId: '202', cursor: first.nextCursor, limit: 2 });
     assert.deepEqual(next.items.map(m => m.messageId), [8]); assert.equal(next.complete, true);
@@ -549,26 +560,149 @@ test('private overview completes seven dialogs without rereading messages before
     assert.equal(telegramHistoryCoverage([{ ...result, id: 'overview', tool: 'telegram.overviewPrivate' }]), undefined);
 });
 
-test('private overview gives both dialogs space and retains messages from a page that only partially fits', async t => {
+test('private overview retains neighboring messages in a dozen dialogs even when their full text cannot fit', async t => {
+    const ids = Array.from({ length: 12 }, (_, index) => 201 + index);
     const calls: string[] = [];
-    t.mock.method(telegram, 'initTelegramClient', async () => ({
+    const init = t.mock.method(telegram, 'initTelegramClient', async (_options?: unknown) => ({
         async *iterDialogs() {
-            for (const id of [201, 202]) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }) });
+            for (const id of ids) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }),
+                inputEntity: new Api.InputPeerUser({ userId: bigInt(id), accessHash: bigInt.one }) });
         },
-        async getMessages(chatId: string, args: { offsetId?: number; limit: number }) {
-            calls.push(chatId);
-            return Array.from({ length: 5 }, (_, i) => message(5 - i, { message: 'я'.repeat(900) }))
-                .filter(item => !args.offsetId || item.id < args.offsetId).slice(0, args.limit);
+        async getMessages(peer: Api.InputPeerUser, args: { offsetId?: number; limit: number }) {
+            assert.ok(peer instanceof Api.InputPeerUser);
+            assert.equal(args.limit, 6);
+            assert.equal(args.offsetId, undefined);
+            calls.push(String(peer.userId));
+            const id = peer.userId.toJSNumber();
+            return Array.from({ length: 5 }, (_, i) => message(id * 10 - i, {
+                message: ('Учебные детали \n"').repeat(50), out: i === 0, fromId: new Api.PeerUser({ userId: peer.userId }),
+                ...(i === 1 ? { fwdFrom: { fromName: 'Учебный автор' } } : {}),
+            }));
         },
     }) as any);
     const result = await readTelegramPrivateOverview(range, new AbortController().signal);
-    assert.deepEqual(calls, ['201', '202', '201', '202']);
-    assert.equal(result.started, 2);
+    assert.deepEqual(init.mock.calls.map(call => call.arguments), [[{ preloadContacts: false }]]);
+    assert.deepEqual(calls, ids.map(String));
+    assert.equal(result.started, ids.length);
     assert.equal(result.catalogueComplete, true);
-    assert.equal(result.reason, 'history_limit');
+    assert.equal(result.reason, 'text_limit');
     assert.equal(result.complete, false);
-    assert.deepEqual(result.pages.filter(page => page.chatId === '202').flatMap(page => page.items.map(item => item.messageId)), [5, 4]);
-    assert.ok(JSON.stringify(result.pages).length <= 9_002);
+    assert.equal(result.truncated, true);
+    assert.match(telegramHistoryCoverage([{ id: 'overview', tool: 'telegram.overviewPrivate', status: 'ok', summary: '', data: result }]) ?? '',
+        /достигнут предел объёма текста/u);
+    for (const [index, page] of result.pages.entries()) {
+        assert.equal(page.chatTitle, `Учебный чат ${ids[index]}`);
+        assert.deepEqual(page.items.map(item => item.messageId), [ids[index] * 10, ids[index] * 10 - 1]);
+        assert.deepEqual(page.items.map(item => item.isOwn), [true, false]);
+        assert.equal(page.items[1].forwardSource, 'Учебный автор');
+        assert.ok(page.items.every(item => item.text.startsWith('Учебные детали')));
+        assert.equal(page.complete, false);
+    }
+    assert.ok(JSON.stringify(result.pages).length <= 9_000);
+});
+
+test('private overview distinguishes exhausting history requests from running out of text space', async t => {
+    const ids = Array.from({ length: 13 }, (_, index) => 201 + index);
+    const read = t.mock.fn(async (id: string) => [message(Number(id) * 10)]);
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        async *iterDialogs() {
+            for (const id of ids) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }) });
+        },
+        getMessages: read,
+    }) as any);
+    const result = await readTelegramPrivateOverview(range, new AbortController().signal);
+    assert.deepEqual(read.mock.calls.map(call => call.arguments[0]), ids.slice(0, 12).map(String));
+    assert.equal(result.found, 13);
+    assert.equal(result.completed, 12);
+    assert.equal(result.truncated, false);
+    assert.equal(result.reason, 'history_limit');
+});
+
+test('private overview has six useful first pages when the next catalogue fetch spends the remaining deadline', async t => {
+    const ids = Array.from({ length: 6 }, (_, index) => 201 + index);
+    const deadline = new AbortController();
+    const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+    const read = t.mock.fn(async (id: string, { limit }: { limit: number }) => [
+        message(Number(id) * 10, { out: true }), message(Number(id) * 10 - 1), message(Number(id) * 10 - 2, { out: true }),
+        message(Number(id) * 10 - 3, { date: second - 1 }),
+    ].slice(0, limit));
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        async *iterDialogs() {
+            for (const id of ids) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }) });
+            deadline.abort();
+            await new Promise(() => {});
+        },
+        getMessages: read,
+    }) as any);
+    const result = await readTelegramPrivateOverview(range, new AbortController().signal);
+    assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[35_000]]);
+    assert.equal(result.reason, 'timeout');
+    assert.equal(result.phase, 'catalogue');
+    assert.equal(result.catalogueComplete, false);
+    assert.equal(result.started, 6);
+    assert.equal(result.completed, 6);
+    assert.deepEqual(result.pages.map(page => page.items.map(item => item.isOwn)), ids.map(() => [true, false, true]));
+    assert.deepEqual(read.mock.calls.map(call => call.arguments[0]), ids.map(String));
+});
+
+test('private overview revisits the first incomplete conversations in order once the first pages are read', async t => {
+    const ids = [201, 202];
+    const read = t.mock.fn(async (id: string, args: { offsetId?: number; limit: number }) =>
+        Array.from({ length: 7 }, (_, index) => message(Number(id) * 10 - index))
+            .filter(item => !args.offsetId || item.id < args.offsetId).slice(0, args.limit));
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        async *iterDialogs() {
+            for (const id of ids) yield dialog(id, { entity: new Api.User({ id: bigInt(id) }) });
+        },
+        getMessages: read,
+    }) as any);
+    const result = await readTelegramPrivateOverview(range, new AbortController().signal);
+    assert.deepEqual(read.mock.calls.map(({ arguments: [id, args] }) => [id, args.offsetId]), [
+        ['201', undefined], ['202', undefined], ['201', 2006], ['202', 2016],
+    ]);
+    assert.equal(result.completed, 2);
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.pages.map(page => page.items.length), [7, 7]);
+});
+
+test('private overview rereads the exact saved pairs with one Telegram query and validates every returned source', async t => {
+    const rows = [
+        { ...message(8, { out: true, message: 'Сокращённый учебный текст' }), peerId: new Api.PeerUser({ userId: bigInt(201) }),
+            chat: new Api.User({ id: bigInt(201), firstName: 'Учебный собеседник' }) },
+        { ...message(7, { fwdFrom: { fromName: 'Учебный источник' } }), peerId: new Api.PeerUser({ userId: bigInt(202) }),
+            chat: new Api.User({ id: bigInt(202), firstName: 'Другой собеседник' }) },
+    ];
+    const source = { ...conversationRange(range), chats: [
+        { chatId: '201', complete: false, messages: [{ messageId: 8, textLength: 11 }] },
+        { chatId: '202', complete: true, messages: [{ messageId: 7 }] },
+    ], catalogueComplete: true, found: 2, started: 2, completed: 1, unavailable: 0,
+    complete: false, truncated: true, reason: 'history_limit', phase: 'history' } as const;
+    const serialized = JSON.parse(JSON.stringify(source));
+    let response: unknown[] = [...rows].reverse();
+    const read = t.mock.fn(async (_peer: unknown, _args: unknown) => response);
+    const init = t.mock.method(telegram, 'initTelegramClient', async (_options?: unknown) => ({ getMessages: read }) as any);
+    const readSource = () => rereadTelegramPrivateOverview(serialized, new AbortController().signal);
+    const overview = await readSource();
+    assert.ok(overview);
+    assert.deepEqual(init.mock.calls.map(call => call.arguments), [[{ preloadContacts: false }]]);
+    assert.deepEqual(read.mock.calls.map(call => call.arguments), [[undefined, { ids: [8, 7] }]]);
+    assert.deepEqual(telegramPrivateOverviewSource(overview), serialized);
+    assert.equal(overview.pages[0].chatTitle, 'Учебный собеседник');
+    assert.equal(overview.pages[0].items[0].text, 'Сокращённый');
+    assert.equal(overview.pages[0].items[0].isOwn, true);
+    assert.equal(overview.pages[1].items[0].forwardSource, 'Учебный источник');
+
+    for (const changed of [
+        undefined,
+        { ...rows[0], peerId: rows[1].peerId },
+        { ...rows[0], chat: rows[1].chat },
+        { ...rows[0], chat: new Api.User({ id: bigInt(201), bot: true }) },
+        { ...rows[0], date: Date.parse(range.until) / 1000 },
+        { ...rows[0], id: 9 },
+    ]) {
+        response = [changed, rows[1]];
+        assert.equal(await readSource(), undefined);
+    }
 });
 
 test('private overview skips a Telegram peer error and continues reading other dialogs', async t => {
@@ -613,11 +747,14 @@ test('a recurring private overview distinguishes an unavailable source from a co
         });
         const result = await runKiraRuntime({ ...value, recurringTaskRun: true }, { registry, forceLoop: true, persist: async () => {}, decide, respond });
         assert.equal(decide.mock.callCount(), 1);
-        assert.equal(respond.mock.callCount(), unavailable ? 0 : 1);
+        assert.equal(respond.mock.callCount(), 0);
         assert.equal(result.operationStatus, unavailable ? 'failed' : 'ok');
         assert.equal(value.ctx.session.agentRuntime?.status, unavailable ? 'failed' : 'completed');
         if (unavailable) assert.match(result.responseText, /до получения личных сообщений[\s\S]*Telegram прервал поиск чатов/u);
-        else assert.doesNotMatch(result.responseText, /Обзор частичный/u);
+        else {
+            assert.match(result.responseText, /в личных чатах Telegram сообщений не нашлось/u);
+            assert.doesNotMatch(result.responseText, /Обзор частичный|вчера/u);
+        }
     }
 });
 

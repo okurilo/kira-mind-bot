@@ -53,6 +53,7 @@ import { USER_TIMEZONE } from '../constants';
 import { reflectionPrescreenMessages, normalizeReminderReview, type TelegramReminderReview } from '../ai/telegramReminderReview';
 import { telegramReminderProposals } from './telegramReminderProposals';
 import { backgroundAiTaskId, withAccountAiTask, withBackgroundAiTask, accountPolicyError } from '../ai/accountPolicy';
+import type { TelegramAdviceSource } from '../utils/telegramAdviceSource';
 
 // ── Настройки ─────────────────────────────────────────────────────────────────
 
@@ -87,7 +88,7 @@ const TRIAGE_COOLDOWN_MS = 2 * 60 * 1000; // 2 минуты
 
 // ── Типы ─────────────────────────────────────────────────────────────────────
 
-interface BufferedMessage {
+interface BufferedMessage extends TelegramAdviceSource {
     prescreenRetried?: boolean;
     catchupEpoch?: number;
     messageId?: number;
@@ -238,7 +239,7 @@ export async function queueMessage(
     date: Date,
     isOwn = false,
     messageId?: number,
-    options: { isForwarded?: boolean; forwardSource?: string; catchupEpoch?: number } = {},
+    options: TelegramAdviceSource & { isForwarded?: boolean; forwardSource?: string; catchupEpoch?: number } = {},
 ): Promise<void> {
     if (!await isBackgroundFeatureEnabled('reflection')) return;
     if (botChatIds.has(chatId)) return;
@@ -289,6 +290,9 @@ export async function queueMessage(
         messageId,
         isForwarded: options.isForwarded,
         forwardSource: options.forwardSource,
+        hasUnknownSender: options.hasUnknownSender !== false,
+        hasNestedQuote: options.hasNestedQuote,
+        sourceText: options.sourceText,
         catchupEpoch: options.catchupEpoch,
     });
 
@@ -498,7 +502,10 @@ type EmotionTag = 'neutral' | 'stress' | 'conflict' | 'grief' | 'joy' | 'anxiety
 interface PrescreenResult {
     useful: boolean;
     emotion: EmotionTag;
-    reminderReview?: TelegramReminderReview;
+    reminders?: {
+        review: TelegramReminderReview;
+        sources: { messages: BufferedMessage[]; newIds: Set<number> };
+    };
 }
 
 async function prescreen(chatId: string, chatTitle: string, messages: BufferedMessage[], context: BufferedMessage[], allowed: () => Promise<boolean>): Promise<PrescreenResult | null> {
@@ -519,14 +526,15 @@ async function prescreen(chatId: string, chatTitle: string, messages: BufferedMe
         const emotion = (data?.emotion as EmotionTag) || 'neutral';
         if (!assistant && !proposals) return { useful: data.useful, emotion };
         const fresh = messages.slice(-PRESCREEN_MAX_MESSAGES);
-        const review = normalizeReminderReview(data.reminderReview, [...context.slice(-15), ...fresh],
-            new Set(fresh.map(m => m.messageId!)), Date.now());
+        const newIds = new Set(fresh.map(m => m.messageId).filter((id): id is number => id !== undefined && Number.isSafeInteger(id) && id > 0));
+        const sources = { messages: [...context.slice(-CONTEXT_MAX_MESSAGES), ...fresh], newIds };
+        const review = normalizeReminderReview(data.reminderReview, sources.messages, sources.newIds, Date.now());
         if (!assistant) delete review.opinion;
         if (!proposals) {
             review.candidates = [];
             review.invalidated = [];
         }
-        return { useful: data.useful, emotion, reminderReview: review };
+        return { useful: data.useful, emotion, reminders: { review, sources } };
     } catch (error) {
         recordFailure(error);
         return null;
@@ -555,6 +563,9 @@ function getContextMessages(chatId: string, beforeDate: Date): BufferedMessage[]
             messageId: m.id,
             isForwarded: m.isForwarded,
             forwardSource: m.forwardSource,
+            hasUnknownSender: m.hasUnknownSender !== false || typeof m.isOwn !== 'boolean',
+            hasNestedQuote: m.hasNestedQuote,
+            sourceText: m.sourceText,
         }));
 }
 
@@ -915,7 +926,7 @@ async function analyzeBatch(
             }
             return;
         }
-        const { useful, emotion, reminderReview } = result;
+        const { useful, emotion, reminders } = result;
         // Успешный разбор виден в /reflection даже без записи в память.
         lastFailure = undefined;
         totalAnalyses++;
@@ -925,10 +936,14 @@ async function analyzeBatch(
             setSetting(STATS_LAST_ACTIVITY_KEY, String(lastActivityAt.getTime())),
         ]).catch(() => { /* ignore */ });
 
-        if (reminderReview) {
+        if (reminders) {
             if (!await stillAllowed()) return;
-            await telegramReminderProposals.applyReview(bot, chatId, buf.chatTitle,
-                Math.max(...sessionToAnalyze.map(m => m.messageId ?? 0)), reminderReview, allowed, attemptedSources)
+            const reviewedThroughId = Math.max(...sessionToAnalyze.map(m => m.messageId ?? 0));
+            const canDeliver = async () => await isBackgroundFeatureEnabled('reflection') && await allowed()
+                && !buf.messages.some(message => (message.messageId ?? 0) > reviewedThroughId)
+                && !MessageStore.getInstance().hasPendingOutgoingAfter(chatId, reviewedThroughId);
+            await telegramReminderProposals.applyReview(bot, chatId, buf.chatTitle, reviewedThroughId,
+                reminders.review, canDeliver, attemptedSources, reminders.sources)
                 .catch(() => { console.warn('[telegram-reminders] Proposal review unavailable'); return false; });
         }
         if (!await stillAllowed()) return;

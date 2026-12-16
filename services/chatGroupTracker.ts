@@ -132,8 +132,14 @@ export async function pollTrackedGroups(bot: Bot<BotContext>, now = Date.now()):
             const incoming: TrackedMessage[] = fresh.flatMap(m => {
                 const sender = m.sender;
                 if (!m.message?.trim() || m.fwdFrom || (sender && 'bot' in sender && sender.bot)) return [];
+                const senderName = sender && 'firstName' in sender
+                    ? [sender.firstName, sender.lastName].filter(Boolean).join(' ')
+                    : sender && 'title' in sender ? sender.title : undefined;
                 return [{
-                    senderName: (sender && 'firstName' in sender && sender.firstName || 'Участник').slice(0, 60),
+                    senderName: (senderName || 'Участник').slice(0, 60), senderId: m.senderId?.toString(),
+                    messageId: m.id,
+                    replyToMessageId: m.replyTo instanceof Api.MessageReplyHeader && !m.replyTo.replyToPeerId
+                        ? m.replyTo.replyToMsgId : undefined,
                     isOwn: Boolean(m.out), text: m.message.trim().slice(0, 700), date: new Date(m.date * 1000),
                 }];
             });

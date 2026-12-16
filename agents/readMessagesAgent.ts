@@ -33,6 +33,8 @@ import { ChatGroupRepository } from "../services/ChatGroupRepository";
 import { persistSessionNow } from "../services/SessionStorage";
 import { createIncomingTelegramQueue, type IncomingTelegramQueueJob } from "../services/IncomingTelegramQueue";
 import { getGramJsForwardSource } from "../utils/forwardedMessage";
+import { getLocalTelegramReplyId } from "../utils/telegramMessageReply";
+import { telegramAdviceSource } from "../utils/telegramAdviceSource";
 
 
 // Глобальное хранилище сообщений
@@ -97,6 +99,8 @@ interface TelegramMessageLike {
     };
     fromId?: unknown;
     fwdFrom?: unknown;
+    viaBotId?: unknown;
+    entities?: readonly { className?: string }[];
     peerId?: unknown;
     replyTo?: {
         replyToMsgId?: number;
@@ -159,28 +163,33 @@ function buildIncomingStoredMessage(
     senderUsername?: string,
     isBot: boolean = false
 ): StoredMessage {
+    const text = getTelegramMessageText(message);
     return {
         id: message.id,
         senderId,
         senderName,
         senderUsername,
-        text: getTelegramMessageText(message),
+        text,
         date: new Date(message.date * 1000),
         isRead: false,
         isBot,
+        isOwn: false,
+        ...telegramAdviceSource(message, senderId, senderId, text),
         isForwarded: Boolean(message.fwdFrom),
         forwardSource: message.fwdFrom ? getGramJsForwardSource(message.fwdFrom) : undefined,
+        replyToMessageId: getLocalTelegramReplyId(message.replyTo),
     };
 }
 
 function buildIncomingPlaceholderMessage(message: TelegramMessageLike, senderId: number): StoredMessage {
-    return buildIncomingStoredMessage(
+    const stored = buildIncomingStoredMessage(
         message,
         senderId,
         "Неизвестный пользователь",
         undefined,
         false
     );
+    return { ...stored, hasUnknownSender: true };
 }
 
 // Telegram service notifications (including login codes) can arrive as ordinary private messages.
@@ -427,6 +436,9 @@ async function processIncomingTelegramMessage(job: IncomingTelegramQueueJob<Tele
         await queueForReflection(String(chatId), senderName, storedMessage.text, storedMessage.date, false, storedMessage.id, {
             isForwarded: storedMessage.isForwarded,
             forwardSource: storedMessage.forwardSource,
+            hasUnknownSender: storedMessage.hasUnknownSender,
+            hasNestedQuote: storedMessage.hasNestedQuote,
+            sourceText: storedMessage.sourceText,
         });
     }
 
@@ -564,16 +576,17 @@ async function forwardReplyToOwner(
  * переносчика и исходного автора у пересланных сообщений.
  */
 async function handleOutgoingMessage(event: { message?: TelegramMessageLike; isPrivate?: boolean }): Promise<void> {
+    let finishOutgoing: (() => void) | undefined;
     try {
-        if (!await isBackgroundFeatureEnabled('telegramReading')) return;
         const message = event.message;
         if (!event.isPrivate || !message || !message.chatId) return;
-
+        const chatId = getTelegramMessageChatId(message);
+        if (!chatId || chatId <= 0 || chatId === TELEGRAM_NOTIFICATIONS_ID || chatId === config.allowedUserId) return;
+        finishOutgoing = messageStore.beginOutgoingMessage(String(chatId), message.id);
+        if (!await isBackgroundFeatureEnabled('telegramReading')) return;
         const text: string = message.message?.trim() || "";
         if (!text) return;
 
-        const chatId = getTelegramMessageChatId(message);
-        if (!chatId || chatId <= 0 || chatId === TELEGRAM_NOTIFICATIONS_ID || chatId === config.allowedUserId) return;
         const peer = await message.getChat?.();
         if (!isPersonalPeer(peer, chatId)) return;
         const contact = describeTelegramSender(peer);
@@ -585,6 +598,7 @@ async function handleOutgoingMessage(event: { message?: TelegramMessageLike; isP
         const ownerName = config.ownerName || 'Я';
         const isForwarded = Boolean(message.fwdFrom);
         const forwardSource = isForwarded ? getGramJsForwardSource(message.fwdFrom) : undefined;
+        const adviceSource = telegramAdviceSource(message, chatId, config.allowedUserId);
 
         const storedMessage: StoredMessage = {
             id: message.id,
@@ -595,20 +609,25 @@ async function handleOutgoingMessage(event: { message?: TelegramMessageLike; isP
             isRead: true,
             isBot: false,
             isOwn: true,
+            ...adviceSource,
             isForwarded,
             forwardSource,
+            replyToMessageId: getLocalTelegramReplyId(message.replyTo),
         };
 
         messageStore.addMessage(String(chatId), storedMessage);
 
         lastPersonalEvent = Date.now();
         await queueForReflection(String(chatId), contact.senderName, text, date, true, storedMessage.id, {
+            ...adviceSource,
             isForwarded,
             forwardSource,
         });
 
     } catch (e) {
         devLog('[outgoing] Ошибка обработки исходящего сообщения:', e);
+    } finally {
+        finishOutgoing?.();
     }
 }
 

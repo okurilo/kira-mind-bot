@@ -46,6 +46,8 @@ export interface SessionData {
     /** Durable, channel-scoped execution journal; never contains credentials or image bytes. */
     agentRuntime?: import('./orchestration/runtime/types').RuntimeSessionState;
     agentRuntimePending?: import('./orchestration/runtime/types').RuntimeSessionState[];
+    /** Short-lived pointer to source messages used for the last private overview. */
+    telegramOverviewFollowup?: import('./orchestration/runtime/telegramOverviewFollowup').TelegramOverviewFollowup;
     /** Last mobile interaction; invalidates buttons from earlier API turns. */
     apiActionVersion?: string;
     reminders: Reminder[];

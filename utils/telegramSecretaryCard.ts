@@ -1,6 +1,7 @@
+import type { TelegramSecretaryOpinion } from '../ai/telegramReminderReview';
 import { USER_TIMEZONE } from '../constants';
 import type { TelegramReminderProposal } from '../services/telegramReminderProposals';
-import { esc, heading, paragraph, type RichBlock } from './richMessage';
+import { blockquote, esc, heading, paragraph, type RichBlock } from './richMessage';
 
 export function formatProposalTime(iso: string): string {
     return new Date(iso).toLocaleString('ru-RU', {
@@ -13,14 +14,28 @@ function conversationTitle(chatTitle: string): string {
     return title ? `Переписка · ${esc(title)}` : 'Личная переписка';
 }
 
-export function secretaryBlocks(chatTitle: string, opinion: string): RichBlock[] {
-    return [heading(`💬 ${conversationTitle(chatTitle)}`, 3), paragraph(esc(opinion.trim()))];
+const nextSteps: Record<TelegramSecretaryOpinion['nextStep'], string> = {
+    clarify: 'Уточни детали, если вопрос ещё открыт.',
+    confirm: 'Сверь детали в переписке.',
+    plan: 'Если нужно, наметь следующий шаг.',
+    set_reminder: 'Если нужно напоминание, напиши, о чём и когда напомнить.',
+};
+
+function adviceBlocks(opinion: TelegramSecretaryOpinion): RichBlock[] {
+    return [
+        ...opinion.evidence.map(({ role, quote }) => blockquote(esc(quote), role === 'owner' ? 'Ты написал(а)' : 'Собеседник написал(а)')),
+        paragraph(nextSteps[opinion.nextStep]),
+    ];
 }
 
-export function proposalBlocks(p: TelegramReminderProposal, opinion?: string): RichBlock[] {
+export function secretaryBlocks(chatTitle: string, opinion: TelegramSecretaryOpinion): RichBlock[] {
+    return [heading(`💬 ${conversationTitle(chatTitle)}`, 3), ...adviceBlocks(opinion)];
+}
+
+export function proposalBlocks(p: TelegramReminderProposal, opinion?: TelegramSecretaryOpinion): RichBlock[] {
     const timing = p.timing === 'suggested' ? 'Предлагаю напомнить' : 'Напомнить';
     const blocks: RichBlock[] = [heading(`⏰ ${conversationTitle(p.chatTitle)}`, 3)];
-    if (opinion?.trim()) blocks.push(paragraph(esc(opinion.trim())));
+    if (opinion) blocks.push(...adviceBlocks(opinion));
     blocks.push(
         paragraph(`<b>${esc(p.text)}</b>`),
         paragraph(`${timing}: <b>${esc(formatProposalTime(p.remindAt))}</b> (${esc(USER_TIMEZONE)}).`),

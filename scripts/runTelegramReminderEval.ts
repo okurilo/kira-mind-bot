@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createChatCompletionForTask } from '../ai/chatCompletion';
-import { reflectionPrescreenMessages, normalizeReminderReview, type ReminderSourceMessage } from '../ai/telegramReminderReview';
+import { reflectionPrescreenMessages, normalizeReminderReview } from '../ai/telegramReminderReview';
 import { parseLLMJson } from '../utils';
 import { telegramReminderCases, telegramReminderEvalNow } from '../tests/fixtures/telegramReminderCases';
 
@@ -10,29 +10,40 @@ async function main() {
     assert.ok(cases.length, 'Unknown synthetic case');
     let passed = 0;
     for (const item of cases) {
-        const context: ReminderSourceMessage[] = 'context' in item && item.context ? item.context : [];
-        const now = 'now' in item && item.now ? item.now : telegramReminderEvalNow;
+        const context = item.context ?? [];
+        const now = item.now ?? telegramReminderEvalNow;
         const reply = await createChatCompletionForTask('lightweightText', { messages: reflectionPrescreenMessages({ now, timeZone: 'Europe/Moscow',
-            messages: item.messages, context, pending: 'pending' in item && item.pending ? item.pending : [] }, 'Контакт Альфа', 'Владелец'),
+            messages: item.messages, context, pending: item.pending ?? [] }, 'Контакт Альфа', 'Владелец'),
             temperature: 0, max_completion_tokens: 1200 });
-        const parsed = parseLLMJson<{ reminderReview?: unknown }>(reply.choices[0]?.message?.content || '');
-        const review = normalizeReminderReview(parsed?.reminderReview, [...context, ...item.messages], new Set(item.messages.map(m => m.messageId!)), now.getTime());
+        const parsed = parseLLMJson<{ reminderReview?: { opinion?: unknown } }>(reply.choices[0]?.message?.content || '');
+        const rawReview = parsed?.reminderReview;
+        const review = normalizeReminderReview(rawReview, [...context, ...item.messages], new Set(item.messages.map(m => m.messageId!)), now.getTime());
         try {
-            assert.ok(parsed?.reminderReview, 'Missing prescreen review');
+            assert.ok(rawReview && typeof rawReview === 'object', 'Missing prescreen review');
             assert.equal(review.candidates.length, item.expected);
-            if (item.opinion instanceof RegExp) assert.match(review.opinion?.text ?? '', item.opinion);
-            if (item.id === 'secretary-undated') assert.equal(review.opinion?.kind, 'commitment');
-            if (item.id === 'secretary-obstacle') assert.equal(review.opinion?.kind, 'obstacle');
-            if (item.opinion === false) assert.equal(review.opinion, undefined);
-            if ('text' in item && item.text) assert.match(review.candidates[0].text, item.text);
-            if ('day' in item && item.day) assert.equal(review.candidates[0].remindAt.slice(0, 10), item.day);
-            if ('invalidate' in item && item.invalidate) assert.ok(review.invalidated.some(r => r.anchorMessageId === 1));
+            if (item.opinion === false) assert.equal(rawReview.opinion, null, 'Prescreen must abstain');
+            if (item.opinion) {
+                const { opinion } = review;
+                assert.ok(opinion, 'Prescreen advice must have valid evidence and participation');
+                if (item.opinion.kind) assert.equal(opinion.kind, item.opinion.kind);
+                assert.ok(item.opinion.participationTypes.includes(opinion.participation.type), 'Incorrect participation type');
+                assert.equal(opinion.participation.messageId, item.opinion.participationId);
+                assert.equal(opinion.participation.role, item.opinion.participationRole);
+                if (item.opinion.nextStep) assert.equal(opinion.nextStep, item.opinion.nextStep);
+                for (const id of item.opinion.evidenceIds ?? []) {
+                    assert.ok(opinion.evidence.some(evidence => evidence.messageId === id), `Missing evidence from message ${id}`);
+                }
+            }
+            if (item.text) assert.match(review.candidates[0].text, item.text);
+            if (item.day) assert.equal(review.candidates[0].remindAt.slice(0, 10), item.day);
+            if (item.invalidate) assert.ok(review.invalidated.some(r => r.anchorMessageId === 1));
             // Lead time is a visible suggestion, not a fixed three-hour product rule.
             if (item.id === 'rescheduled') assert.ok(Date.parse(review.candidates[0].remindAt) > Date.parse('2037-04-09T07:30:00Z')
                 && Date.parse(review.candidates[0].remindAt) < Date.parse('2037-04-09T13:00:00Z'), 'Replace the former reminder with a proposal before the moved meeting');
             passed++; console.log(`PASS ${item.id}`);
-        } catch {
-            console.error(`FAIL ${item.id}: ${JSON.stringify({ review, raw: parsed })}`);
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            console.error(`FAIL ${item.id}: ${reason} ${JSON.stringify({ review, raw: parsed })}`);
         }
     }
     console.log(`Synthetic Telegram reminder semantic evaluation: ${passed}/${cases.length}`);
