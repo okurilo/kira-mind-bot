@@ -37,7 +37,7 @@ import type { RecurringTask } from '../types/recurringTaskTypes';
 const cat = 'Я нарисовала кота-астронавта в белом скафандре с золотой рыбкой в лапах на фоне синего космоса. Получилось ярко и мечтательно.';
 const selfie = 'Я сижу у окна в кафе в зелёном свитере и держу чашку. Вокруг тёплый вечерний свет.';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAF0lEQVR4nGP8y0AaYCFR/aiGUQ1DSAMAaAABO/WgKQIAAAAASUVORK5CYII=', 'base64');
-const references = { waist: { data: png, mime: 'image/png' }, full: { data: png, mime: 'image/png' }, damaged: false };
+const references = { side: null, back: null, waist: { data: png, mime: 'image/png' }, full: { data: png, mime: 'image/png' }, damaged: false };
 const { describeOutgoingImage } = outgoingDescription;
 const answer = (content: string): any => ({ choices: [{ message: { content } }] });
 const session = (): SessionData => ({ reminders: [], messageHistory: [], dialogueSummary: '', lastSummarizedIndex: -1, domains: {} });
@@ -189,7 +189,7 @@ test('classified personal photos reach delivery with the current scene, requeste
     t.mock.method(storage, 'persistAgentRuntime', async () => {});
     t.mock.method(agentMemory, 'fetchAgentMemoryContext', async () => ({ domain: 'personal', context: 'Память владельца для теста' }));
     t.mock.method(selfMemory, 'getRecentKiraSelfEvents', async () => { throw new Error('synthetic unavailable past events'); });
-    const referenceReads = enablePersonalPhotos(t);
+    const referenceReads = enablePersonalPhotos(t, { ...references, side: references.waist });
     let characterMoment: 'selfie' | 'photo' = 'selfie';
     const classify = t.mock.method(completion, 'createJsonChatCompletionForTask', async (task: string) => {
         assert.ok(task === 'fastDialogue' || task === 'intentClassification', task);
@@ -218,7 +218,7 @@ test('classified personal photos reach delivery with the current scene, requeste
         assert.match(String(params.messages[0].content), /"full" when the scene calls for head-to-toe framing/);
         assert.ok(prompt.includes(scene));
         assert.ok(!prompt.includes('Память владельца для теста'));
-        if (prompt.includes('с полки сбоку')) return answer(JSON.stringify({ prompt: 'Portrait from the side', includesCharacter: true, referenceFraming: 'full' }));
+        if (prompt.includes('с полки сбоку')) return answer(JSON.stringify({ prompt: 'Portrait from the side', includesCharacter: true, referenceFraming: 'side' }));
         if (prompt.includes('твоими глазами')) return answer(JSON.stringify({ prompt: 'View of the window from the chair', includesCharacter: false }));
         return answer(JSON.stringify(prompt.includes('в полный рост')
             ? { prompt: 'Head-to-toe portrait in red', includesCharacter: true }
@@ -260,10 +260,11 @@ test('classified personal photos reach delivery with the current scene, requeste
     assert.equal(angled.deliveries[0].text, 'Держи 🙂');
     assert.ok(angled.deliveries[1].photo instanceof InputFile);
     assert.match(prompts[4], /с полки сбоку/u);
+    assert.match(prompts[4], /waist, full, side/);
     assert.match(prompts[4], /учебный макет/u);
 
     const pointOfView = context();
-    referenceReads.mock.mockImplementationOnce(async () => ({ waist: null, full: null, damaged: false }));
+    referenceReads.mock.mockImplementationOnce(async () => ({ waist: null, full: null, side: null, back: null, damaged: false }));
     const window = await orchestrator.processMessage(pointOfView.ctx, 'Хочу увидеть окно твоими глазами. Пришли кадр с твоего места, без тебя в кадре.');
     await sendResultToUser(pointOfView.ctx, window);
     assert.equal(pointOfView.deliveries[0].text, 'Держи 🙂');
@@ -278,7 +279,7 @@ test('classified personal photos reach delivery with the current scene, requeste
     assert.doesNotMatch(visionInstructions.at(-1)!, /опиши себя от первого лица/u);
     assert.deepEqual(generate.mock.calls.map(call => call.arguments.slice(0, 3)).slice(0, 5), [
         ['Window-side selfie', true, 'waist'], ['Head-to-toe portrait in red', true, 'full'],
-        ['Window-side selfie', true, 'waist'], ['Window-side selfie', true, 'waist'], ['Portrait from the side', true, 'full'],
+        ['Window-side selfie', true, 'waist'], ['Window-side selfie', true, 'waist'], ['Portrait from the side', true, 'side'],
     ]);
     assert.deepEqual(generate.mock.calls[5].arguments.slice(0, 2), ['View of the window from the chair', false]);
     assert.equal(referenceReads.mock.callCount(), 6);
@@ -298,7 +299,7 @@ test('a portrait without usable references delivers the contextual reply and a s
             const owner = config.allowedUserId;
             config.allowedUserId = ctx.from!.id;
             t.after(() => { config.allowedUserId = owner; });
-            const refs = enablePersonalPhotos(t, { waist: null, full: null, damaged });
+            const refs = enablePersonalPhotos(t, { waist: null, full: null, side: null, back: null, damaged });
             const scene = 'Рисую узор цветными карандашами у стола.';
             const lifeRead = t.mock.method(life, 'getCurrentCharacterScene', async () => scene);
             const planner = t.mock.method(completion, 'createChatCompletionForTask', async (...[task, params]: Parameters<typeof completion.createChatCompletionForTask>) => {

@@ -63,10 +63,10 @@ export async function loadPhotoReferences(signal?: AbortSignal) {
             return null;
         }
     };
-    let [waist, full] = await Promise.all([load('waist'), load('full')]);
+    let [waist, full, side, back] = await Promise.all([load('waist'), load('full'), load('side'), load('back')]);
     const fallback = defaultReferenceForName(config.characterName);
-    if (!waist && !full && !damaged && !decoderUnavailable && fallback) waist = await load('waist', fallback);
-    return { waist, full, damaged, ...(decoderUnavailable ? { decoderUnavailable } : {}) };
+    if (!waist && !full && !side && !back && !damaged && !decoderUnavailable && fallback) waist = await load('waist', fallback);
+    return { waist, full, side, back, damaged, ...(decoderUnavailable ? { decoderUnavailable } : {}) };
 }
 type PhotoReferences = Awaited<ReturnType<typeof loadPhotoReferences>>;
 
@@ -80,8 +80,10 @@ export function referenceNotice(damaged: boolean, decoderUnavailable = false) {
 async function assertPhotoReferenceCurrent(photo: CharacterReference, slot: ReferenceSlot) {
     try {
         const fallback = photo.source === 'default' ? defaultReferenceForName(config.characterName) : null;
-        const full = fallback && await readReference(RUNTIME_DATA_DIR, null, 'full');
-        const current = full ? null : await readReference(RUNTIME_DATA_DIR, fallback, slot);
+        const custom = fallback && (await Promise.all(
+            (['full', 'side', 'back'] as const).map(view => readReference(RUNTIME_DATA_DIR, null, view))
+        )).some(Boolean);
+        const current = custom ? null : await readReference(RUNTIME_DATA_DIR, fallback, slot);
         if (current && current.sha256 === photo.sha256 && current.source === photo.source) return;
     } catch { /* a missing or unreadable replacement also invalidates the plan */ }
     throw new CharacterReferenceRequiredError('Образцы внешности изменились. Запроси фото ещё раз.');
@@ -93,18 +95,29 @@ export async function generateOpenAiImage(prompt: string, includesCharacter: boo
     const settings = plannedSettings ?? await getImageSettings();
     const photos = includesCharacter ? snapshot ?? await loadPhotoReferences(signal) : undefined;
     signal?.throwIfAborted();
-    const reference = framing === 'full' && photos?.full ? null : photos?.waist;
-    const fullBody = framing === 'waist' && reference ? null : photos?.full;
-    if (includesCharacter && !reference && !fullBody) {
+    let angleReference: { slot: 'side' | 'back'; photo: CharacterReference } | undefined;
+    if (photos) {
+        const angle = framing === 'side' || framing === 'back' ? framing : undefined;
+        if (angle && photos[angle]) angleReference = { slot: angle, photo: photos[angle] };
+        else if (!photos.waist && !photos.full) {
+            if (photos.side) angleReference = { slot: 'side', photo: photos.side };
+            else if (photos.back) angleReference = { slot: 'back', photo: photos.back };
+        }
+    }
+    const reference = angleReference || framing === 'full' && photos?.full ? null : photos?.waist;
+    const fullBody = angleReference || framing === 'waist' && reference ? null : photos?.full;
+    if (includesCharacter && !angleReference && !reference && !fullBody) {
         throw new CharacterReferenceRequiredError(referenceNotice(!!photos?.damaged, photos?.decoderUnavailable));
     }
-    return withAccountImageOperation(`image:${randomUUID()}`, () => generateImage(prompt, settings, reference, fullBody, signal, retryDay));
+    return withAccountImageOperation(`image:${randomUUID()}`, () => generateImage(prompt, settings, reference, fullBody, signal, retryDay, angleReference));
 }
 async function generateImage(prompt: string, settings: ImageSettings, reference?: CharacterReference | null,
-    fullBody?: CharacterReference | null, signal?: AbortSignal, retryDay?: string): Promise<string> {
+    fullBody?: CharacterReference | null, signal?: AbortSignal, retryDay?: string,
+    angleReference?: { slot: 'side' | 'back'; photo: CharacterReference }): Promise<string> {
     signal?.throwIfAborted();
     const assertCurrent = async () => {
         signal?.throwIfAborted();
+        if (angleReference) await assertPhotoReferenceCurrent(angleReference.photo, angleReference.slot);
         if (reference || fullBody) {
             await Promise.all([
                 reference && assertPhotoReferenceCurrent(reference, 'waist'),
@@ -115,8 +128,8 @@ async function generateImage(prompt: string, settings: ImageSettings, reference?
         if (retryDay && retryDay !== getZonedDateKey(new Date())) throw new Error('Photo retry expired');
     };
     const send = accountPolicyFetch<typeof fetch>('openai', (input, init) => fetch(input, init),
-        reference || fullBody || retryDay ? assertCurrent : undefined);
-    const image = await requestImage({ settings, prompt, reference, fullBody,
+        reference || fullBody || angleReference || retryDay ? assertCurrent : undefined);
+    const image = await requestImage({ settings, prompt, reference, fullBody, angleReference,
         fetchImpl: signal ? (input, init) => send(input, {
             ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
         }) : send,

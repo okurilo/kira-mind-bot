@@ -1,3 +1,4 @@
+import type { ReferenceSlot } from '../../ai/imageGeneration';
 import type {
   ConfigResponse,
   AiUsageQuery,
@@ -112,6 +113,8 @@ export interface ImageGenerationConfig {
   models: string[]; sizes: string[]; qualities: string[];
   connection: { configured: boolean; baseUrlSource: string; keySource: string };
   fullBody?: ImageGenerationConfig['reference'];
+  side?: ImageGenerationConfig['reference'];
+  back?: ImageGenerationConfig['reference'];
   reference: { present: boolean; unavailable?: boolean; sha256?: string; source?: 'default' | 'custom' };
 }
 async function imageApi(path: string, init?: RequestInit) {
@@ -124,9 +127,9 @@ export function fetchImageGeneration(): Promise<ImageGenerationConfig> { return 
 export function saveImageGeneration(settings: ImageGenerationConfig['settings']) {
   return imageApi('', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings }) });
 }
-export type ReferenceSlot = 'waist' | 'full';
+export type { ReferenceSlot };
 export function referenceUrl(slot: ReferenceSlot) {
-  return slot === 'full' ? '/reference?slot=full' : '/reference';
+  return slot === 'waist' ? '/reference' : `/reference?slot=${slot}`;
 }
 export function uploadCharacterReference(file: File, slot: ReferenceSlot) {
   return imageApi(referenceUrl(slot), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });

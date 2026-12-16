@@ -1,7 +1,7 @@
 'use strict';
 const path = require('node:path');
 const express = require('express');
-const { SETTING_KEY, MODELS, SIZES, QUALITIES, MAX_REFERENCE_BYTES, parseImageSettings,
+const { REFERENCE_SLOTS, SETTING_KEY, MODELS, SIZES, QUALITIES, MAX_REFERENCE_BYTES, parseImageSettings,
   defaultImageSettings, imageConnection, readReference, defaultReferenceForName, saveReference, deleteReference } = require('../ai/imageGeneration');
 
 async function readImageSettings(pool, vars) {
@@ -10,13 +10,12 @@ async function readImageSettings(pool, vars) {
 }
 function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureBotSettingsTable, readEnvFile, characterName, getEnvironment = () => process.env }) {
   const runtimeDir = () => getEnvironment().KIRA_RUNTIME_DATA_DIR || path.join(__dirname, '..', 'data');
-  // Keep the other slot manageable when a private file cannot be decoded.
-  // An unreadable full-body photo still suppresses the built-in face.
+  // Keep all slots manageable when a private photo cannot be decoded.
   const unreadable = { unavailable: true, source: 'custom' };
   const readSlot = (dir, slot) => readReference(dir, null, slot).catch(() => unreadable);
-  const waistPhoto = async (dir, full) => {
+  const waistPhoto = async (dir, otherPhotos) => {
     const waist = await readSlot(dir, 'waist');
-    if (waist || full) return waist;
+    if (waist || otherPhotos.some(Boolean)) return waist;
     return readReference(dir, defaultReferenceForName(characterName())).catch(() => ({ unavailable: true, source: 'default' }));
   };
   const metadata = photo => photo?.unavailable
@@ -24,7 +23,7 @@ function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureB
     : { present: Boolean(photo), sha256: photo?.sha256, source: photo?.source };
   function selectSlot(req, res, next) {
     const slot = req.query.slot === undefined ? 'waist' : req.query.slot;
-    if (slot !== 'waist' && slot !== 'full') return res.status(400).json({ error: 'Неизвестный вид фотографии' });
+    if (!REFERENCE_SLOTS.includes(slot)) return res.status(400).json({ error: 'Неизвестный вид фотографии' });
     res.locals.slot = slot;
     next();
   }
@@ -35,14 +34,14 @@ function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureB
       const vars = { ...getEnvironment(), ...readEnvFile() };
       const settings = await readImageSettings(pool, vars);
       const dir = runtimeDir();
-      const full = await readSlot(dir, 'full');
-      const waist = await waistPhoto(dir, full);
+      const [full, side, back] = await Promise.all(['full', 'side', 'back'].map(slot => readSlot(dir, slot)));
+      const waist = await waistPhoto(dir, [full, side, back]);
       let configured = false;
       try { imageConnection(vars); configured = true; } catch {}
       res.set('Cache-Control', 'no-store').json({ settings, models: MODELS, sizes: SIZES, qualities: QUALITIES,
         connection: { configured, baseUrlSource: vars.OPENAI_IMAGE_BASE_URL ? 'OPENAI_IMAGE_BASE_URL' : vars.OPENAI_BASE_URL ? 'OPENAI_BASE_URL' : 'OpenAI',
           keySource: vars.OPENAI_IMAGE_API_KEY ? 'OPENAI_IMAGE_API_KEY' : 'OPENAI_API_KEY' },
-        reference: metadata(waist), fullBody: metadata(full) });
+        reference: metadata(waist), fullBody: metadata(full), side: metadata(side), back: metadata(back) });
     } catch { res.status(500).json({ error: 'Не удалось прочитать настройки изображений' }); }
     finally { await pool.end(); }
   });
@@ -71,8 +70,10 @@ function registerImageGenerationRoutes(app, { requireAuth, createDbPool, ensureB
   app.get('/api/image-generation/reference', requireAuth, selectSlot, async (_req, res) => {
     try {
       const dir = runtimeDir();
-      const full = await readSlot(dir, 'full');
-      const reference = res.locals.slot === 'full' ? full : await waistPhoto(dir, full);
+      const slot = res.locals.slot;
+      const reference = slot === 'waist'
+        ? await waistPhoto(dir, await Promise.all(['full', 'side', 'back'].map(other => readSlot(dir, other))))
+        : await readSlot(dir, slot);
       if (reference?.unavailable) return res.status(500).json({ error: 'Не удалось прочитать референс' });
       if (!reference) return res.status(404).end();
       res.set({ 'Content-Type': reference.mime, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).send(reference.data);

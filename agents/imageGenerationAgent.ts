@@ -109,7 +109,7 @@ export async function imageGenerationAgent(
         }
 
         const references = isSelfPhotoRequest ? await wait(() => loadPhotoReferences(signal)) : undefined;
-        const views = [references?.waist && 'waist', references?.full && 'full'].filter(Boolean).join(', ');
+        const views = [references?.waist && 'waist', references?.full && 'full', references?.side && 'side', references?.back && 'back'].filter(Boolean).join(', ');
         const unavailable = !!references && !views;
         if (unavailable && moment === 'selfie') missingNotice = referenceNotice(references.damaged, references.decoderUnavailable);
         const scene = personal ? await wait(() => getCurrentCharacterScene(currentDate, !missingNotice)) : undefined;

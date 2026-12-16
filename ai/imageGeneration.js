@@ -7,6 +7,7 @@ const SETTING_KEY = 'IMAGE_GENERATION_SETTINGS';
 const MODELS = ['gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'];
 const SIZES = ['1024x1024', '1024x1536', '1536x1024'];
 const QUALITIES = ['low', 'medium', 'high'];
+const REFERENCE_SLOTS = ['waist', 'full', 'side', 'back'];
 const MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
 const MAX_REFERENCE_PIXELS = 40_000_000;
 const DEFAULT_REFERENCE_PATH = path.join(__dirname, '..', 'assets', 'characters', 'kira', 'reference.png');
@@ -88,11 +89,11 @@ function referenceMime(data) {
 }
 // Keep the original file as the waist-up slot for existing installations.
 async function referencePath(runtimeDir, slot, create = false) {
-  if (slot !== 'waist' && slot !== 'full') throw new Error('Неизвестный вид фотографии');
+  if (!REFERENCE_SLOTS.includes(slot)) throw new Error('Неизвестный вид фотографии');
   const directory = path.join(runtimeDir, 'image-generation');
   if (create) await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   if (!(await fs.lstat(directory)).isDirectory()) throw new Error('Недоступная папка образцов');
-  return path.join(directory, slot === 'full' ? 'character-full.image' : 'character-reference.image');
+  return path.join(directory, slot === 'waist' ? 'character-reference.image' : `character-${slot}.image`);
 }
 async function readReference(runtimeDir, defaultFile = null, slot = 'waist') {
   let data, source = 'custom';
@@ -130,12 +131,14 @@ function buildImageRequest(settings, prompt, reference) {
   return body;
 }
 // Errors deliberately exclude response bodies, prompts, credentials and reference bytes.
-async function requestImage({ settings, prompt, reference, fullBody, env = process.env, fetchImpl = globalThis.fetch }) {
+async function requestImage({ settings, prompt, reference, fullBody, angleReference, env = process.env, fetchImpl = globalThis.fetch }) {
   if (!settings.enabled) throw new Error('Генерация изображений выключена в настройках');
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 16000) throw new Error('Некорректный запрос изображения');
   const { apiKey, baseURL } = imageConnection(env);
-  const references = [reference, fullBody].filter(Boolean);
-  const scene = references.length === 2
+  const references = angleReference ? [angleReference.photo] : [reference, fullBody].filter(Boolean);
+  const scene = angleReference
+    ? `The attached reference shows the character from the ${angleReference.slot === 'side' ? 'side' : 'back'}. Use it for identity and preserve the camera angle requested in the scene. Render a single scene.\n${prompt}`
+    : references.length === 2
     ? 'Both photos show the same character. Use the first waist-up view for face details and the second full-length view for body proportions. Render a single scene.\n' + prompt
     : references.length ? `One ${reference ? 'waist-up' : 'full-length'} identity photo is attached. Render a single scene.\n${prompt}` : prompt;
   const body = buildImageRequest(settings, scene, references[0]);
@@ -162,6 +165,6 @@ async function requestImage({ settings, prompt, reference, fullBody, env = proce
   const data = Buffer.from(encoded, 'base64');
   return { data, mime: imageMime(data), usage: result.usage };
 }
-module.exports = { SETTING_KEY, MODELS, SIZES, QUALITIES, MAX_REFERENCE_BYTES, MAX_REFERENCE_PIXELS, DEFAULT_REFERENCE_PATH, defaultReferenceForName, IDENTITY_INSTRUCTION,
+module.exports = { REFERENCE_SLOTS, SETTING_KEY, MODELS, SIZES, QUALITIES, MAX_REFERENCE_BYTES, MAX_REFERENCE_PIXELS, DEFAULT_REFERENCE_PATH, defaultReferenceForName, IDENTITY_INSTRUCTION,
   parseImageSettings, defaultImageSettings, imageConnection, imageMime, readReference, saveReference,
   deleteReference, buildImageRequest, requestImage };
