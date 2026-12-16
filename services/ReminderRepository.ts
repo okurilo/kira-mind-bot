@@ -1,3 +1,4 @@
+import type { EntityManager } from 'typeorm';
 import { AppDataSource } from '../data-source';
 import { ReminderEntity } from '../entity/ReminderEntity';
 import type { Reminder } from '../reminder';
@@ -56,6 +57,10 @@ export const ReminderRepository = {
     },
     async save(reminder: Reminder): Promise<void> {
         await repo().save(toEntity(reminder));
+    },
+
+    async insert(manager: EntityManager, reminder: Reminder): Promise<void> {
+        await manager.getRepository(ReminderEntity).insert(toEntity(reminder));
     },
 
     async update(reminder: Reminder): Promise<void> {
