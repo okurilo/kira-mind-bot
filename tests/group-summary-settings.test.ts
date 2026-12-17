@@ -1,3 +1,5 @@
+import { preferenceSignals, preferenceBoost, deliveryKey } from '../services/groupPreferences';
+import { enqueueGroupEvent } from '../services/groupDelivery';
 import { randomUUID } from "node:crypto";
 import { DataSource } from "typeorm";
 import { BotSettingEntity } from "../entity/BotSettingEntity";
@@ -7,7 +9,7 @@ import assert from 'node:assert/strict';
 import { AppDataSource } from '../data-source';
 import * as telegram from '../services/telegram';
 import { cacheBackgroundFeaturePreferences } from '../services/backgroundFeatureService';
-import { getGroupSummarySettings, listSummaryGroups, setGroupSummaryMode, toggleSummaryGroup } from '../services/groupSummarySettings';
+import { recordGroupFeedback, getGroupSummarySettings, listSummaryGroups, setGroupSummaryMode, toggleSummaryGroup } from '../services/groupSummarySettings';
 import { defaultBackgroundFeatureEnabled } from '../ai/backgroundFeatures';
 
 test('mode changes are atomic, selected IDs survive off, duplicate clicks and owner changes', async t => {
@@ -52,6 +54,34 @@ test('mode changes are atomic, selected IDs survive off, duplicate clicks and ow
     assert.equal((await get()).mode, 'off');
     await updateUserSettings({background:{chatGroupTracking:true}});
     assert.deepEqual(await get(), { mode: 'selected', ids: [-42] });
+    await setGroupSummaryMode(123, 'smart');
+    assert.equal((await get()).mode, 'smart');
+    const feedback = (action: 'up' | 'down' | 'mute' | 'restore', token = 'first') =>
+        recordGroupFeedback(123, -42, action, token);
+    const beforeVote = (await getGroupSummarySettings(123)).selectionEpoch;
+    await feedback('up');
+    await feedback('up');
+    assert.deepEqual((await getGroupSummarySettings(123)).feedback, { '-42': 1 });
+    await feedback('down');
+    await feedback('down', 'second');
+    assert.equal((await getGroupSummarySettings(123)).selectionEpoch, beforeVote);
+    await feedback('mute');
+    assert.notEqual((await getGroupSummarySettings(123)).selectionEpoch, beforeVote);
+    await setGroupSummaryMode(123, 'off');
+    await setGroupSummaryMode(123, 'all');
+    assert.deepEqual((await getGroupSummarySettings(123)).feedback, { '-42': -2 });
+    assert.deepEqual((await getGroupSummarySettings(123)).excluded, [-42]);
+    assert.deepEqual((await getGroupSummarySettings(456)).excluded, []);
+    assert.deepEqual((await getGroupSummarySettings(456)).feedback, {});
+    await feedback('restore');
+    await feedback('mute');
+    assert.deepEqual((await getGroupSummarySettings(123)).excluded, []);
+    await feedback('mute', 'second');
+    await toggleSummaryGroup(123, -42, true);
+    assert.deepEqual((await getGroupSummarySettings(123)).excluded, []);
+    await setGroupSummaryMode(123, 'smart');
+    await updateUserSettings({background:{chatGroupTracking:true}});
+    assert.equal((await get()).mode, 'selected');
     await toggleSummaryGroup(123,-42,false);
     assert.deepEqual((await get()).ids, []);
 });
@@ -85,6 +115,26 @@ test('PostgreSQL grants all only on a paired write and serializes concurrent sel
         await setGroupSummaryMode(123, 'selected');
         await setGroupSummaryMode(123, 'all');
         assert.equal((await getGroupSummarySettings(123)).mode, 'all');
+        await setGroupSummaryMode(123, 'smart');
+        assert.equal((await getGroupSummarySettings(123)).mode, 'smart');
+        await Promise.all(['a','b','a'].map(token => recordGroupFeedback(123,-1,'up',token)));
+        assert.equal((await getGroupSummarySettings(123)).feedback?.[-1], 2);
+        const signals = preferenceSignals(123, 'Шахматный турнир', '10');
+        await enqueueGroupEvent(123, { id:-2, title:'Друзья', groupName:'Планы', text:'Шахматный турнир',
+            reason:'Планы', priority:'important', at:Date.now(), messageId:10, signals });
+        const queue = await db.getRepository(BotSettingEntity).findOneByOrFail({key:deliveryKey(123)});
+        const token = JSON.parse(queue.value).seen[0].token;
+        const boost = async () => preferenceBoost((await getGroupSummarySettings(123)).interests,
+            preferenceSignals(123, 'Шахматный сезон', '10'));
+        await recordGroupFeedback(123,-2,'up',token);
+        assert.equal(await boost(), 2);
+        await recordGroupFeedback(123,-2,'down',token);
+        assert.equal(await boost(), -2);
+        assert.equal(preferenceBoost((await getGroupSummarySettings(123)).interests, preferenceSignals(456, 'Шахматный турнир', '10')),0);
+        await recordGroupFeedback(123,-2,'mute',token);
+        await recordGroupFeedback(123,-2,'restore','restore');
+        const restored = await db.getRepository(BotSettingEntity).findOneByOrFail({key:deliveryKey(123)});
+        assert.deepEqual(JSON.parse(restored.value).pending, []);
         await Promise.all([-1,-2,-3].map(id => toggleSummaryGroup(123,id,true)));
         assert.deepEqual((await getGroupSummarySettings(123)).ids.sort(), [-1,-2,-3]);
         await updateUserSettings({background:{chatGroupTracking:false}});

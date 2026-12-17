@@ -3,22 +3,24 @@ import { BotContext } from '../types';
 import { ChatGroupRepository } from '../services/ChatGroupRepository';
 import { ChatGroupEntity } from '../entity/ChatGroupEntity';
 import { notifyChatGroupTrackerChange } from '../services/chatGroupTracker';
-import { SUMMARY_PAGE_SIZE, getGroupSummarySettings, setGroupSummaryMode, listSummaryGroups, toggleSummaryGroup } from '../services/groupSummarySettings';
+import { editReplyMarkupIfChanged } from '../utils/telegramMessageEdit';
+import { rankGroups } from '../services/groupRanking';
+import { GroupSummarySettings, recordGroupFeedback, SUMMARY_PAGE_SIZE, getGroupSummarySettings, setGroupSummaryMode, listSummaryGroups, toggleSummaryGroup } from '../services/groupSummarySettings';
 import { isBackgroundFeatureEnabled } from '../services/backgroundFeatureService';
 import { config } from '../config';
 import { getBotGenderedText } from '../persona';
 import { esc, heading, list, paragraph, footer, RichBlock, sendStructured, editStructuredCtx } from '../utils/richMessage';
 
 const ITEMS_PER_PAGE = 5;
-const TRACKING_SCOPE = 'В режиме «Выбранные» учитываются и отмеченные подборки. Для подборки нужно точное уникальное название чата. Сводки доступны для групп до 999 участников.';
-const MODE_LABELS = { off: 'Выкл', selected: 'Выбранные', all: 'Все подходящие' } as const;
+const TRACKING_SCOPE = 'В режимах «Умный выбор» и «Выбранные» учитываются и отмеченные подборки. Для подборки нужно точное уникальное название чата. Сводки доступны для групп до 999 участников.';
+const MODE_LABELS = { off: 'Выкл', selected: 'Выбранные', smart: 'Умный выбор', all: 'Все подходящие' } as const;
 
 function isOwnerChat(ctx: BotContext) {
     return ctx.chat?.type === 'private' && ctx.chat.id === config.allowedUserId && ctx.from?.id === ctx.chat.id;
 }
 
 async function summaryMenu(owner: number) {
-    const [{ mode, ids }, reading] = await Promise.all([
+    const [{ mode, ids, excluded = [] }, reading] = await Promise.all([
         getGroupSummarySettings(owner), isBackgroundFeatureEnabled('telegramReading'),
     ]);
     // Warm the same catalogue the picker uses while the owner reads the menu.
@@ -26,8 +28,10 @@ async function summaryMenu(owner: number) {
     const blocks: RichBlock[] = [
         heading('Сводки из групп', 3),
         paragraph(`Режим · <b>${MODE_LABELS[mode]}</b>`),
-        paragraph('Важные новости и планы из групп до 999 участников приходят сюда. Каналы, форумы и личные диалоги в эти сводки не входят.'),
-        paragraph('«Выбранные» включает отмеченные здесь группы и сохранённые подборки с включённым отслеживанием. «Все подходящие» охватывает и новые группы.'),
+        paragraph(`Срочное приходит отдельно. Важное собирается за два часа, остальные новости — к вечернему обзору после ${String(config.inboxGuardianHour).padStart(2, '0')}:00.`),
+        paragraph('Участвуют группы до 999 человек. Каналы, форумы и личные чаты исключены.'),
+        paragraph('«Выбранные» включает ручные отметки и подборки с включённым отслеживанием. «Умный выбор» добавляет до 20 групп по твоей активности и оценкам. Список обновляется автоматически.'),
+        paragraph('«Все подходящие» охватывает и новые группы. Исключения действуют во всех режимах.'),
     ];
     if (!reading) blocks.push(paragraph('⚠️ Для доставки подключи личный Telegram и включи «Фоновое чтение Telegram».'));
     else if (mode !== 'off' && !await isBackgroundFeatureEnabled('chatGroupTracking')) {
@@ -35,43 +39,79 @@ async function summaryMenu(owner: number) {
     }
     blocks.push(footer('Отдельные темы форумов — /topics'));
     const keyboard = new InlineKeyboard();
-    for (const key of ['off', 'selected', 'all'] as const) {
+    for (const key of ['off', 'selected', 'smart', 'all'] as const) {
         keyboard.text(`${mode === key ? '✓ ' : ''}${MODE_LABELS[key]}`, mode === key ? 'cg:noop' : `cg:mode:${key}`);
         if (key === 'selected') keyboard.row();
     }
-    keyboard.row().text(`Выбрать группы · ${ids.length}`, 'cg:pick:0').row()
+    keyboard.row().text('Посмотреть рекомендации', 'cg:recommend:0').row()
+        .text(`Выбрать группы · ${ids.filter(id => !excluded.includes(id)).length}`, 'cg:pick:0')
+        .text(`Исключения · ${excluded.length}`, 'cg:excluded:0').row()
         .text('Подборки чатов', 'cg:page:0');
     return { blocks, keyboard };
 }
 
 type Catalogue = Awaited<ReturnType<typeof listSummaryGroups>>;
-function picker({ groups, complete }: Catalogue, requested: number, settings: Awaited<ReturnType<typeof getGroupSummarySettings>>, unavailable: boolean) {
+function picker({ groups, complete }: Catalogue, requested: number, settings: GroupSummarySettings, unavailable: boolean, blocking: boolean) {
     const pages = Math.max(1, Math.ceil(groups.length / SUMMARY_PAGE_SIZE));
     const page = Math.min(requested, pages - 1);
     const start = page * SUMMARY_PAGE_SIZE;
     const visible = groups.slice(start, start + SUMMARY_PAGE_SIZE);
     const blocks: RichBlock[] = [
-        heading('Группы для сводок', 3),
-        paragraph(`Режим · <b>${MODE_LABELS[settings.mode]}</b>. Сначала группы с недавними сообщениями. Выбор сохраняется сразу и действует в режиме «Выбранные». Подборки с отслеживанием учитываются отдельно.`),
+        heading(blocking ? 'Исключить из сводок' : 'Группы для сводок', 3),
+        paragraph(blocking ? 'Нажми на группу, чтобы исключить её из всех сводок. Нажми ещё раз, чтобы вернуть.'
+            : `Режим · <b>${MODE_LABELS[settings.mode]}</b>. ✅ Обязательные группы для «Умного выбора» и «Выбранных». Снятие отметки оставляет возможность автоматического выбора. Нажатие на 🔕 возвращает группу и отмечает её.`),
     ];
     if (unavailable) blocks.push(paragraph('Эта группа больше недоступна. Список обновлён.'));
     if (!visible.length) blocks.push(paragraph('Подходящих групп пока нет.'));
     if (visible.some(group => group.unknownSize)) blocks.push(footer('◷ Размер уточняется перед чтением. Группы от 1 000 участников пропускаются.'));
     const keyboard = new InlineKeyboard();
     for (const group of visible) {
-        const selected = settings.ids.includes(group.id);
+        const muted = settings.excluded?.includes(group.id);
+        const selected = !muted && settings.ids.includes(group.id);
         const title = group.title.replace(/\s+/gu, ' ').trim();
         const suffix = groups.some(other => other.id !== group.id && other.title === group.title) ? ` · ${group.id}` : '';
-        keyboard.text(`${selected ? '✅' : '▫️'} ${group.unknownSize ? '◷ ' : ''}${title}${suffix}`,
-            `cg:choose:${page}:${group.id}:${selected ? 0 : 1}`).row();
+        keyboard.text(`${muted ? '🔕' : blocking ? '➖' : selected ? '✅' : '▫️'} ${group.unknownSize ? '◷ ' : ''}${title}${suffix}`,
+            blocking ? `cg:block:${page}:${group.id}:${muted ? 0 : 1}` : `cg:choose:${page}:${group.id}:${selected ? 0 : 1}`).row();
     }
-    if (pages > 1) {
-        if (page > 0) keyboard.text('◀️', `cg:pick:${page - 1}`);
-        keyboard.text(`${page + 1}/${complete ? pages : "…"}`, 'cg:noop');
-        if (page + 1 < pages) keyboard.text('▶️', `cg:pick:${page + 1}`);
-        keyboard.row();
-    }
+    navigation(keyboard, blocking ? 'block' : 'pick', page, pages, complete);
+    keyboard.text(blocking ? 'К ручному выбору' : '🔕 Исключить группы', `cg:${blocking ? 'pick' : 'block'}:${page}`).row();
     keyboard.text('Назад к режимам', 'cg:summary');
+    return { blocks, keyboard };
+}
+
+function navigation(keyboard: InlineKeyboard, view: string, page: number, pages: number, complete = true) {
+    if (pages <= 1) return;
+    if (page > 0) keyboard.text('◀️', `cg:${view}:${page - 1}`);
+    keyboard.text(`${page + 1}/${complete ? pages : "…"}`, 'cg:noop');
+    if (page + 1 < pages) keyboard.text('▶️', `cg:${view}:${page + 1}`);
+    keyboard.row();
+}
+
+async function recommendations(catalogue: Catalogue, requested: number, settings: GroupSummarySettings) {
+    const dialogs = catalogue.groups.map(group => group.dialog);
+    const ranked = await rankGroups(config.allowedUserId, dialogs, settings, Date.now());
+    const pages = Math.ceil(ranked.length / ITEMS_PER_PAGE);
+    const page = Math.max(0, Math.min(requested, pages - 1));
+    const blocks: RichBlock[] = [
+        heading('Рекомендации для сводок', 3),
+        paragraph(settings.mode === 'smart' ? 'Умный выбор включён.' : 'Это предварительный просмотр. Режим не изменён.'),
+    ];
+    const keyboard = new InlineKeyboard();
+    if (!catalogue.complete) blocks.push(paragraph('Часть групп ещё загружается. Обнови рекомендации через несколько секунд.'));
+    if (!ranked.length) blocks.push(paragraph('Пока мало сигналов для подбора. Можно отметить группы вручную.'));
+    for (const [i, group] of ranked.slice(page * ITEMS_PER_PAGE, (page + 1) * ITEMS_PER_PAGE).entries()) {
+        const n = page * ITEMS_PER_PAGE + i + 1;
+        const pinned = settings.ids.includes(group.id);
+        const duplicate = catalogue.groups.some(other => other.id !== group.id && other.title === group.title);
+        const title = group.title.replace(/\s+/gu, ' ').trim().slice(0, 100) + (duplicate ? ` · ${group.id}` : '');
+        blocks.push(paragraph(`<b>${n}. ${esc(title)}</b> · ${esc(group.category)}\n${esc(group.reason.slice(0, 160))}`));
+        keyboard.text(`${n} · ${pinned ? 'Снять отметку' : 'Закрепить'}`, `cg:recommend:${page}:${group.id}:${pinned ? 0 : 1}`)
+            .text('🔕 Исключить', `cg:recommend:${page}:${group.id}:mute`).row();
+    }
+    navigation(keyboard, 'recommend', page, pages);
+    if (!catalogue.complete) keyboard.text('Обновить рекомендации', 'cg:recommend:0').row();
+    if (settings.mode !== 'smart') keyboard.text('Включить умный выбор', 'cg:mode:smart').row();
+    keyboard.text('Выбрать группы вручную', 'cg:pick:0').row().text('Назад к режимам', 'cg:summary');
     return { blocks, keyboard };
 }
 
@@ -125,7 +165,7 @@ function buildGroupDetailMenu(group: ChatGroupEntity): { blocks: RichBlock[]; ke
         blocks.push(paragraph('В группе пока нет чатов.'));
     }
     blocks.push(footer(group.isTracking
-        ? '📡 Подборка входит в режим «Выбранные». Изменить режим можно в /chatgroups.'
+        ? '📡 Подборка входит в режимы «Выбранные» и «Умный выбор». Изменить режим можно в /chatgroups.'
         : TRACKING_SCOPE));
     blocks.push(paragraph('Что сделать?'));
 
@@ -155,12 +195,12 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
         return next();
     });
 
-    bot.callbackQuery(/^cg:(?:summary|mode:(off|selected|all))$/, async ctx => {
+    bot.callbackQuery(/^cg:(?:summary|mode:(off|selected|smart|all))$/, async ctx => {
         // Telegram may expire the acknowledgement while earlier updates are processing.
         void ctx.answerCallbackQuery().catch(() => undefined);
         const owner = config.allowedUserId;
         const mode = ctx.match[1];
-        if (mode === 'off' || mode === 'selected' || mode === 'all') {
+        if (mode === 'off' || mode === 'selected' || mode === 'smart' || mode === 'all') {
             await setGroupSummaryMode(owner, mode);
             notifyChatGroupTrackerChange();
         }
@@ -168,14 +208,71 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
         await editStructuredCtx(ctx, blocks, { replyMarkup: keyboard });
     });
 
-    bot.callbackQuery(/^cg:(?:pick:(\d{1,6})|choose:(\d{1,6}):(-?\d{1,16}):([01]))$/, async ctx => {
-        // Telegram may expire the acknowledgement while earlier updates are processing.
+    bot.callbackQuery(/^cg:fb:(up|down|mute):(-\d{1,16}):([0-9a-f]{16})$/, async ctx => {
+        const [, action, rawId, token] = ctx.match;
+        const id = Number(rawId);
+        const message = ctx.callbackQuery.message;
+        const rows = message?.reply_markup?.inline_keyboard;
+        // A callback payload alone is not proof this group was in the delivered summary.
+        const row = rows?.findIndex(buttons => buttons.some(b => 'callback_data' in b && b.callback_data === ctx.callbackQuery.data));
+        if (!message || message.from?.id !== ctx.me.id || !rows || row === undefined || row < 0 ||
+            !Number.isSafeInteger(id) || id >= 0 || !(action === 'up' || action === 'down' || action === 'mute')) {
+            await ctx.answerCallbackQuery('Оценка недоступна.').catch(() => undefined);
+            return;
+        }
+        await recordGroupFeedback(config.allowedUserId, id, action, token);
+        if (action === 'mute') notifyChatGroupTrackerChange(id);
+        const label = action === 'mute' ? '🔕 Группа исключена' : action === 'up' ? '👍 Полезно' : '👎 Неинтересно';
+        void ctx.answerCallbackQuery(label).catch(() => undefined);
+        await editReplyMarkupIfChanged(ctx.api, message, {
+            inline_keyboard: rows.map((buttons, i) => {
+                if (i !== row) return buttons;
+                if (action === 'mute') return [{ text: rows.length > 1 ? `${i + 1}. ${label}` : label, callback_data: 'cg:noop' }];
+                return buttons.map(button => {
+                    if (!('callback_data' in button)) return button;
+                    const mark = button.callback_data === ctx.callbackQuery.data ? '✓ ' : '';
+                    return { ...button, text: mark + button.text.replace(/^✓ /, '') };
+                });
+            }),
+        });
+    });
+
+    bot.callbackQuery(/^cg:excluded:(\d{1,6})(?::(-\d{1,16}))?$/, async ctx => {
         void ctx.answerCallbackQuery().catch(() => undefined);
         const owner = config.allowedUserId;
-        const page = Number(ctx.match[1] ?? ctx.match[2]);
+        let { excluded = [] } = await getGroupSummarySettings(owner);
+        const id = Number(ctx.match[2]);
+        if (excluded.includes(id)) {
+            await recordGroupFeedback(owner, id, 'restore', ctx.callbackQuery.id);
+            notifyChatGroupTrackerChange(id);
+            ({ excluded = [] } = await getGroupSummarySettings(owner));
+        }
+        // Restoring an exclusion must also work if Telegram is temporarily disconnected.
+        const catalogue = excluded.length ? await listSummaryGroups().catch(() => undefined) : undefined;
+        const pages = Math.ceil(excluded.length / SUMMARY_PAGE_SIZE);
+        const page = Math.max(0, Math.min(Number(ctx.match[1]), pages - 1));
+        const keyboard = new InlineKeyboard();
+        for (const groupId of excluded.slice(page * SUMMARY_PAGE_SIZE, (page + 1) * SUMMARY_PAGE_SIZE)) {
+            const group = catalogue?.groups.find(g => g.id === groupId);
+            keyboard.text(`Вернуть · ${group ? group.title + ' · ' : ''}${groupId}`, `cg:excluded:${page}:${groupId}`).row();
+        }
+        navigation(keyboard, 'excluded', page, pages);
+        keyboard.text('🔕 Исключить группы', 'cg:block:0').row().text('Назад к режимам', 'cg:summary');
+        await editStructuredCtx(ctx, [heading('Исключения', 3),
+            paragraph(excluded.length ? 'Возврат снимает запрет и сохраняет прежние ручные отметки.' : 'Исключённых групп нет.')],
+            { replyMarkup: keyboard });
+    });
+
+    bot.callbackQuery(/^cg:(pick|choose|block|recommend):(\d{1,6})(?::(-\d{1,16}):(0|1|mute))?$/, async ctx => {
+        void ctx.answerCallbackQuery().catch(() => undefined);
+        const owner = config.allowedUserId;
+        const [, view, rawPage, rawId, action] = ctx.match;
+        const page = Number(rawPage);
+        const id = Number(rawId);
+        if ((view === 'pick' && rawId) || (view === 'choose' && !rawId) || (action === 'mute' && view !== 'recommend')) return;
         let catalogue: Catalogue;
         try {
-            catalogue = await listSummaryGroups(page);
+            catalogue = await listSummaryGroups(view === 'recommend' ? 0 : page);
         } catch {
             await editStructuredCtx(ctx, [paragraph('Список групп пока недоступен. Повтори действие через несколько секунд.')], {
                 replyMarkup: new InlineKeyboard().text('Повторить', ctx.match[0]).row().text('Назад к режимам', 'cg:summary'),
@@ -183,14 +280,21 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
             return;
         }
         let settings = await getGroupSummarySettings(owner);
-        const id = Number(ctx.match[3]);
-        const unavailable = !!ctx.match[3] && (!Number.isSafeInteger(id) || !catalogue.groups.some(group => group.id === id));
-        if (ctx.match[3] && !unavailable && settings.ids.includes(id) !== (ctx.match[4] === '1')) {
-            await toggleSummaryGroup(owner, id, ctx.match[4] === '1');
-            notifyChatGroupTrackerChange(id);
-            settings = await getGroupSummarySettings(owner);
+        const unavailable = !!rawId && (!Number.isSafeInteger(id) || !catalogue.groups.some(group => group.id === id));
+        if (rawId && !unavailable) {
+            const muted = !!settings.excluded?.includes(id);
+            const blocking = view === 'block' || action === 'mute';
+            const enabled = blocking ? muted : settings.ids.includes(id) && !muted;
+            const requested = action !== '0';
+            if (enabled !== requested) {
+                if (blocking) await recordGroupFeedback(owner, id, requested ? 'mute' : 'restore', ctx.callbackQuery.id);
+                else await toggleSummaryGroup(owner, id, requested);
+                notifyChatGroupTrackerChange(id);
+                settings = await getGroupSummarySettings(owner);
+            }
         }
-        const { blocks, keyboard } = picker(catalogue, page, settings, unavailable);
+        const { blocks, keyboard } = view === 'recommend' ? await recommendations(catalogue, page, settings)
+            : picker(catalogue, page, settings, unavailable, view === 'block');
         await editStructuredCtx(ctx, blocks, { replyMarkup: keyboard });
     });
 
@@ -331,10 +435,10 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
         const statusBlocks: RichBlock[] = isNowTracking
             ? [
                 paragraph(TRACKING_SCOPE),
-                paragraph(`✅ Подборка «${esc(group.name)}» добавлена в режим «Выбранные».`),
+                paragraph(`✅ Подборка «${esc(group.name)}» добавлена в режимы «Выбранные» и «Умный выбор».`),
                 paragraph('Проверь режим сводок в /chatgroups.'),
             ]
-            : [paragraph(`🔕 Подборка «${esc(group.name)}» исключена из режима «Выбранные». Отдельно выбранные группы сохраняются.`)];
+            : [paragraph(`🔕 Подборка «${esc(group.name)}» исключена из режимов «Выбранные» и «Умный выбор». Отдельно выбранные группы сохраняются.`)];
 
         await sendStructured(ctx.api as any, chatId, statusBlocks);
 

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, beforeEach } from 'node:test';
+import { AppDataSource } from '../data-source';
+
+import bigInt from 'big-integer';
 import { Api } from 'telegram';
 import { Bot } from 'grammy';
 import { config } from '../config';
@@ -15,6 +18,17 @@ import { ChatGroupRepository } from '../services/ChatGroupRepository';
 import { notifyChatGroupTrackerChange, pollTrackedGroups } from '../services/chatGroupTracker';
 import { registerChatGroupCommands } from '../handlers/chatGroupCommands';
 import type { BotContext } from '../types';
+
+beforeEach(t => {
+    if (!('mock' in t)) throw Error('Test context required');
+    const data = new Map<string,string>();
+    const repo = {
+        findOneBy: async ({key}: {key:string}) => data.has(key) ? {value:data.get(key)} : null,
+        upsert: async ({key,value}: {key:string,value:string}) => data.set(key, value),
+    };
+    t.mock.method(AppDataSource, 'getRepository', () => repo as any);
+    t.mock.method(AppDataSource, 'transaction', async (f: Function) => f({ query: async () => {}, getRepository: () => repo }));
+});
 
 test('tracked-group summaries use only owner-selected small groups, with bounded input and a fresh consent check', async t => {
     const owner = 511900;
@@ -61,7 +75,7 @@ test('tracked-group summaries use only owner-selected small groups, with bounded
         assert.match(params.messages[0].content, /отказ и отмену.*поздние поправки/);
         calls.push({ input: JSON.parse(params.messages[1].content), operation: currentAccountAiOperation() });
         if (revoke) group.isTracking = false;
-        return { choices: [{ message: { content: JSON.stringify({ isImportant: true,
+        return { choices: [{ message: { content: JSON.stringify({ priority: 'urgent', isImportant: true,
             notificationText: 'Встреча в семь у вокзала.', reason: 'Проверь время выезда.' }) } }] } as any;
     });
     const sent = t.mock.method(rich, 'sendStructured', async () => {});
@@ -75,7 +89,10 @@ test('tracked-group summaries use only owner-selected small groups, with bounded
     await run(10);
     assert.deepEqual(histories, [-1]);
     assert.equal(calls[0].operation.background, true);
-    assert.equal(calls[0].input.newMessages.length, 18);
+    // Of 18 eligible messages, repeated copies from one author collapse to one.
+    // The initial message, its owner's reply and the later sender remain distinct.
+    assert.equal(calls[0].input.newMessages.length, 3);
+    assert.deepEqual(calls[0].input.newMessages.map((m: tracked.TrackedMessage) => m.messageId), [103, 105, 107]);
     assert.equal(calls[0].input.newMessages[1].isOwn, true);
     assert.equal(calls[0].input.newMessages[0].senderName, 'Альфа Вторая');
     assert.equal(calls[0].input.newMessages[1].senderName, 'Альфа Первая');
@@ -147,7 +164,7 @@ test('all small groups rotate past failures, off cancels in-flight summaries and
     }) as any);
     const analysis = t.mock.method(tracked, 'analyzeTrackedMessages', async () => {
         selection.mode = 'off';
-        return { isImportant: true, reason: 'Планы', notificationText: 'Встреча в парке' };
+        return { priority: 'urgent', isImportant: true, reason: 'Планы', notificationText: 'Встреча в парке' };
     });
     const sent = t.mock.method(rich, 'sendStructured', async () => {});
     const run = (minutes: number) => pollTrackedGroups({} as any, 1800000000000 + minutes * 60000);
@@ -194,7 +211,7 @@ test('selected mode combines stable peer IDs with tracked lists and rechecks IDs
     }) as any);
     t.mock.method(tracked, 'analyzeTrackedMessages', async (title: string) => {
         if (title === 'Друзья') ids.splice(ids.indexOf(-22), 1);
-        return { isImportant: title !== 'Встречи', reason: 'Планы', notificationText: 'Выезд перенесли' };
+        return { priority: 'urgent', isImportant: title !== 'Встречи', reason: 'Планы', notificationText: 'Выезд перенесли' };
     });
     const sent = t.mock.method(rich, 'sendStructured', async () => {});
     await pollTrackedGroups({} as any, 1800000000000);
@@ -225,7 +242,7 @@ test('quick off/on invalidates in-flight delivery and does not replay intervenin
             notifyChatGroupTrackerChange();
             notifyChatGroupTrackerChange();
         }
-        return { isImportant: true, reason: 'Планы', notificationText: 'Выезд перенесли' };
+        return { priority: 'urgent', isImportant: true, reason: 'Планы', notificationText: 'Выезд перенесли' };
     });
     const sent = t.mock.method(rich, 'sendStructured', async () => {});
     const run = (minutes: number) => pollTrackedGroups({} as any, 1800000000000 + minutes * 60000);
@@ -240,4 +257,117 @@ test('quick off/on invalidates in-flight delivery and does not replay intervenin
     await run(60);
     assert.deepEqual(seen, [5, 10]);
     assert.equal(sent.mock.callCount(), 1);
+});
+
+test('smart mode selects pinned and mandatory groups, ignores read, muted and noisy messages and keeps corrections', async t => {
+    const owner = 511909, previous = config.allowedUserId;
+    config.allowedUserId = owner;
+    t.after(() => { config.allowedUserId = previous; });
+    const now = 1800000000000;
+    const selection = { mode: 'smart', ids: [-32, -33], excluded: [-33], feedback: { '-31': 1 } };
+    t.mock.method(settings, 'getGroupSummarySettings', async () => selection);
+    t.mock.method(features, 'isBackgroundFeatureEnabled', async () => true);
+    t.mock.method(ChatGroupRepository, 'findAll', async () => []);
+    const dialogs = [-31,-32,-33,-34].map(id => ({
+        id, title: 'Группа ' + id, pinned: id === -31, isGroup: true, entity: { participantsCount: 6 },
+        message: { id: 1, date: now / 1000 }, dialog: { readInboxMaxId: 0 }, unreadCount: 0,
+    }));
+    const history: number[] = [];
+    const client = {
+        getDialogs: async () => dialogs,
+        getMessages: async (id: number, {limit}: {limit:number}) => {
+            history.push(id);
+            if (id === -32) return [{ id: 2, message: 'Спасибо!', date: now / 1000 }];
+            return Array.from({length:limit}, (_,i) => ({
+                id:i+3, date:now / 1000, message:i === 0 ? 'Срочно, выезд отменён!' : i === 99 ? 'Поправка, всё по плану' : 'обсуждение',
+            }));
+        },
+    };
+    t.mock.method(telegram, 'initTelegramClient', async () => client as any);
+    const analysis = t.mock.method(tracked, 'analyzeTrackedMessages', async () =>
+        ({priority:'important',isImportant:true,notificationText:'Выезд состоится',reason:'Планы'}));
+    const sent = t.mock.method(rich, 'sendStructured', async () => {});
+    const run = (minutes:number) => pollTrackedGroups({} as any, now + minutes * 60_000);
+    await run(0);
+    for (const d of dialogs) d.message.id = 2;
+    dialogs[0].dialog.readInboxMaxId = 2;
+    await run(15);
+    assert.deepEqual(history, [-32]);
+    assert.equal(analysis.mock.callCount(), 0);
+    dialogs[0].unreadCount = 130;
+    dialogs[0].message.id = 102;
+    await run(45);
+    assert.deepEqual(history, [-32, -31]);
+    assert.equal(analysis.mock.callCount(), 1);
+    const args = analysis.mock.calls[0].arguments as unknown as Parameters<typeof tracked.analyzeTrackedMessages>;
+    assert.equal(args[3], 1);
+    assert.equal(args[2].length, 20);
+    assert.equal(args[2][0].messageId, 3);
+    assert.equal(args[2].at(-1)?.messageId, 102);
+    assert.equal(sent.mock.callCount(), 0);
+    dialogs[0].dialog.readInboxMaxId = 102;
+    await run(180);
+    assert.equal(sent.mock.callCount(), 0);
+    assert.equal(analysis.mock.callCount(), 1);
+});
+
+test('budget is owner-scoped, deduplicated and reserves four slots for urgent requests', async () => {
+    const {reserveGroupReview, saveGroupCursors, restoreGroupCursors} = await import('../services/groupReviewState');
+    const now = 1800000000000;
+    for (let i=1;i<=12;i++) assert.equal(await reserveGroupReview(1,-1,i,now,false),true);
+    assert.equal(await reserveGroupReview(1,-1,13,now,false),false);
+    assert.equal(await reserveGroupReview(1,-1,12,now,true),false);
+    for (let i=13;i<=16;i++) assert.equal(await reserveGroupReview(1,-1,i,now,true),true);
+    assert.equal(await reserveGroupReview(1,-1,17,now,true),false);
+    assert.equal(await reserveGroupReview(2,-1,17,now,false),true);
+    assert.equal(await reserveGroupReview(1,-1,17,now+86400000,false),true);
+    await saveGroupCursors(1,{at:now,epoch:1,selectionEpoch:2,entries:[[-1,{seen:12,reviewedAt:now}]]});
+    assert.equal((await restoreGroupCursors(1,now+1,1,2))[0][1].seen,12);
+    assert.deepEqual(await restoreGroupCursors(1,now+1,1,3),[]);
+    assert.deepEqual(await restoreGroupCursors(1,now+1,2,2),[]);
+    assert.deepEqual(await restoreGroupCursors(1,now+86400000,1,2),[]);
+});
+
+test('live review requests only the approved peer and rechecks Telegram membership without listing dialogs', async t => {
+    const owner = 511911, previous = config.allowedUserId;
+    config.allowedUserId = owner;
+    t.after(() => { config.allowedUserId = previous; });
+    const now = 1800000000000;
+    const chatId = bigInt(42);
+    const peer = new Api.PeerChat({chatId});
+    const message = new Api.Message({id: 6, peerId:peer, date:now / 1000, message:'Срочно, выезд перенесли!'});
+    let active = true;
+    const client = {
+        getDialogs: t.mock.fn(async () => [{id:-42, title:'Поездка', isGroup:true, entity:{participantsCount:4}, message:{id:5}}]),
+        getInputEntity: t.mock.fn(async (id:number) => {
+            assert.equal(id,-42);
+            return new Api.InputPeerChat({chatId});
+        }),
+        invoke: async (req: unknown) => {
+            assert.ok(req instanceof Api.messages.GetPeerDialogs);
+            return {
+                chats:[new Api.Chat({id:chatId,title:'Поездка',participantsCount:4,left:!active} as any)],
+                dialogs:[new Api.Dialog({peer,topMessage:6} as any)],messages:[message],
+            };
+        },
+        getMessages:t.mock.fn(async () => [message]),
+    };
+    t.mock.method(settings,'getGroupSummarySettings',async () => ({mode:'selected',ids:[-42]}));
+    t.mock.method(features,'isBackgroundFeatureEnabled',async () => true);
+    t.mock.method(ChatGroupRepository,'findAll',async () => []);
+    t.mock.method(telegram,'initTelegramClient',async () => client as any);
+    t.mock.method(tracked,'analyzeTrackedMessages',async () =>
+        ({priority:'urgent',isImportant:true,notificationText:'Выезд перенесли',reason:'Уточни время'}));
+    const sent = t.mock.method(rich,'sendStructured',async () => {});
+    await pollTrackedGroups({} as any,now);
+    active = false;
+    await pollTrackedGroups({} as any,now+60000,[-42,-999]);
+    assert.equal(client.getMessages.mock.callCount(),0);
+    active = true;
+    await pollTrackedGroups({} as any,now+120000,[-42,-999]);
+    assert.equal(client.getDialogs.mock.callCount(),1);
+    assert.equal(client.getInputEntity.mock.callCount(),2);
+    assert.equal(client.getMessages.mock.callCount(),1);
+    assert.equal(sent.mock.callCount(),1);
+    assert.match(JSON.stringify(sent.mock.calls[0].arguments),/Срочно из групп/);
 });
