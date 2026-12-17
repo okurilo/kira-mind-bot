@@ -59,11 +59,11 @@ test('mode changes are atomic, selected IDs survive off, duplicate clicks and ow
 test('picker uses dialogue metadata, filters unsuitable chats and distinguishes duplicate titles', async t => {
     const group = (id: number, participantsCount?: number) => ({ id, title:'Друзья', isGroup:true, entity:{participantsCount} });
     t.mock.method(telegram, 'initTelegramClient', async () => ({
-        getDialogs: async () => [group(-1,999),group(-2,1000),group(-3),group(-4,3),
+        iterDialogs: () => [group(-1,999),group(-2,1000),group(-3),group(-4,3),
             {...group(-5),isChannel:true,inputEntity:{}}, {...group(-6),entity:{forum:true,participantsCount:2}},
             {...group(-7,1),isGroup:false,isChannel:true}, {...group(8,1),isUser:true}],
     } as any));
-    const groups = await listSummaryGroups();
+    const { groups } = await listSummaryGroups();
     assert.deepEqual(groups.map(g => g.id), [-5,-4,-1]);
     assert.equal(groups[0].unknownSize,true);
     assert.equal(defaultBackgroundFeatureEnabled('telegramCatchup'),false);
@@ -100,7 +100,7 @@ test('PostgreSQL grants all only on a paired write and serializes concurrent sel
 test('picker orders by message time and shares only successful scans for the current client', async t => {
     let scans = 0;
     const group = (id: number, title: string) => ({ id, title, isGroup: true, entity: { participantsCount: 3 } });
-    const first = { getDialogs: async () => {
+    const first = { iterDialogs: () => {
         if (++scans === 1) throw Error('offline');
         return [
             { ...group(-1, 'A'), pinned: true, date: 1 },
@@ -111,22 +111,22 @@ test('picker orders by message time and shares only successful scans for the cur
     let active: unknown = first;
     const init = t.mock.method(telegram, 'initTelegramClient', async () => active as any);
     t.mock.method(telegram, 'isCurrentTelegramClient', (client: unknown) => active === client);
-    await assert.rejects(listSummaryGroups(), /offline/);
+    await assert.rejects(listSummaryGroups(), /unavailable/);
     const results = await Promise.all([listSummaryGroups(), listSummaryGroups()]);
     const calls = init.mock.callCount();
-    for (const groups of [...results, await listSummaryGroups()]) {
+    for (const { groups } of [...results, await listSummaryGroups()]) {
         assert.deepEqual(groups.map(g => g.id), [-2, -3, -1]);
     }
     assert.equal(init.mock.callCount(), calls);
     assert.equal(scans, 2);
-    active = { getDialogs: async () => [] };
-    assert.deepEqual(await listSummaryGroups(), []);
+    active = { iterDialogs: () => [] };
+    assert.deepEqual((await listSummaryGroups()).groups, []);
 });
 
 test('picker bounds cold initialization but keeps the result for retry', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let connect!: (client: unknown) => void;
-    const client = { getDialogs: async () => [] };
+    const client = { iterDialogs: () => [] };
     const init = t.mock.method(telegram, 'initTelegramClient', () => new Promise(resolve => { connect = resolve; }));
     t.mock.method(telegram, 'isCurrentTelegramClient', (candidate: unknown) => candidate === client);
     const pending = assert.rejects(listSummaryGroups(), /timeout/);
@@ -134,6 +134,38 @@ test('picker bounds cold initialization but keeps the result for retry', async t
     await pending;
     connect(client);
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(await listSummaryGroups(), []);
+    assert.deepEqual((await listSummaryGroups()).groups, []);
     assert.equal(init.mock.callCount(), 1);
+});
+
+test('first page and repeated clicks complete while the rest of Telegram is blocked', async t => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let scans = 0;
+    const group = (date: number) => ({ id: -date, date, isGroup: true, entity: { participantsCount: 3 } });
+    const client = { async *iterDialogs() {
+        scans++;
+        yield { ...group(1), pinned: true };
+        for (let date = 30; date >= 18; date--) yield group(date);
+        await blocked;
+        yield group(17);
+    } };
+    const init = t.mock.method(telegram, 'initTelegramClient', async () => client as any);
+    t.mock.method(telegram, 'isCurrentTelegramClient', (candidate: unknown) => candidate === client);
+    const full = listSummaryGroups();
+    const first = await listSummaryGroups(0);
+    assert.equal(first.complete, false);
+    assert.equal(first.groups[11].id, -19);
+    for (let i = 0; i < 50; i++) assert.equal(await listSummaryGroups(0), first);
+    assert.equal(init.mock.callCount(), 1);
+    assert.equal(scans, 1);
+    release();
+    const final = await full;
+    assert.equal(final.complete, true);
+    assert.equal(final.groups.length, 15);
+    const later = Date.now() + 61_000;
+    t.mock.method(Date, 'now', () => later);
+    assert.equal(await listSummaryGroups(0), final);
+    assert.equal(init.mock.callCount(), 2);
+    await new Promise(resolve => setImmediate(resolve));
 });

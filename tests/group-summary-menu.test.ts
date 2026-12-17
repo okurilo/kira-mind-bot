@@ -41,7 +41,7 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     const settings = t.mock.method(summary, 'getGroupSummarySettings', async () => ({ mode, ids }));
     const list = t.mock.method(summary, 'listSummaryGroups', async () => {
         if (fail) throw new Error('private error');
-        return catalogue;
+        return { groups: catalogue, complete: true };
     });
     const set = t.mock.method(summary, 'setGroupSummaryMode', async (id: number, value: 'off' | 'selected' | 'all') => {
         assert.equal(id, owner);
