@@ -17,9 +17,11 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     const bot = new Bot<BotContext>('1234567890:abcdefghijklmnopqrstuvwxyzABCDE', {
         botInfo: { id: 1234567890, is_bot: true, first_name: 'Synthetic', username: 'test_bot' } as any,
     });
+    let expired = false;
     let screen = '';
     let keys: Array<{ text: string; callback_data: string }> = [];
     bot.api.config.use(async (_previous, method, payload: any) => {
+        if (method === 'answerCallbackQuery' && expired) throw Error('query is too old');
         if (method !== 'answerCallbackQuery') {
             assert.equal(payload.chat_id, owner);
             screen = JSON.stringify(payload);
@@ -33,13 +35,13 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     let mode: 'off' | 'selected' | 'all' = 'off';
     let ids: number[] = [];
     let reading = false, fail = false;
-    const catalogue = Array.from({ length: 7 }, (_, index) => ({
-        id: -1000000030000 - index, title: index < 5 ? `Группа ${index}` : 'Друзья', unknownSize: index === 6,
+    const catalogue = Array.from({ length: 14 }, (_, index) => ({
+        id: -1000000030000 - index, title: index < 12 ? `Группа ${index}` : 'Друзья', unknownSize: index === 13,
     }));
     const settings = t.mock.method(summary, 'getGroupSummarySettings', async () => ({ mode, ids }));
     const list = t.mock.method(summary, 'listSummaryGroups', async () => {
         if (fail) throw new Error('private error');
-        return catalogue;
+        return { groups: catalogue, complete: true };
     });
     const set = t.mock.method(summary, 'setGroupSummaryMode', async (id: number, value: 'off' | 'selected' | 'all') => {
         assert.equal(id, owner);
@@ -84,13 +86,16 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     assert.equal(list.mock.callCount(), 0);
     await click('Выбрать группы');
     assert.match(screen, /1\/2/);
+    assert.equal(keys.filter(key => key.callback_data.startsWith('cg:choose:')).length, 12);
+    expired = true;
     await click('▶️');
     assert.match(screen, /Размер уточняется/);
-    const target = catalogue[6].id;
+    const target = catalogue[13].id;
     const stale = keys.find(key => key.text.includes(String(target)))!.callback_data;
     await update(stale);
     assert.deepEqual(ids, [target]);
     assert.match(screen, /✅/);
+    expired = false;
     assert.equal(mode, 'off');
     await update(stale);
     assert.equal(toggle.mock.callCount(), 1);
@@ -103,11 +108,16 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
 
     fail = true;
     await click('◀️');
-    assert.match(screen, /Не удалось получить группы/);
+    assert.match(screen, /Список групп пока недоступен/);
     assert.doesNotMatch(screen, /private error/);
     fail = false;
     await click('Повторить');
+    fail = true;
     await click('Группа 2');
+    assert.deepEqual(ids, []);
+    fail = false;
+    await click('Повторить');
+    assert.deepEqual(ids, [catalogue[2].id]);
     reading = true;
     await click('Назад к режимам');
     assert.doesNotMatch(screen, /Фоновое чтение Telegram/);

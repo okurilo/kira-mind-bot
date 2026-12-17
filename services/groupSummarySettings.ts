@@ -5,7 +5,7 @@ import { BotSettingEntity } from '../entity/BotSettingEntity';
 import { scopedBotKey } from '../utils/botIdentity';
 import { telegramDialogScope } from '../utils/telegramDialogScope';
 import { cacheBackgroundFeaturePreferences } from './backgroundFeatureService';
-import { initTelegramClient } from './telegram';
+import { initTelegramClient, isCurrentTelegramClient } from './telegram';
 
 export type GroupSummaryMode = 'off' | 'selected' | 'all';
 export interface GroupSummarySettings { mode: GroupSummaryMode; ids: number[]; epoch?: number }
@@ -59,18 +59,93 @@ export async function toggleSummaryGroup(owner: number, id: number, selected: bo
     });
 }
 
-export async function listSummaryGroups() {
-    const client = await initTelegramClient({ preloadContacts: false });
-    if (!client) throw Error('Telegram unavailable');
-    const groups = new Map<number, { id: number; title: string; unknownSize?: boolean }>();
-    for (const dialog of await client.getDialogs({})) {
+type Client = NonNullable<Awaited<ReturnType<typeof initTelegramClient>>>;
+type SummaryGroup = { id: number; title: string; unknownSize?: boolean };
+export const SUMMARY_PAGE_SIZE = 12;
+type Snapshot = { groups: SummaryGroup[]; complete: boolean };
+type Scan = {
+    client?: Client;
+    started: number;
+    snapshot?: Snapshot;
+    listeners: Set<(snapshot?: Snapshot) => void>;
+};
+let scan: Scan | undefined;
+let cached: { client: Client; snapshot: Snapshot; updated: number } | undefined;
+
+function publish(current: Scan, snapshot?: Snapshot) {
+    current.snapshot = snapshot;
+    for (const listener of current.listeners) listener(snapshot);
+}
+
+async function refresh(current: Scan) {
+    try {
+        const client = await initTelegramClient({ preloadContacts: false });
+        if (!client || scan !== current) throw Error('Telegram unavailable');
+        current.client = client;
+        const groups = await loadGroups(client, current);
+        if (scan !== current) return;
+        const snapshot = { groups, complete: true };
+        cached = { client, snapshot, updated: Date.now() };
+        publish(current, snapshot);
+    } catch {
+        publish(current);
+    } finally {
+        if (scan === current) scan = undefined;
+    }
+}
+
+export async function listSummaryGroups(page = Infinity): Promise<Snapshot> {
+    const now = Date.now();
+    if (cached && (!isCurrentTelegramClient(cached.client) || now - cached.updated >= 300_000)) cached = undefined;
+    if (cached && now - cached.updated < 60_000) return cached.snapshot;
+    if (scan && (now - scan.started >= 60_000 || (scan.client && !isCurrentTelegramClient(scan.client)))) {
+        publish(scan);
+        scan = undefined;
+    }
+    if (!scan) {
+        scan = { started: now, listeners: new Set() };
+        void refresh(scan);
+    }
+    // Keep navigation responsive during a refresh of the same connected account.
+    if (cached) return cached.snapshot;
+    const current = scan;
+    const ready = (s: Snapshot) => s.complete || s.groups.length > (page + 1) * SUMMARY_PAGE_SIZE;
+    if (current.snapshot && ready(current.snapshot)) return current.snapshot;
+    return new Promise((resolve, reject) => {
+        const receive = (snapshot?: Snapshot) => {
+            if (snapshot && !ready(snapshot)) return;
+            current.listeners.delete(receive);
+            clearTimeout(timer);
+            if (snapshot) resolve(snapshot);
+            else reject(Error('Telegram catalogue unavailable or timeout'));
+        };
+        const timer = setTimeout(receive, 3_000);
+        current.listeners.add(receive);
+    });
+}
+
+async function loadGroups(client: Client, current: Scan): Promise<SummaryGroup[]> {
+    const groups = new Map<number, SummaryGroup & { date: number }>();
+    const sorted = () => [...groups.values()]
+        .sort((a, b) => b.date - a.date || a.title.localeCompare(b.title, 'ru') || a.id - b.id)
+        .map(({ date, ...group }) => group);
+    let ordinary = 0;
+    for await (const dialog of client.iterDialogs({})) {
+        if (scan !== current) return [];
         const id = Number(dialog.id);
         if (!validId(id)) continue;
         const scope = telegramDialogScope(dialog);
         // No history reads in the picker. The tracker verifies size before fetching messages.
         const unknownSize = scope === 'unknownGroup' && Boolean(dialog.isChannel && dialog.inputEntity);
         if (scope !== 'smallGroup' && !unknownSize) continue;
-        groups.set(id, { id, title: dialog.title || dialog.name || 'Без названия', unknownSize });
+        const date = dialog.message?.date ?? dialog.date ?? 0;
+        if ((groups.get(id)?.date ?? -1) > date) continue;
+        // Pinned dialogs precede the chronological stream even when very old.
+        const count = !dialog.pinned && !groups.has(id);
+        groups.set(id, { id, date, title: dialog.title || dialog.name || 'Без названия', unknownSize });
+        if (count && ++ordinary % SUMMARY_PAGE_SIZE === 1 && ordinary > 1 && !cached) {
+            publish(current, { groups: sorted(), complete: false });
+        }
     }
-    return [...groups.values()].sort((a, b) => a.title.localeCompare(b.title, 'ru') || a.id - b.id);
+    return sorted();
 }

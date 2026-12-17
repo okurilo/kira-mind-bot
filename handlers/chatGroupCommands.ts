@@ -3,7 +3,7 @@ import { BotContext } from '../types';
 import { ChatGroupRepository } from '../services/ChatGroupRepository';
 import { ChatGroupEntity } from '../entity/ChatGroupEntity';
 import { notifyChatGroupTrackerChange } from '../services/chatGroupTracker';
-import { getGroupSummarySettings, setGroupSummaryMode, listSummaryGroups, toggleSummaryGroup } from '../services/groupSummarySettings';
+import { SUMMARY_PAGE_SIZE, getGroupSummarySettings, setGroupSummaryMode, listSummaryGroups, toggleSummaryGroup } from '../services/groupSummarySettings';
 import { isBackgroundFeatureEnabled } from '../services/backgroundFeatureService';
 import { config } from '../config';
 import { getBotGenderedText } from '../persona';
@@ -21,6 +21,8 @@ async function summaryMenu(owner: number) {
     const [{ mode, ids }, reading] = await Promise.all([
         getGroupSummarySettings(owner), isBackgroundFeatureEnabled('telegramReading'),
     ]);
+    // Warm the same catalogue the picker uses while the owner reads the menu.
+    if (reading) void listSummaryGroups().catch(() => undefined);
     const blocks: RichBlock[] = [
         heading('Сводки из групп', 3),
         paragraph(`Режим · <b>${MODE_LABELS[mode]}</b>`),
@@ -43,14 +45,14 @@ async function summaryMenu(owner: number) {
 }
 
 type Catalogue = Awaited<ReturnType<typeof listSummaryGroups>>;
-function picker(groups: Catalogue, requested: number, settings: Awaited<ReturnType<typeof getGroupSummarySettings>>, unavailable: boolean) {
-    const pages = Math.max(1, Math.ceil(groups.length / ITEMS_PER_PAGE));
+function picker({ groups, complete }: Catalogue, requested: number, settings: Awaited<ReturnType<typeof getGroupSummarySettings>>, unavailable: boolean) {
+    const pages = Math.max(1, Math.ceil(groups.length / SUMMARY_PAGE_SIZE));
     const page = Math.min(requested, pages - 1);
-    const start = page * ITEMS_PER_PAGE;
-    const visible = groups.slice(start, start + ITEMS_PER_PAGE);
+    const start = page * SUMMARY_PAGE_SIZE;
+    const visible = groups.slice(start, start + SUMMARY_PAGE_SIZE);
     const blocks: RichBlock[] = [
         heading('Группы для сводок', 3),
-        paragraph(`Режим · <b>${MODE_LABELS[settings.mode]}</b>. Выбор сохраняется сразу и действует в режиме «Выбранные». Подборки с отслеживанием учитываются отдельно.`),
+        paragraph(`Режим · <b>${MODE_LABELS[settings.mode]}</b>. Сначала группы с недавними сообщениями. Выбор сохраняется сразу и действует в режиме «Выбранные». Подборки с отслеживанием учитываются отдельно.`),
     ];
     if (unavailable) blocks.push(paragraph('Эта группа больше недоступна. Список обновлён.'));
     if (!visible.length) blocks.push(paragraph('Подходящих групп пока нет.'));
@@ -65,7 +67,7 @@ function picker(groups: Catalogue, requested: number, settings: Awaited<ReturnTy
     }
     if (pages > 1) {
         if (page > 0) keyboard.text('◀️', `cg:pick:${page - 1}`);
-        keyboard.text(`${page + 1}/${pages}`, 'cg:noop');
+        keyboard.text(`${page + 1}/${complete ? pages : "…"}`, 'cg:noop');
         if (page + 1 < pages) keyboard.text('▶️', `cg:pick:${page + 1}`);
         keyboard.row();
     }
@@ -154,7 +156,8 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
     });
 
     bot.callbackQuery(/^cg:(?:summary|mode:(off|selected|all))$/, async ctx => {
-        await ctx.answerCallbackQuery();
+        // Telegram may expire the acknowledgement while earlier updates are processing.
+        void ctx.answerCallbackQuery().catch(() => undefined);
         const owner = config.allowedUserId;
         const mode = ctx.match[1];
         if (mode === 'off' || mode === 'selected' || mode === 'all') {
@@ -166,27 +169,28 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
     });
 
     bot.callbackQuery(/^cg:(?:pick:(\d{1,6})|choose:(\d{1,6}):(-?\d{1,16}):([01]))$/, async ctx => {
-        await ctx.answerCallbackQuery();
+        // Telegram may expire the acknowledgement while earlier updates are processing.
+        void ctx.answerCallbackQuery().catch(() => undefined);
         const owner = config.allowedUserId;
         const page = Number(ctx.match[1] ?? ctx.match[2]);
-        let groups: Catalogue;
+        let catalogue: Catalogue;
         try {
-            groups = await listSummaryGroups();
+            catalogue = await listSummaryGroups(page);
         } catch {
-            await editStructuredCtx(ctx, [paragraph('Не удалось получить группы. Проверь подключение личного Telegram.')], {
-                replyMarkup: new InlineKeyboard().text('Повторить', `cg:pick:${page}`).row().text('Назад к режимам', 'cg:summary'),
+            await editStructuredCtx(ctx, [paragraph('Список групп пока недоступен. Повтори действие через несколько секунд.')], {
+                replyMarkup: new InlineKeyboard().text('Повторить', ctx.match[0]).row().text('Назад к режимам', 'cg:summary'),
             });
             return;
         }
         let settings = await getGroupSummarySettings(owner);
         const id = Number(ctx.match[3]);
-        const unavailable = !!ctx.match[3] && (!Number.isSafeInteger(id) || !groups.some(group => group.id === id));
+        const unavailable = !!ctx.match[3] && (!Number.isSafeInteger(id) || !catalogue.groups.some(group => group.id === id));
         if (ctx.match[3] && !unavailable && settings.ids.includes(id) !== (ctx.match[4] === '1')) {
             await toggleSummaryGroup(owner, id, ctx.match[4] === '1');
             notifyChatGroupTrackerChange(id);
             settings = await getGroupSummarySettings(owner);
         }
-        const { blocks, keyboard } = picker(groups, page, settings, unavailable);
+        const { blocks, keyboard } = picker(catalogue, page, settings, unavailable);
         await editStructuredCtx(ctx, blocks, { replyMarkup: keyboard });
     });
 
