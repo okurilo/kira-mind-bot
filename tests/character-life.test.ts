@@ -522,3 +522,106 @@ test("the private conversation and a later selfie use one persisted chapter", as
   assert.equal(photo.imageGenerated, true);
   assert.equal(prompts.length, 9);
 });
+
+test("a resurfacing activity is detected across intervening scenes without another inference", async t => {
+  const { getCharacterDay, addKiraSelfEvent, getRecentKiraSelfEvents } = await setup(t);
+  const now = new Date(start.getTime() + 6 * 3600000);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const scenes = ["Разбираю коллекцию марок в альбоме. Выбираю любимую.",
+    "Закрываю альбом с коллекцией марок.", "Готовлю обед.", "Еду на рынок.", "Выбираю яблоки.", "Возвращаюсь домой."];
+  for (const [index, characterScene] of scenes.entries()) {
+    await addKiraSelfEvent({ description: characterScene, characterScene }, new Date(start.getTime() + index * 3600000));
+  }
+  let context = "";
+  const model = mockModel(t, prompt => {
+    context = prompt;
+    return { characterScene: "В альбоме разбираю коллекцию марок. Думаю поставить музыку." };
+  });
+  assert.equal((await getCharacterDay(now)).scene, undefined);
+  assert.match(context, /Повторяющиеся детали за сутки: .*коллекци/u);
+  assert.ok(!context.includes(scenes[0]));
+  assert.equal(model.mock.callCount(), 1);
+  assert.equal((await getRecentKiraSelfEvents(10, true)).length, scenes.length);
+});
+
+test("a different activity in the same room and a return after a day remain possible", async t => {
+  const { getCharacterDay, addKiraSelfEvent, evolveKiraSelfState } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const scene = "В мастерской у окна раскрашиваю деревянную игрушку.";
+  await evolveKiraSelfState({ personality: { activeArcs: ["Игрушки", "Музыка"], preferences: [], longTermDesires: [] } }, start);
+  await addKiraSelfEvent({ description: scene, characterScene: scene }, start);
+  const other = "В мастерской у окна фотографирую деревянную игрушку.";
+  const prompts: string[] = [];
+  mockModel(t, prompt => {
+    prompts.push(prompt);
+    return { characterScene: prompts.length === 1 ? other : scene };
+  });
+  assert.equal((await getCharacterDay(new Date(+start + 3 * 3600000))).scene?.characterScene, other);
+  assert.doesNotMatch(prompts[0], /отправная точка[^\n]*Игрушки/u);
+  assert.match(prompts[0], /отправная точка/u);
+  assert.equal((await getCharacterDay(new Date(+start + 25 * 3600000))).scene?.characterScene, scene);
+});
+
+test("a rejected background action cannot reenter memory via its summary", { timeout: 10000 }, async t => {
+  const { startKiraLifeScheduler, addKiraSelfEvent, getRecentKiraSelfEvents } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const scene = "Разбираю коллекцию марок в альбоме.";
+  await addKiraSelfEvent({ description: scene, characterScene: scene }, new Date(+start - 4 * 3600000));
+  const model = mockModel(t, () => ({ description: "Опять выбрала любимую марку.", characterScene: "В альбоме разбираю коллекцию марок." }));
+  const cycle = prepareInnerCycle(t, startKiraLifeScheduler);
+  cycle.run();
+  await cycle.saved;
+  assert.equal(model.mock.callCount(), 1);
+  assert.deepEqual((await getRecentKiraSelfEvents()).map(e => e.description), [scene]);
+});
+
+for (const replay of [false, true]) test(replay
+  ? "a duplicate summary consumes the proactive interval without a send, retry or memory write"
+  : "proactive cycle shares the new event without feeding the previous story back into the message",
+{ timeout: 10000 }, async t => {
+  const { startKiraLifeScheduler, addKiraSelfEvent, getRecentKiraSelfEvents, web } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const old = "Подбираю ткань для занавесок.";
+  const fresh = "В сквере впервые услышала соловья.";
+  await addKiraSelfEvent({ description: old, characterScene: old }, new Date(+start - 4 * 3600000));
+  t.mock.method(require("../services/backgroundFeatureService"), "isBackgroundFeatureEnabled", async (key: string) => key === "kiraLife");
+  const settings = require("../services/botSettingsService");
+  t.mock.method(settings, "getSetting", async () => "1");
+  const saved = t.mock.method(settings, "setSetting", async () => { if (replay) finish(); });
+  t.mock.method(require("../utils/allowedUserChatStore"), "getProactiveChatId", async () => 123);
+  const send = t.mock.method(require("../services/productAnalytics"), "sendProactiveWithAnalytics", async () => ({ message_id: 7 }));
+  const storage = require("../services/SessionStorage");
+  t.mock.method(storage, "appendPersistedHistory", async () => {});
+  t.mock.method(storage, "saveProactiveInsight", async () => {});
+  let finish!: () => void;
+  const done = new Promise<void>(resolve => { finish = resolve; });
+  t.mock.method(storage, "appendPersistedSentMessageContext", async () => finish());
+  const prompts: string[] = [];
+  t.mock.method(require("../ai/chatCompletion"), "createChatCompletionForTask", async (_task: unknown, request: any) => {
+    prompts.push(request.messages[1].content);
+    const content = [JSON.stringify({ description: replay ? old : fresh, characterScene: fresh }), fresh,
+      JSON.stringify({ safe: true, attributesOwnerObligation: false })][prompts.length - 1];
+    return { choices: [{ message: { content } }] };
+  });
+  let run!: () => void;
+  const timer = t.mock.method(global, "setTimeout", ((fn: () => void, ms: number) => { if (ms === 30000) run = fn; }) as any);
+  const interval = t.mock.method(global, "setInterval", (() => undefined) as any);
+  startKiraLifeScheduler({} as any);
+  timer.mock.restore();
+  interval.mock.restore();
+  run();
+  await done;
+  if (replay) {
+    assert.equal(prompts.length, 1);
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(saved.mock.calls[0].arguments[1], String(+start));
+    assert.deepEqual((await getRecentKiraSelfEvents()).map(e => e.description), [old]);
+    return;
+  }
+  assert.equal(prompts.length, 3);
+  assert.ok(prompts[1].includes(fresh));
+  assert.ok(!prompts[1].includes(old));
+  assert.equal(web.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(send.mock.calls[0].arguments[2], fresh);
+});

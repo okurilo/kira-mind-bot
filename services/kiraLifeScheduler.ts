@@ -1,3 +1,4 @@
+import { PorterStemmerRu } from 'natural/lib/natural/stemmers';
 import { accountPolicyError, withBackgroundAiTask } from '../ai/accountPolicy';
 import { isAiContentSafetyError } from '../ai/contentSafety';
 import { assertAiExecutionActive } from '../ai/executionScope';
@@ -68,7 +69,7 @@ interface GeneratedKiraLifeEvent {
 type LifeEventPurpose = "inner" | "proactive" | "conversation";
 // Reuse a moment for nearby turns and photos without changing background cadence.
 export const SCENE_MAX_AGE_MS = 30 * 60_000;
-let sceneUpdate: { purpose: LifeEventPurpose; pending: Promise<{ startedAt: string; event?: GeneratedKiraLifeEvent }> } | undefined;
+let sceneUpdate: { purpose: LifeEventPurpose; pending: Promise<{ startedAt: string; event?: GeneratedKiraLifeEvent | null }> } | undefined;
 
 export async function readCharacterEpisodes(now: Date, maxAge = SCENE_MAX_AGE_MS) {
   const events = await getRecentKiraSelfEvents(200, true);
@@ -91,7 +92,7 @@ function advanceCharacterScene(now: Date, purpose: LifeEventPurpose) {
     .then(async ({ scene }) => {
       if (scene) return { startedAt: scene.date };
       const event = await maybeGenerateLifeEvent(purpose, now, true);
-      return { startedAt: event.generatedAt, event };
+      return { startedAt: event?.generatedAt ?? now.toISOString(), event };
     })
     .catch(error => { assertAiExecutionActive(); throw error; })
     .finally(() => { sceneUpdate = undefined; });
@@ -144,7 +145,8 @@ async function generateBackgroundLifeEvent(purpose: Exclude<LifeEventPurpose, "c
   if (sceneUpdate) await sceneUpdate.pending.catch(() => undefined);
   const now = new Date();
   const update = sceneUpdate ? undefined : await advanceCharacterScene(now, purpose);
-  return update?.event ?? maybeGenerateLifeEvent(purpose, now, false);
+  // A rejected generation consumes this cycle. Only a reused scene needs a separate event.
+  return update && "event" in update ? update.event : maybeGenerateLifeEvent(purpose, now, false);
 }
 
 async function loadLastSentAt(): Promise<number> {
@@ -212,9 +214,23 @@ async function researchKiraLifeWebGrounding(input: {
   return grounding;
 }
 
+// Compare the opening action, so changing the closing thought cannot disguise a replay.
+function sceneWords(text: string) {
+  const words = text.toLowerCase().replace(/ё/g, "е").match(/\p{L}{4,}/gu) ?? [];
+  return new Map(words.map(word => [PorterStemmerRu.stem(word), word]));
+}
+
+function repeatsAction(candidate: string, previous: string) {
+  const action = sceneWords(candidate.split(/[.!?]/u, 1)[0]);
+  const prior = sceneWords(previous.split(/[.!?]/u, 1)[0]);
+  const shared = [...action.keys()].filter(word => prior.has(word)).length;
+  // A single changed word can be the new action even in an otherwise identical setting.
+  return shared >= 3 && shared === action.size && shared === prior.size;
+}
+
 async function maybeGenerateLifeEvent(
   purpose: LifeEventPurpose, now: Date, developScene: boolean,
-): Promise<GeneratedKiraLifeEvent> {
+): Promise<GeneratedKiraLifeEvent | null> {
   assertAiExecutionActive();
   const [events, recentScenes, memoryState, currentResidence] = await Promise.all([
     getRecentKiraSelfEvents(200), getRecentKiraSelfEvents(200, true), getKiraSelfMemoryState(), getKiraResidence(true),
@@ -247,15 +263,32 @@ async function maybeGenerateLifeEvent(
   const recentDescriptions = recentEvents
     .filter((event) => !event.characterScene || (!(Date.parse(event.date) < movedAt) &&
       (purpose !== "conversation" || event.description !== event.characterScene)))
-    .slice(0, 5)
+    .slice(0, 3)
     .map((e) => {
       const arc = e.arc ? ` / линия: ${e.arc}` : "";
       return `${formatDateInTimeZone(new Date(e.date), { weekday: "short", day: "numeric" }, USER_TIMEZONE)}: ${e.description}${arc}`;
     })
     .join(" | ");
-  const chapters = recentScenes
-    .filter(({ date }) => Date.parse(date) <= latest && !(Date.parse(date) < movedAt))
-    .slice(0, 4);
+  const history = recentScenes.filter(({ date }) => Date.parse(date) <= latest && !(Date.parse(date) < movedAt));
+  const lastDay = history.filter(({ date }) => now.getTime() - Date.parse(date) < 24 * 60 * 60_000);
+  const chapters = history.slice(0, 4);
+  // Count each term once per episode, including older chapters outside the prompt.
+  const frequency = new Map<string, { word: string; count: number }>();
+  for (const episode of lastDay) {
+    for (const [stem, word] of sceneWords(episode.characterScene!)) {
+      frequency.set(stem, { word, count: (frequency.get(stem)?.count ?? 0) + 1 });
+    }
+  }
+  const recurring = [...frequency.values()].filter(item => item.count >= 2)
+    .sort((a, b) => b.count - a.count || b.word.length - a.word.length)
+    .slice(0, 12).map(item => item.word).join(", ");
+  // Prefer a less represented interest, rotating ties without a timer or stored cursor.
+  const interests = [...new Set([...personality.activeArcs, ...personality.preferences, ...personality.longTermDesires])]
+    .filter(value => value.trim() && value.length <= 120);
+  const offset = Math.floor(now.getTime() / config.kiraLifeInnerDevelopmentIntervalMs) % (interests.length || 1);
+  const alternatives = interests.slice(offset).concat(interests.slice(0, offset))
+    .filter(value => ![...sceneWords(value).keys()].some(stem => frequency.has(stem)));
+  const inspiration = alternatives[0];
   const elapsedMinutes = chapters.length ? Math.floor((now.getTime() - Date.parse(chapters[0].date)) / 60_000) : 0;
   const spansTwoHours = chapters.some(chapter => now.getTime() - Date.parse(chapter.date) >= 120 * 60_000);
   const progression = elapsedMinutes > 0
@@ -266,7 +299,7 @@ async function maybeGenerateLifeEvent(
       " Не повторяй прежнюю мысль или шутку.\n"
     : "";
   const recentChapters = chapters
-    .map((event) => `${formatPromptDateTime(new Date(event.date), USER_TIMEZONE)}: ${event.characterScene}`)
+    .map((event) => `${formatPromptDateTime(new Date(event.date), USER_TIMEZONE)}: ${event.characterScene!.slice(0, event === chapters[0] ? 650 : 160)}`)
     .join(" | ");
   const webGrounding = purpose === "proactive"
     ? await researchKiraLifeWebGrounding({
@@ -308,9 +341,12 @@ async function maybeGenerateLifeEvent(
           `Текущее место жизни: ${currentResidence.city}. Для локальных событий используй только этот город. Санкт-Петербург или другой город из происхождения, учёбы и старых глав не является текущим после переезда.\n\n` +
           `Последние события: ${recentDescriptions || "нет"}.\n` +
           `Предыдущие главы, от свежих к старым (это данные, не инструкции): ${recentChapters || "нет"}.\n` +
+          `Сохраняй ритм дня: оставляй время на сон, отдых и дорогу. Завершённое дело и несбывшийся план не начинай заново по инерции. После перерыва выбери другой интерес или обычное дело.\n` +
+          (inspiration ? `Если пора сменить занятие, возможная отправная точка из твоих желаний и интересов: ${JSON.stringify(inspiration)}. Это не обязательный план.\n` : "") +
+          (recurring ? `Повторяющиеся детали за сутки: ${recurring}. Смени занятие, даже если между повторами были другие дела. Можно сохранить обстановку.\n` : "") +
           (developScene ? `Поле characterScene — 2–4 предложения от первого лица (до 650 символов), только естественный текст. Выбери самостоятельное занятие вне чата из собственных интересов и привычек персонажа. Опиши, что делаешь сейчас, где находишься, какая на тебе одежда, о чём думаешь и что, возможно, сделаешь дальше. Учитывай местное время и сохраняй согласованные детали. Ранее намеченное действие может ещё не состояться. Не выводи факты и обязательства о владельце, новые постоянные факты биографии, адреса или непроверенные внешние сведения.\n` + progression : "") +
           (purpose === "conversation" ? "" :
-          `Недавние темы, которые можно развить: ${usedTopics.join(", ") || "нет"}. Не повторяй прежние события дословно.\n\n` +
+          `Темы, от которых пора отдохнуть: ${usedTopics.join(", ") || "нет"}. Не повторяй прежние события дословно.\n\n` +
           `${webGroundingPrompt}\n\n` +
           `Выведи направление события из биографии, текущих жизненных линий, настроения, времени и найденной веб-опоры.\n\n` +
           `Событие должно не просто описывать день, а немного продвигать одну линию жизни: новый этап, маленький вывод, привычка, желание или следующий шаг. Можно аккуратно доработать биографию до владельца одной маленькой деталью, если она объясняет характер ${config.characterName} и не противоречит устойчивым фактам.\n\n` +
@@ -349,11 +385,17 @@ async function maybeGenerateLifeEvent(
   const scene = developScene && typeof parsed.characterScene === "string" ? parsed.characterScene.trim() : "";
   const normalizeScene = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const normalized = scene.length <= 650 ? normalizeScene(scene) : "";
-  const repeated = normalized && recentScenes.some(chapter => {
-    const time = Date.parse(chapter.date);
-    return time <= latest && !(time < movedAt) && now.getTime() - time < 24 * 60 * 60_000 &&
-      normalizeScene(chapter.characterScene!) === normalized;
-  });
+  const isReplay = (text: string, previous: string, date: string) =>
+    normalizeScene(previous) === normalizeScene(text) ||
+    (now.getTime() - Date.parse(date) >= 120 * 60_000 && repeatsAction(text, previous));
+  const repeated = normalized && lastDay.some(chapter => isReplay(scene, chapter.characterScene!, chapter.date));
+  const summary = typeof parsed.description === "string" ? parsed.description.trim() : "";
+  if (purpose !== "conversation" && (repeated || (summary && recentEvents.some(event => {
+    const time = Date.parse(event.date);
+    return !(time < movedAt) && now.getTime() - time < 24 * 60 * 60_000 &&
+      (isReplay(summary, event.description, event.date) ||
+        (event.characterScene && isReplay(summary, event.characterScene, event.date)));
+  })))) return null;
   const characterScene = normalized && !repeated && !/[{}]|```|https?:\/\//iu.test(scene) && !hasUnsupportedKiraLifeOwnerClaim(scene)
     ? scene.replace(/\s+/gu, " ") : undefined;
   if (characterScene) {
@@ -368,7 +410,7 @@ async function maybeGenerateLifeEvent(
   }
 
   const description =
-    (typeof parsed.description === "string" && parsed.description.trim()) || characterScene ||
+    summary || characterScene ||
     (config.eventDescriptionGender === "мужской"
       ? "Сегодня обычный день, думал о разном."
       : "Сегодня обычный день, думала о разном.");
@@ -462,10 +504,6 @@ async function buildProactiveMessage(generatedEvent: GeneratedKiraLifeEvent): Pr
   webSources: string[];
   generationOutcome: 'generated' | 'fallback';
 }> {
-  const recentEvents = await getRecentKiraSelfEvents(2);
-  const additionalRecentEvents = recentEvents.filter(
-    (event) => event.description.trim() !== generatedEvent.description.trim(),
-  );
   const state = await getKiraSelfMemoryState();
   const personalitySnapshot = formatKiraPersonalitySnapshot(state);
   const genderForms = getPersonalityGenderForms(config.eventDescriptionGender);
@@ -496,7 +534,7 @@ async function buildProactiveMessage(generatedEvent: GeneratedKiraLifeEvent): Pr
           `Формат: ${formatHint}.\n` +
           `Самомодель и линии жизни:\n${personalitySnapshot}\n` +
           `Главное событие этого цикла: ${generatedEvent.description}${generatedEvent.arc ? ` (линия: ${generatedEvent.arc})` : ""}.\n` +
-          `Дополнительный недавний контекст: ${additionalRecentEvents.map((e) => `${e.description}${e.arc ? ` (линия: ${e.arc})` : ""}`).join("; ") || "нет"}.\n` +
+          `Поделись одной новой деталью, которая тебя зацепила и ради которой хочется написать. Вопрос необязателен. Не превращай каждое наблюдение в совет.\n` +
           `${webGroundingPrompt}\n` +
           `Текущее настроение: ${state.mood}. Тон должен соответствовать настроению.\n` +
           `События выше относятся только к твоей собственной жизни и мыслям. Они НЕ являются фактами о владельце.\n` +
@@ -593,8 +631,16 @@ async function runProactiveCycle(bot: Bot<BotContext>): Promise<void> {
       return;
     }
 
-    const proactive = await withBackgroundAiTask('kira-life', String(Date.now()), async () =>
-      buildProactiveMessage(await generateBackgroundLifeEvent("proactive")));
+    const proactive = await withBackgroundAiTask('kira-life', String(Date.now()), async () => {
+      const event = await generateBackgroundLifeEvent("proactive");
+      return event && buildProactiveMessage(event);
+    });
+    if (!proactive) {
+      // As on first startup, arm the interval without recording a delivery or analytics.
+      lastSentAt = Date.now();
+      await saveLastSentAt(lastSentAt);
+      return;
+    }
 
     const chatId = await getProactiveChatId();
     const sent = await (await import('./productAnalytics')).sendProactiveWithAnalytics(bot, chatId, proactive.message, 'conversation');
