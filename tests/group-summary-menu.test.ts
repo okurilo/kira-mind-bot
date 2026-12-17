@@ -113,7 +113,9 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     const stale = keys.find(key => key.text.includes(String(target)))!.callback_data;
     await update(stale);
     assert.deepEqual(ids, [target]);
-    assert.match(screen, /✅/);
+    assert.match(screen, /1\/2/);
+    assert.ok(keys[0].text.startsWith('✅') && keys[0].text.includes(String(target)));
+    assert.equal(keys.filter(key => key.callback_data.includes(String(target))).length, 1);
     expired = false;
     assert.equal(mode, 'off');
     await update(stale);
@@ -201,6 +203,39 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     ]);
     assert.deepEqual(excluded, [catalogue[2].id]);
     assert.deepEqual(keys.slice(0, 3), first);
+
+    feedbackRows = undefined;
+    const saved = catalogue[12];
+    ids = [catalogue[2].id, saved.id];
+    const recommended = [saved, catalogue[10], catalogue[4]];
+    const snapshot = { groups: catalogue.slice(), complete: true };
+    list.mock.mockImplementation(async () => complete && catalogue.includes(saved) ? snapshot : { groups: catalogue, complete });
+    rank.mock.mockImplementation(async () => recommended.map(item =>
+        ({...item, reason: 'общение', category: 'планы', score: 60})));
+    await update();
+    await click('Выбрать группы · 1');
+    assert.ok(keys[0].text.startsWith('✅ Друзья'));
+    assert.deepEqual(keys.slice(1, 5).map(k => k.text), [
+        '⭐ Группа 10', '⭐ Группа 4', '▫️ Группа 0', '▫️ Группа 1',
+    ]);
+    assert.equal(keys.filter(k => k.text.startsWith('✅')).length, 1);
+    const rankedCalls = rank.mock.callCount();
+    await click('▶️');
+    await click('◀️');
+    assert.equal(rank.mock.callCount(), rankedCalls);
+    assert.equal(snapshot.groups[0].title, 'Группа 0');
+    complete = false;
+    catalogue.pop();
+    await update('cg:pick:0');
+    assert.equal(keys[0].text, `✅ Загружается · ${saved.id}`);
+    assert.doesNotMatch(screen, /недоступна/);
+    complete = true;
+    await click('Обновить список');
+    assert.equal(keys[0].text, `✅ Недоступна · ${saved.id}`);
+    await click(String(saved.id));
+    assert.deepEqual(ids, [catalogue[2].id]);
+    await click('Назад к режимам');
+    assert.match(screen, /Выбрать группы · 0/);
 
 });
 

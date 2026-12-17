@@ -19,6 +19,10 @@ function isOwnerChat(ctx: BotContext) {
     return ctx.chat?.type === 'private' && ctx.chat.id === config.allowedUserId && ctx.from?.id === ctx.chat.id;
 }
 
+function manualIds(settings: Pick<GroupSummarySettings, 'ids' | 'excluded'>) {
+    return settings.ids.filter(id => !settings.excluded?.includes(id));
+}
+
 async function summaryMenu(owner: number) {
     const [{ mode, ids, excluded = [] }, reading] = await Promise.all([
         getGroupSummarySettings(owner), isBackgroundFeatureEnabled('telegramReading'),
@@ -44,14 +48,53 @@ async function summaryMenu(owner: number) {
         if (key === 'selected') keyboard.row();
     }
     keyboard.row().text('Посмотреть рекомендации', 'cg:recommend:0').row()
-        .text(`Выбрать группы · ${ids.filter(id => !excluded.includes(id)).length}`, 'cg:pick:0')
+        .text(`Выбрать группы · ${manualIds({ ids, excluded }).length}`, 'cg:pick:0')
         .text(`Исключения · ${excluded.length}`, 'cg:excluded:0').row()
         .text('Подборки чатов', 'cg:page:0');
     return { blocks, keyboard };
 }
 
 type Catalogue = Awaited<ReturnType<typeof listSummaryGroups>>;
-function picker({ groups, complete }: Catalogue, requested: number, settings: GroupSummarySettings, unavailable: boolean, blocking: boolean) {
+// The catalog publishes immutable snapshots. Share local ranking between views and pages,
+// but invalidate it when the owner, selection, votes or the available dialogs change.
+const rankings = new WeakMap<Catalogue, { key: string; result: ReturnType<typeof rankGroups> }>();
+function recommendationsFor(catalogue: Catalogue, settings: GroupSummarySettings) {
+    const owner = config.allowedUserId;
+    const key = JSON.stringify([owner, settings]);
+    const cached = rankings.get(catalogue);
+    if (cached?.key === key) return cached.result;
+    const result = rankGroups(owner, catalogue.groups.map(group => group.dialog), settings, Date.now());
+    rankings.set(catalogue, { key, result });
+    void result.catch(() => rankings.delete(catalogue));
+    return result;
+}
+
+async function picker(catalogue: Catalogue, requested: number, settings: GroupSummarySettings, unavailable: boolean, blocking: boolean) {
+    const { complete } = catalogue;
+    const manual = manualIds(settings);
+    const selectedIds = new Set(manual);
+    const recommended = new Set<number>();
+    let groups = catalogue.groups;
+    const missing = new Set<number>();
+    if (!blocking) {
+        const remaining = new Map(groups.map(group => [group.id, group]));
+        const ordered: Catalogue['groups'] = [];
+        for (const id of manual.slice().reverse()) {
+            const group = remaining.get(id);
+            if (!group) missing.add(id);
+            ordered.push(group ?? { id, title: `${complete ? 'Недоступна' : 'Загружается'} · ${id}` });
+            remaining.delete(id);
+        }
+        // A ranking failure must not block manual selection.
+        for (const { id } of await recommendationsFor(catalogue, settings).catch(() => [])) {
+            const group = remaining.get(id);
+            if (!group || settings.excluded?.includes(id)) continue;
+            recommended.add(id);
+            ordered.push(group);
+            remaining.delete(id);
+        }
+        groups = [...ordered, ...remaining.values()];
+    }
     const pages = Math.max(1, Math.ceil(groups.length / SUMMARY_PAGE_SIZE));
     const page = Math.min(requested, pages - 1);
     const start = page * SUMMARY_PAGE_SIZE;
@@ -59,20 +102,24 @@ function picker({ groups, complete }: Catalogue, requested: number, settings: Gr
     const blocks: RichBlock[] = [
         heading(blocking ? 'Исключить из сводок' : 'Группы для сводок', 3),
         paragraph(blocking ? 'Нажми на группу, чтобы исключить её из всех сводок. Нажми ещё раз, чтобы вернуть.'
-            : `Режим · <b>${MODE_LABELS[settings.mode]}</b>. ✅ Обязательные группы для «Умного выбора» и «Выбранных». Снятие отметки оставляет возможность автоматического выбора. Нажатие на 🔕 возвращает группу и отмечает её.`),
+            : `Режим · <b>${MODE_LABELS[settings.mode]}</b>\n✅ Выбрано вручную · <b>${manual.length}</b>  ·  ⭐ Рекомендации\nОстальные — по последнему сообщению. Снятие ✅ не запрещает автоматический выбор. Чтобы отключить сводки из группы, нажми «Исключить группы».`),
     ];
+    if (missing.size) blocks.push(paragraph(complete
+        ? 'Часть отмеченных групп недоступна для сводок. Нажми на запись с ID, чтобы снять отметку.'
+        : 'Названия отмеченных групп ещё загружаются. Обнови список через несколько секунд.'));
     if (unavailable) blocks.push(paragraph('Эта группа больше недоступна. Список обновлён.'));
     if (!visible.length) blocks.push(paragraph('Подходящих групп пока нет.'));
     if (visible.some(group => group.unknownSize)) blocks.push(footer('◷ Размер уточняется перед чтением. Группы от 1 000 участников пропускаются.'));
     const keyboard = new InlineKeyboard();
     for (const group of visible) {
         const muted = settings.excluded?.includes(group.id);
-        const selected = !muted && settings.ids.includes(group.id);
+        const selected = selectedIds.has(group.id);
         const title = group.title.replace(/\s+/gu, ' ').trim();
         const suffix = groups.some(other => other.id !== group.id && other.title === group.title) ? ` · ${group.id}` : '';
-        keyboard.text(`${muted ? '🔕' : blocking ? '➖' : selected ? '✅' : '▫️'} ${group.unknownSize ? '◷ ' : ''}${title}${suffix}`,
+        keyboard.text(`${muted ? '🔕' : blocking ? '➖' : selected ? '✅' : recommended.has(group.id) ? '⭐' : '▫️'} ${group.unknownSize ? '◷ ' : ''}${title}${suffix}`,
             blocking ? `cg:block:${page}:${group.id}:${muted ? 0 : 1}` : `cg:choose:${page}:${group.id}:${selected ? 0 : 1}`).row();
     }
+    if (!complete && !blocking) keyboard.text('Обновить список', `cg:pick:${page}`).row();
     navigation(keyboard, blocking ? 'block' : 'pick', page, pages, complete);
     keyboard.text(blocking ? 'К ручному выбору' : '🔕 Исключить группы', `cg:${blocking ? 'pick' : 'block'}:${page}`).row();
     keyboard.text('Назад к режимам', 'cg:summary');
@@ -88,8 +135,7 @@ function navigation(keyboard: InlineKeyboard, view: string, page: number, pages:
 }
 
 async function recommendations(catalogue: Catalogue, requested: number, settings: GroupSummarySettings) {
-    const dialogs = catalogue.groups.map(group => group.dialog);
-    const ranked = await rankGroups(config.allowedUserId, dialogs, settings, Date.now());
+    const ranked = await recommendationsFor(catalogue, settings);
     const pages = Math.ceil(ranked.length / ITEMS_PER_PAGE);
     const page = Math.max(0, Math.min(requested, pages - 1));
     const blocks: RichBlock[] = [
@@ -280,7 +326,8 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
             return;
         }
         let settings = await getGroupSummarySettings(owner);
-        const unavailable = !!rawId && (!Number.isSafeInteger(id) || !catalogue.groups.some(group => group.id === id));
+        const removingSaved = view === 'choose' && action === '0' && manualIds(settings).includes(id);
+        const unavailable = !!rawId && !removingSaved && (!Number.isSafeInteger(id) || !catalogue.groups.some(group => group.id === id));
         if (rawId && !unavailable) {
             const muted = !!settings.excluded?.includes(id);
             const blocking = view === 'block' || action === 'mute';
@@ -294,7 +341,7 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
             }
         }
         const { blocks, keyboard } = view === 'recommend' ? await recommendations(catalogue, page, settings)
-            : picker(catalogue, page, settings, unavailable, view === 'block');
+            : await picker(catalogue, view === 'choose' && action === '1' && !unavailable ? 0 : page, settings, unavailable, view === 'block');
         await editStructuredCtx(ctx, blocks, { replyMarkup: keyboard });
     });
 
