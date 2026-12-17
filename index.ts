@@ -16,7 +16,7 @@ import { devLog } from "./utils";
 import { AppDataSource } from "./data-source";
 import { ensureWorkoutSchema } from './services/workouts/store';
 import { ReminderRepository } from "./services/ReminderRepository";
-import { getTelegramMenuCommands } from "./capabilities";
+import { registerTelegramCommandMenu } from "./services/telegramCommandMenu";
 import { warmAiPresetCache } from "./services/aiRuntimeConfigService";
 import { getBudgetMode } from "./services/budgetModeService";
 import { startRuntimeHealthServer } from "./services/runtimeHealthServer";
@@ -46,6 +46,7 @@ console.log('🚀 Запуск Kira Mind Bot...');
 console.log('📁 Рабочая директория:', __dirname);
 
 const bot = createBot();
+const publishTelegramMenu = registerTelegramCommandMenu(bot);
 startRuntimeHeartbeat();
 setBotRef(bot);
 setBotApi(bot.api);
@@ -147,12 +148,12 @@ async function startBot() {
         startChatGroupTracker(bot);
         startTopicTracker(bot);
         startChatPromptWatchPolling(bot.api);
+        await publishTelegramMenu();
         if(isApiOnlyRuntime()){
             const address=apiServer?.address();
             if(!address || typeof address==='string')throw new Error('API-only runtime needs its API');
             process.send?.({type:'kira-ready',port:address.port});
         }else if (process.env.KIRA_TENANT_ID) {
-            await bot.api.setMyCommands(getTelegramMenuCommands());
             const offset = Number(process.env.KIRA_TELEGRAM_UPDATE_OFFSET);
             if (Number.isSafeInteger(offset) && offset > 0) {
                 await bot.api.getUpdates({ offset, timeout: 0, limit: 1 });
@@ -165,7 +166,6 @@ async function startBot() {
                 },
             });
         } else {
-            await bot.api.setMyCommands(getTelegramMenuCommands());
             await bot.start({ allowed_updates: TELEGRAM_ALLOWED_UPDATES as any });
         }
 

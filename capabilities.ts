@@ -30,26 +30,10 @@ export interface CapabilitiesAnswerOptions {
 
 export const BOT_COMMANDS: BotCommandDescription[] = [
     {
-        command: 'cancel_deep',
-        description: 'Остановить фоновый разбор вопроса',
-        scope: 'owner',
-        usage: '/cancel_deep',
-        showInTelegramMenu: true,
-    },
-    {
-        command: "budget",
-        description: "Режим экономии AI-бюджета",
+        command: "chatgroups",
+        description: "Сводки из групп и умный выбор чатов",
         scope: "owner",
-        usage: "/budget [on|off|status]",
-        examples: ["/budget", "/budget on", "/budget off"],
-        showInTelegramMenu: true,
-    },
-    {
-        command: "help",
-        description: "Спросить о возможностях бота",
-        scope: "public",
-        usage: "/help [тема]",
-        examples: ["/help напоминания", "/help как попросить тебя изучить чат"],
+        usage: "/chatgroups",
         showInTelegramMenu: true,
     },
     {
@@ -57,6 +41,13 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         description: "Активные напоминания",
         scope: "owner",
         usage: "/reminders",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "telegram_unread",
+        description: "Непрочитанные сообщения Telegram за 24 часа",
+        scope: "owner",
+        usage: "/telegram_unread",
         showInTelegramMenu: true,
     },
     {
@@ -75,11 +66,17 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         showInTelegramMenu: true,
     },
     {
-        command: "self_study",
-        description: "Самоизучение возможностей, ограничений и потребностей",
+        command: "watch",
+        description: "Меню наблюдений за Telegram-чатами",
         scope: "owner",
-        usage: "/self_study [last]",
-        examples: ["/self_study", "/self_study last"],
+        usage: "/watch",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "topics",
+        description: "Подписки на отдельные темы форумов Telegram",
+        scope: "owner",
+        usage: "/topics",
         showInTelegramMenu: true,
     },
     {
@@ -89,12 +86,6 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         usage: "/health",
         examples: ["/health", "/health_export 30"],
         showInTelegramMenu: true,
-    },
-    {
-        command: "health_export",
-        description: "Экспорт дневника здоровья за период",
-        scope: "owner",
-        usage: "/health_export [дней]",
     },
     {
         command: "summary",
@@ -108,12 +99,6 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         description: "Недавняя история диалога",
         scope: "owner",
         usage: "/history",
-    },
-    {
-        command: "clear",
-        description: "Очистить историю диалога и сохранить факты",
-        scope: "owner",
-        usage: "/clear",
         showInTelegramMenu: true,
     },
     {
@@ -131,28 +116,11 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         showInTelegramMenu: true,
     },
     {
-        command: "chatgroups",
-        description: "Выбор групп для сводок и анализа",
-        scope: "owner",
-        usage: "/chatgroups",
-    },
-    {
-        command: "topics",
-        description: "Подписки на отдельные темы форумов Telegram",
-        scope: "owner",
-        usage: "/topics",
-    },
-    {
-        command: "advice_reset",
-        description: "Сбросить оценки и ограничения советов ассистента",
-        scope: "owner",
-        usage: "/advice_reset",
-    },
-    {
-        command: "watch",
-        description: "Меню наблюдений за Telegram-чатами",
-        scope: "owner",
-        usage: "/watch",
+        command: "help",
+        description: "Спросить о возможностях бота",
+        scope: "public",
+        usage: "/help [тема]",
+        examples: ["/help напоминания", "/help как попросить тебя изучить чат"],
         showInTelegramMenu: true,
     },
     {
@@ -160,6 +128,7 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         description: "Список промпт-наблюдений за чатами",
         scope: "owner",
         usage: "/watch_list",
+        showInTelegramMenu: true,
     },
     {
         command: "watch_add",
@@ -167,36 +136,100 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         scope: "owner",
         usage: "/watch_add",
         examples: ["/watch_add"],
+        showInTelegramMenu: true,
     },
     {
         command: "watch_pause",
         description: "Поставить наблюдение на паузу",
         scope: "owner",
         usage: "/watch_pause <id>",
+        showInTelegramMenu: true,
     },
     {
         command: "watch_resume",
         description: "Возобновить наблюдение",
         scope: "owner",
         usage: "/watch_resume <id>",
+        showInTelegramMenu: true,
     },
     {
         command: "watch_remove",
         description: "Удалить наблюдение",
         scope: "owner",
         usage: "/watch_remove <id>",
+        showInTelegramMenu: true,
     },
     {
         command: "watch_help",
         description: "Справка по настройке промпт-наблюдений",
         scope: "owner",
         usage: "/watch_help",
+        showInTelegramMenu: true,
     },
     {
-        command: "public_mode",
-        description: "Включить или выключить публичный режим в текущей группе",
-        scope: "group",
-        usage: "/public_mode",
+        command: "health_export",
+        description: "Экспорт дневника здоровья за период",
+        scope: "owner",
+        usage: "/health_export [дней]",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "telegram_read",
+        description: "Отметить все сообщения в списке бота прочитанными",
+        scope: "owner",
+        usage: "/telegram_read",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "insights",
+        description: "Паттерны и инсайты по долговременной памяти",
+        scope: "owner",
+        usage: "/insights",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "memory_history",
+        description: "История изменений найденного факта",
+        scope: "owner",
+        usage: "/memory_history <запрос>",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "self_study",
+        description: "Самоизучение возможностей, ограничений и потребностей",
+        scope: "owner",
+        usage: "/self_study [last]",
+        examples: ["/self_study", "/self_study last"],
+        showInTelegramMenu: true,
+    },
+    {
+        command: "budget",
+        description: "Режим экономии AI-бюджета",
+        scope: "owner",
+        usage: "/budget [on|off|status]",
+        examples: ["/budget", "/budget on", "/budget off"],
+        showInTelegramMenu: true,
+    },
+    {
+        command: "ai_consent",
+        description: "Управление согласием на обработку данных AI",
+        scope: "owner",
+        usage: "/ai_consent",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "cancel_photo",
+        description: "Остановить работу над личным снимком",
+        scope: "owner",
+        usage: "/cancel_photo",
+        showInTelegramMenu: true,
+    },
+    {
+        command: 'cancel_deep',
+        description: 'Остановить фоновый разбор вопроса',
+        scope: 'owner',
+        usage: '/cancel_deep',
+        showInTelegramMenu: true,
     },
     {
         command: "group_context",
@@ -204,6 +237,7 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         scope: "owner",
         usage: "/group_context [on|off]",
         examples: ["/group_context", "/group_context off", "/group_context on"],
+        showInTelegramMenu: true,
     },
     {
         command: "group_reply_to_bot",
@@ -211,85 +245,133 @@ export const BOT_COMMANDS: BotCommandDescription[] = [
         scope: "owner",
         usage: "/group_reply_to_bot [on|off]",
         examples: ["/group_reply_to_bot", "/group_reply_to_bot off", "/group_reply_to_bot on"],
-    },
-    {
-        command: "telegram_unread",
-        description: "Непрочитанные сообщения Telegram за 24 часа",
-        scope: "owner",
-        usage: "/telegram_unread",
         showInTelegramMenu: true,
     },
     {
-        command: "telegram_read",
-        description: "Отметить Telegram-сообщения как прочитанные",
+        command: "public_mode",
+        description: "Включить или выключить публичный режим в текущей группе",
+        scope: "group",
+        usage: "/public_mode",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "clear",
+        description: "Очистить историю диалога и сохранить факты",
         scope: "owner",
-        usage: "/telegram_read",
+        usage: "/clear",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "advice_reset",
+        description: "Сбросить оценки и ограничения советов ассистента",
+        scope: "owner",
+        usage: "/advice_reset",
+        showInTelegramMenu: true,
     },
     {
         command: "telegram_reset",
-        description: "Сбросить сохранённые Telegram-сообщения",
+        description: "Удалить все сохранённые ботом сообщения Telegram",
         scope: "owner",
         usage: "/telegram_reset",
+        showInTelegramMenu: true,
     },
     {
-        command: "admin_menu",
-        description: "Административное меню памяти и диагностики",
-        scope: "admin",
-        usage: "/admin_menu",
-    },
-    {
-        command: "memory_stats",
-        description: "Статистика памяти и последние факты",
-        scope: "admin",
-        usage: "/memory_stats",
-    },
-    {
-        command: "memory_search",
-        description: "Ручной поиск по долговременной памяти",
-        scope: "admin",
-        usage: "/memory_search <запрос>",
-    },
-    {
-        command: "memory_cleanup",
-        description: "Очистка старых фактов",
-        scope: "admin",
-        usage: "/memory_cleanup",
-    },
-    {
-        command: "debug_facts",
-        description: "Диагностика извлечения фактов",
-        scope: "admin",
-        usage: "/debug_facts",
-    },
-    {
-        command: "insights",
-        description: "Паттерны и инсайты по долговременной памяти",
+        command: "runtime",
+        description: "Статус последнего запроса и использованные инструменты",
         scope: "owner",
-        usage: "/insights",
+        usage: "/runtime",
+        showInTelegramMenu: true,
     },
     {
         command: "memory_health",
         description: "Отчёт о качестве памяти",
         scope: "owner",
         usage: "/memory_health",
+        showInTelegramMenu: true,
     },
     {
-        command: "memory_repair_contacts",
-        description: "Миграция старых контактных фактов",
+        command: "admin_menu",
+        description: "Административное меню памяти и диагностики",
         scope: "admin",
-        usage: "/memory_repair_contacts",
+        usage: "/admin_menu",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "memory_search",
+        description: "Ручной поиск по долговременной памяти",
+        scope: "admin",
+        usage: "/memory_search <запрос>",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "memory_last_insight",
+        description: "Последнее наблюдение и его источники",
+        scope: "admin",
+        usage: "/memory_last_insight",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "memory_stats",
+        description: "Статистика памяти и последние факты",
+        scope: "admin",
+        usage: "/memory_stats",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "personal_chat_memory_status",
+        description: "Статус изучения личных переписок",
+        scope: "admin",
+        usage: "/personal_chat_memory_status",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "debug_facts",
+        description: "Диагностика извлечения фактов",
+        scope: "admin",
+        usage: "/debug_facts",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "memory_reflection_cleanup",
+        description: "Проверить лишние записи фонового анализа",
+        scope: "admin",
+        usage: "/memory_reflection_cleanup",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "memory_cleanup",
+        description: "Очистка старых фактов",
+        scope: "admin",
+        usage: "/memory_cleanup",
+        showInTelegramMenu: true,
     },
     {
         command: "memory_compress",
         description: "Сжать старые факты домена",
         scope: "admin",
         usage: "/memory_compress <домен>",
+        showInTelegramMenu: true,
     },
     {
-        command: "memory_history",
-        description: "История изменений найденного факта",
-        scope: "owner",
-        usage: "/memory_history <запрос>",
+        command: "memory_consolidate",
+        description: "Запустить обобщение сохранённых фактов",
+        scope: "admin",
+        usage: "/memory_consolidate [домен]",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "memory_repair_contacts",
+        description: "Миграция старых контактных фактов",
+        scope: "admin",
+        usage: "/memory_repair_contacts",
+        showInTelegramMenu: true,
+    },
+    {
+        command: "personal_chat_memory_run",
+        description: "Запустить изучение личных переписок",
+        scope: "admin",
+        usage: "/personal_chat_memory_run",
+        showInTelegramMenu: true,
     },
 ];
 
@@ -521,9 +603,22 @@ export const BOT_CAPABILITIES: BotCapabilityDescription[] = [
     },
 ];
 
-export function getTelegramMenuCommands(): Array<{ command: string; description: string }> {
+// Telegram preserves registry order. The default scope is visible to every chat.
+export type TelegramMenuAudience = "public" | "owner" | "ownerGroup";
+
+function availableToOwner(item: BotCommandDescription) {
+    if (item.command === "ai_consent") return !!process.env.KIRA_TENANT_ID;
+    return item.scope !== "admin" || (config.allowedUserId > 0 && config.adminUserId === config.allowedUserId);
+}
+
+export function getTelegramMenuCommands(audience: TelegramMenuAudience = "public") {
     return BOT_COMMANDS
-        .filter((item) => item.showInTelegramMenu)
+        .filter(item => {
+            if (!item.showInTelegramMenu) return false;
+            if (item.scope === "public") return true;
+            if (item.scope === "group") return audience === "ownerGroup";
+            return audience === "owner" && availableToOwner(item);
+        })
         .map(({ command, description }) => ({ command, description }));
 }
 
@@ -532,20 +627,26 @@ export function getCapabilitiesKnowledgeBase(options: CapabilitiesAnswerOptions 
         ? "Публичный групповой режим: личные owner-only функции недоступны другим участникам."
         : "Личный режим владельца: доступны owner-only функции при наличии нужных настроек.";
 
-    const capabilities = BOT_CAPABILITIES.map((capability) => {
+    const visible = BOT_COMMANDS.filter(item => {
+        if (options.publicMode) return item.scope === "public";
+        return availableToOwner(item);
+    });
+    const names = new Set(visible.map(item => "/" + item.command));
+    const capabilities = BOT_CAPABILITIES.filter(item => !options.publicMode || !item.ownerOnly).map((capability) => {
+        const commands = capability.commands?.filter(usage => !options.publicMode || names.has(usage.split(" ")[0]));
         const lines = [
             `- ${capability.title} [${capability.category}]`,
             `  id: ${capability.id}`,
             `  описание: ${capability.summary}`,
             capability.ownerOnly ? "  доступ: только владелец" : undefined,
             capability.examples.length ? `  как попросить: ${capability.examples.join(" | ")}` : undefined,
-            capability.commands?.length ? `  команды: ${capability.commands.join(", ")}` : undefined,
+            commands?.length ? `  команды: ${commands.join(", ")}` : undefined,
             capability.limitations?.length ? `  ограничения: ${capability.limitations.join(" ")}` : undefined,
         ].filter(Boolean);
         return lines.join("\n");
     }).join("\n");
 
-    const commands = BOT_COMMANDS.map((command) => {
+    const commands = visible.map((command) => {
         const usage = command.usage ? `; использование: ${command.usage}` : "";
         const examples = command.examples?.length ? `; примеры: ${command.examples.join(" | ")}` : "";
         return `- /${command.command}: ${command.description}; доступ: ${command.scope}${usage}${examples}`;

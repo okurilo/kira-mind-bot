@@ -4,6 +4,7 @@ import { Bot } from 'grammy';
 import { config } from '../config';
 import type { BotContext } from '../types';
 import { registerChatGroupCommands } from '../handlers/chatGroupCommands';
+import * as ranking from '../services/groupRanking';
 import * as summary from '../services/groupSummarySettings';
 import * as features from '../services/backgroundFeatureService';
 import * as tracker from '../services/chatGroupTracker';
@@ -32,18 +33,31 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     bot.use(async (ctx, next) => { ctx.session = {} as BotContext['session']; await next(); });
     registerChatGroupCommands(bot);
 
-    let mode: 'off' | 'selected' | 'all' = 'off';
-    let ids: number[] = [];
+    let mode: summary.GroupSummaryMode = 'off';
+    let ids: number[] = [], excluded: number[] = [];
+    let complete = true;
+    let feedbackRows: typeof keys[] | undefined;
     let reading = false, fail = false;
     const catalogue = Array.from({ length: 14 }, (_, index) => ({
-        id: -1000000030000 - index, title: index < 12 ? `Группа ${index}` : 'Друзья', unknownSize: index === 13,
+        id: -1000000030000 - index, title: index < 12 ? `Группа ${index}` : 'Друзья', unknownSize: index === 13, dialog: { id: -1000000030000 - index },
     }));
-    const settings = t.mock.method(summary, 'getGroupSummarySettings', async () => ({ mode, ids }));
+    const settings = t.mock.method(summary, 'getGroupSummarySettings', async () => ({ mode, ids, excluded }));
+    const vote = t.mock.method(summary, 'recordGroupFeedback', async (id: number, chat: number, action: string) => {
+        assert.equal(id, owner);
+        if (action === 'mute') excluded.push(chat);
+        if (action === 'restore') excluded = excluded.filter(item => item !== chat);
+    });
+    const rank = t.mock.method(ranking, 'rankGroups', async (_id: number, dialogs: { id: number }[]) => {
+        assert.deepEqual(dialogs, catalogue.map(item => item.dialog));
+        return catalogue.filter(group => !excluded.includes(group.id)).map(item => ({
+            ...item, title: '<Обсуждения>', reason: 'есть упоминания', category: 'Обращения', score: 60,
+        }));
+    });
     const list = t.mock.method(summary, 'listSummaryGroups', async () => {
         if (fail) throw new Error('private error');
-        return { groups: catalogue, complete: true };
+        return { groups: catalogue, complete };
     });
-    const set = t.mock.method(summary, 'setGroupSummaryMode', async (id: number, value: 'off' | 'selected' | 'all') => {
+    const set = t.mock.method(summary, 'setGroupSummaryMode', async (id: number, value: summary.GroupSummaryMode) => {
         assert.equal(id, owner);
         mode = value;
     });
@@ -58,7 +72,9 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     async function update(data?: string, user = owner, chatId = user) {
         const from = { id: user, is_bot: false, first_name: 'Synthetic' };
         const chat = { id: chatId, type: chatId < 0 ? 'group' : 'private', first_name: 'Synthetic' };
-        const message = { message_id: 10, date: 1, chat, from, text: '/chatgroups',
+        const message = { message_id: 10, date: 1, chat, text: '/chatgroups',
+            from: feedbackRows ? bot.botInfo : from,
+            reply_markup: feedbackRows ? { inline_keyboard: feedbackRows } : undefined,
             entities: [{ type: 'bot_command', offset: 0, length: 11 }] };
         await bot.handleUpdate({ update_id: ++sequence, ...(data ? { callback_query: {
             id: String(sequence), chat_instance: 'test', from, message, data,
@@ -70,16 +86,19 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
         return update(button.callback_data);
     };
 
-    for (const data of [undefined, 'cg:mode:all', 'cg:pick:0', 'cg:choose:1:-1000000030006:1']) {
+    for (const data of [undefined, 'cg:mode:all', 'cg:mode:smart', 'cg:recommend:0', 'cg:excluded:0',
+        'cg:fb:up:-123:0123456789abcdef', 'cg:block:0:-1000000030000:1', 'cg:pick:0', 'cg:choose:1:-1000000030006:1']) {
         await update(data, owner + 1);
         await update(data, owner, -100);
         await update(data, owner + 1, owner);
     }
     assert.equal(screen, '');
-    for (const op of [settings, list, set, toggle]) assert.equal(op.mock.callCount(), 0);
+    for (const op of [settings, list, set, toggle, rank, vote]) assert.equal(op.mock.callCount(), 0);
 
     await update();
     assert.match(screen, /✓ Выкл/);
+    assert.match(screen, /до 20 групп/);
+    assert.match(screen, /за два часа/);
     assert.match(screen, /Фоновое чтение Telegram/);
     assert.match(screen, /подборки с включённым отслеживанием/);
     assert.match(screen, /\/topics/);
@@ -131,6 +150,58 @@ test('/chatgroups exposes the private owner menu, persists separate modes and pa
     assert.match(screen, /Новая группа/);
     await click('Назад к режимам');
     assert.match(screen, /✓ Выкл/);
+    complete = false;
+    await click('Посмотреть рекомендации');
+    assert.equal(mode, 'off');
+    assert.match(screen, /предварительный просмотр/);
+    assert.match(screen, /есть упоминания/);
+    assert.doesNotMatch(screen, /<Обсуждения>/);
+    complete = true;
+    await click('Обновить рекомендации');
+    await click('▶️');
+    await click('6 · Закрепить');
+    assert.deepEqual(ids, [catalogue[2].id, catalogue[5].id]);
+    await click('🔕 Исключить');
+    assert.deepEqual(excluded, [catalogue[5].id]);
+    await click('Включить умный выбор');
+    assert.equal(mode, 'smart');
+    assert.match(screen, /Выбрать группы · 1/);
+    fail = true;
+    await click('Исключения');
+    await click('Вернуть');
+    assert.deepEqual(excluded, []);
+    fail = false;
+    await click('Назад к режимам');
+    await click('Выбрать группы');
+    await click('Исключить группы');
+    await click('Группа 2');
+    assert.deepEqual(excluded, [catalogue[2].id]);
+    await click('Группа 2');
+    assert.deepEqual(excluded, []);
+    const token = '0123456789abcdef';
+    const row = (id: number) => ['up', 'down', 'mute'].map(action => ({
+        text: action, callback_data: `cg:fb:${action}:${id}:${token}`,
+    }));
+    const first = row(catalogue[1].id);
+    const second = row(catalogue[2].id);
+    const before = vote.mock.callCount();
+    await update(first[0].callback_data);
+    feedbackRows = [first, second];
+    await update(row(-123)[0].callback_data);
+    await update(first[0].callback_data, owner + 1);
+    assert.equal(vote.mock.callCount(), before);
+    await update(first[0].callback_data);
+    assert.equal(keys[0].text, '✓ up');
+    assert.deepEqual(keys.slice(3), second);
+    await update(first[1].callback_data);
+    await update(second[2].callback_data);
+    assert.deepEqual(vote.mock.calls.slice(before).map(c => c.arguments), [
+        [owner, catalogue[1].id, 'up', token], [owner, catalogue[1].id, 'down', token],
+        [owner, catalogue[2].id, 'mute', token],
+    ]);
+    assert.deepEqual(excluded, [catalogue[2].id]);
+    assert.deepEqual(keys.slice(0, 3), first);
+
 });
 
 test('owner commands interrupt collection editing before any writes, including explicit opt-out', async t => {

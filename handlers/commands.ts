@@ -482,7 +482,7 @@ bot.command("group_reply_to_bot", async (ctx) => {
 bot.command("help", async (ctx) => {
     const rawText = ctx.message?.text || "";
     const topic = rawText.replace(/^\/help(?:@\w+)?/i, "").trim();
-    const publicMode = ctx.chat?.type !== "private" && !ctx.session?.isAllowedUser;
+    const publicMode = ctx.chat?.type !== "private" || ctx.from?.id !== config.allowedUserId;
 
     if (!topic) {
         await sendStructuredBlocks(ctx, ctx.chat!.id, buildHelpOverviewBlocks(BOT_CAPABILITIES, publicMode));

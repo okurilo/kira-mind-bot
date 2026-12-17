@@ -1,5 +1,5 @@
 import { Api, TelegramClient } from "telegram";
-import { NewMessage, Raw } from "telegram/events";
+import { NewMessage, type NewMessageEvent, Raw } from "telegram/events";
 import { MessageHistory } from "../types";
 import { BotContext } from "../types";
 import { MessageClassification, ProcessingResult } from "../orchestrator";
@@ -34,6 +34,7 @@ import { persistSessionNow } from "../services/SessionStorage";
 import { createIncomingTelegramQueue, type IncomingTelegramQueueJob } from "../services/IncomingTelegramQueue";
 import { getGramJsForwardSource } from "../utils/forwardedMessage";
 import { getLocalTelegramReplyId } from "../utils/telegramMessageReply";
+import { telegramDialogScope } from "../utils/telegramDialogScope";
 import { telegramAdviceSource } from "../utils/telegramAdviceSource";
 
 
@@ -631,6 +632,26 @@ async function handleOutgoingMessage(event: { message?: TelegramMessageLike; isP
     }
 }
 
+// Use only the update's cached metadata. The tracker rechecks access and fetches
+// the authoritative messages after debouncing. No group text enters the DM queue.
+async function handleLiveGroupSignal(client: TelegramClient, event: NewMessageEvent): Promise<void> {
+    const message = event.message;
+    if (!message || message.out || message.post || message.fwdFrom) return;
+    const id = Number(message.chatId);
+    if (!Number.isSafeInteger(id) || id >= 0 || !Number.isSafeInteger(message.id) || message.id <= 0) return;
+    const sender = message.sender;
+    if (sender && 'bot' in sender && sender.bot) return;
+    const scope = telegramDialogScope({
+        id, isGroup: event.isGroup ?? message.isGroup, isChannel: event.isChannel, entity: message.chat,
+    });
+    if (scope !== 'smallGroup' && scope !== 'unknownGroup') return;
+    const tracker = await import('../services/chatGroupTracker');
+    if (!tracker.isTrackedGroup(id) || !await isBackgroundFeatureEnabled('chatGroupTracking')) return;
+    const { hasUrgentSignal } = await import('./trackingAnalysisAgent');
+    if (listeningClient !== client || !isCurrentTelegramClient(client)) return;
+    if (message.message && hasUrgentSignal(message.message)) tracker.requestUrgentGroupReview(id, message.id);
+}
+
 function handleReadHistoryUpdate(update: Api.UpdateReadHistoryInbox): void {
     const chatId = toNumberId(getTelegramPeerUserId(update.peer));
     if (chatId === undefined) return;
@@ -650,9 +671,11 @@ export async function subscribeToNewMessages(): Promise<void> {
 
     telegramClient.addEventHandler(
         (event) => {
-            if (listeningClient === telegramClient && event.isPrivate) {
-                handleIncomingMessageEvent(event);
-            }
+            if (listeningClient !== telegramClient) return;
+            if (event.isPrivate) return handleIncomingMessageEvent(event);
+            return handleLiveGroupSignal(telegramClient, event).catch(() => {
+                devLog('[chatGroupTracker] Live signal unavailable');
+            });
         },
         new NewMessage({ incoming: true })
     );
