@@ -96,3 +96,44 @@ test('PostgreSQL grants all only on a paired write and serializes concurrent sel
         await admin.destroy();
     }
 });
+
+test('picker orders by message time and shares only successful scans for the current client', async t => {
+    let scans = 0;
+    const group = (id: number, title: string) => ({ id, title, isGroup: true, entity: { participantsCount: 3 } });
+    const first = { getDialogs: async () => {
+        if (++scans === 1) throw Error('offline');
+        return [
+            { ...group(-1, 'A'), pinned: true, date: 1 },
+            { ...group(-2, 'Z'), message: { date: 9 } },
+            { ...group(-3, 'B'), date: 4 },
+        ];
+    } };
+    let active: unknown = first;
+    const init = t.mock.method(telegram, 'initTelegramClient', async () => active as any);
+    t.mock.method(telegram, 'isCurrentTelegramClient', (client: unknown) => active === client);
+    await assert.rejects(listSummaryGroups(), /offline/);
+    const results = await Promise.all([listSummaryGroups(), listSummaryGroups()]);
+    const calls = init.mock.callCount();
+    for (const groups of [...results, await listSummaryGroups()]) {
+        assert.deepEqual(groups.map(g => g.id), [-2, -3, -1]);
+    }
+    assert.equal(init.mock.callCount(), calls);
+    assert.equal(scans, 2);
+    active = { getDialogs: async () => [] };
+    assert.deepEqual(await listSummaryGroups(), []);
+});
+
+test('picker bounds cold initialization but keeps the result for retry', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let connect!: (client: unknown) => void;
+    const client = { getDialogs: async () => [] };
+    const init = t.mock.method(telegram, 'initTelegramClient', () => new Promise(resolve => { connect = resolve; }));
+    t.mock.method(telegram, 'isCurrentTelegramClient', (candidate: unknown) => candidate === client);
+    const pending = assert.rejects(listSummaryGroups(), /timeout/);
+    t.mock.timers.tick(8_000);
+    await pending;
+    connect(client);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await listSummaryGroups(), []);
+    assert.equal(init.mock.callCount(), 1);
+});

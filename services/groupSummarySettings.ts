@@ -5,7 +5,7 @@ import { BotSettingEntity } from '../entity/BotSettingEntity';
 import { scopedBotKey } from '../utils/botIdentity';
 import { telegramDialogScope } from '../utils/telegramDialogScope';
 import { cacheBackgroundFeaturePreferences } from './backgroundFeatureService';
-import { initTelegramClient } from './telegram';
+import { initTelegramClient, isCurrentTelegramClient } from './telegram';
 
 export type GroupSummaryMode = 'off' | 'selected' | 'all';
 export interface GroupSummarySettings { mode: GroupSummaryMode; ids: number[]; epoch?: number }
@@ -59,10 +59,48 @@ export async function toggleSummaryGroup(owner: number, id: number, selected: bo
     });
 }
 
-export async function listSummaryGroups() {
+type Client = NonNullable<Awaited<ReturnType<typeof initTelegramClient>>>;
+type SummaryGroup = { id: number; title: string; unknownSize?: boolean };
+const catalogueTtl = 60_000;
+let catalogue: { client: Client; expires: number; groups: Promise<SummaryGroup[]> } | undefined;
+
+export async function listSummaryGroups(): Promise<SummaryGroup[]> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        // Keep the scan alive so a retry can use its result.
+        return await Promise.race([
+            getCatalogue(),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(Error('Telegram catalogue timeout')), 8_000);
+            }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function getCatalogue(): Promise<SummaryGroup[]> {
+    // Even initializing a connected client normally requires an authorization RPC.
+    if (catalogue && catalogue.expires > Date.now() && isCurrentTelegramClient(catalogue.client)) {
+        return catalogue.groups;
+    }
     const client = await initTelegramClient({ preloadContacts: false });
     if (!client) throw Error('Telegram unavailable');
-    const groups = new Map<number, { id: number; title: string; unknownSize?: boolean }>();
+    if (catalogue?.client === client && catalogue.expires > Date.now()) return catalogue.groups;
+    const entry = { client, expires: Date.now() + catalogueTtl, groups: loadGroups(client) };
+    catalogue = entry;
+    try {
+        const groups = await entry.groups;
+        entry.expires = Date.now() + catalogueTtl;
+        return groups;
+    } catch (error) {
+        if (catalogue === entry) catalogue = undefined;
+        throw error;
+    }
+}
+
+async function loadGroups(client: Client): Promise<SummaryGroup[]> {
+    const groups = new Map<number, SummaryGroup & { date: number }>();
     for (const dialog of await client.getDialogs({})) {
         const id = Number(dialog.id);
         if (!validId(id)) continue;
@@ -70,7 +108,11 @@ export async function listSummaryGroups() {
         // No history reads in the picker. The tracker verifies size before fetching messages.
         const unknownSize = scope === 'unknownGroup' && Boolean(dialog.isChannel && dialog.inputEntity);
         if (scope !== 'smallGroup' && !unknownSize) continue;
-        groups.set(id, { id, title: dialog.title || dialog.name || 'Без названия', unknownSize });
+        const date = dialog.message?.date ?? dialog.date ?? 0;
+        if ((groups.get(id)?.date ?? -1) > date) continue;
+        groups.set(id, { id, date, title: dialog.title || dialog.name || 'Без названия', unknownSize });
     }
-    return [...groups.values()].sort((a, b) => a.title.localeCompare(b.title, 'ru') || a.id - b.id);
+    return [...groups.values()]
+        .sort((a, b) => b.date - a.date || a.title.localeCompare(b.title, 'ru') || a.id - b.id)
+        .map(({ date, ...group }) => group);
 }

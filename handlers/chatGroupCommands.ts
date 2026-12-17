@@ -9,6 +9,7 @@ import { config } from '../config';
 import { getBotGenderedText } from '../persona';
 import { esc, heading, list, paragraph, footer, RichBlock, sendStructured, editStructuredCtx } from '../utils/richMessage';
 
+const SUMMARY_PAGE_SIZE = 12;
 const ITEMS_PER_PAGE = 5;
 const TRACKING_SCOPE = 'В режиме «Выбранные» учитываются и отмеченные подборки. Для подборки нужно точное уникальное название чата. Сводки доступны для групп до 999 участников.';
 const MODE_LABELS = { off: 'Выкл', selected: 'Выбранные', all: 'Все подходящие' } as const;
@@ -21,6 +22,8 @@ async function summaryMenu(owner: number) {
     const [{ mode, ids }, reading] = await Promise.all([
         getGroupSummarySettings(owner), isBackgroundFeatureEnabled('telegramReading'),
     ]);
+    // Warm the same catalogue the picker uses while the owner reads the menu.
+    if (reading) void listSummaryGroups().catch(() => undefined);
     const blocks: RichBlock[] = [
         heading('Сводки из групп', 3),
         paragraph(`Режим · <b>${MODE_LABELS[mode]}</b>`),
@@ -44,13 +47,13 @@ async function summaryMenu(owner: number) {
 
 type Catalogue = Awaited<ReturnType<typeof listSummaryGroups>>;
 function picker(groups: Catalogue, requested: number, settings: Awaited<ReturnType<typeof getGroupSummarySettings>>, unavailable: boolean) {
-    const pages = Math.max(1, Math.ceil(groups.length / ITEMS_PER_PAGE));
+    const pages = Math.max(1, Math.ceil(groups.length / SUMMARY_PAGE_SIZE));
     const page = Math.min(requested, pages - 1);
-    const start = page * ITEMS_PER_PAGE;
-    const visible = groups.slice(start, start + ITEMS_PER_PAGE);
+    const start = page * SUMMARY_PAGE_SIZE;
+    const visible = groups.slice(start, start + SUMMARY_PAGE_SIZE);
     const blocks: RichBlock[] = [
         heading('Группы для сводок', 3),
-        paragraph(`Режим · <b>${MODE_LABELS[settings.mode]}</b>. Выбор сохраняется сразу и действует в режиме «Выбранные». Подборки с отслеживанием учитываются отдельно.`),
+        paragraph(`Режим · <b>${MODE_LABELS[settings.mode]}</b>. Сначала группы с недавними сообщениями. Выбор сохраняется сразу и действует в режиме «Выбранные». Подборки с отслеживанием учитываются отдельно.`),
     ];
     if (unavailable) blocks.push(paragraph('Эта группа больше недоступна. Список обновлён.'));
     if (!visible.length) blocks.push(paragraph('Подходящих групп пока нет.'));
@@ -154,7 +157,8 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
     });
 
     bot.callbackQuery(/^cg:(?:summary|mode:(off|selected|all))$/, async ctx => {
-        await ctx.answerCallbackQuery();
+        // Telegram may expire the acknowledgement while earlier updates are processing.
+        void ctx.answerCallbackQuery().catch(() => undefined);
         const owner = config.allowedUserId;
         const mode = ctx.match[1];
         if (mode === 'off' || mode === 'selected' || mode === 'all') {
@@ -166,15 +170,16 @@ export function registerChatGroupCommands(bot: Bot<BotContext>) {
     });
 
     bot.callbackQuery(/^cg:(?:pick:(\d{1,6})|choose:(\d{1,6}):(-?\d{1,16}):([01]))$/, async ctx => {
-        await ctx.answerCallbackQuery();
+        // Telegram may expire the acknowledgement while earlier updates are processing.
+        void ctx.answerCallbackQuery().catch(() => undefined);
         const owner = config.allowedUserId;
         const page = Number(ctx.match[1] ?? ctx.match[2]);
         let groups: Catalogue;
         try {
             groups = await listSummaryGroups();
         } catch {
-            await editStructuredCtx(ctx, [paragraph('Не удалось получить группы. Проверь подключение личного Telegram.')], {
-                replyMarkup: new InlineKeyboard().text('Повторить', `cg:pick:${page}`).row().text('Назад к режимам', 'cg:summary'),
+            await editStructuredCtx(ctx, [paragraph('Список групп пока недоступен. Повтори действие через несколько секунд.')], {
+                replyMarkup: new InlineKeyboard().text('Повторить', ctx.match[0]).row().text('Назад к режимам', 'cg:summary'),
             });
             return;
         }
