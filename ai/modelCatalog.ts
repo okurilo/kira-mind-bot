@@ -28,6 +28,10 @@ export const AI_MODEL_CATALOG: Readonly<Record<string, AiModelCatalogEntry>> = {
         maxContextTokens: 1050000, maxOutputTokens: 128000,
         supportsReasoning: true, supportsCaching: true, preferredApi: 'responses',
     },
+    'openai:gpt-6.2-sol': {
+        provider: 'openai', model: 'gpt-6.2-sol', modalities: ['text', 'vision'],
+        supportsReasoning: true, supportsCaching: true, preferredApi: 'responses',
+    },
     'openai:gpt-5.4': {
         provider: 'openai',
         model: 'gpt-5.4',

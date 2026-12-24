@@ -130,7 +130,7 @@ function buildFixedModelPlan(raw, { vars, memoryProfileName }) {
     if (ref.provider === 'lmstudio') continue;
     const cap = outputTokenLimits[task];
     if (cap) ref.generation = { ...ref.generation, maxTokens: cap, reasoningEffort: ref.generation?.reasoningEffort || 'none' };
-    if (ref.provider === 'openai' && /^gpt-6(?:\.1)?-(?:luna|sol)$/.test(ref.model)) {
+    if (ref.provider === 'openai' && ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol'].includes(ref.model)) {
       const thinking = ['complexReasoning', 'memoryConsolidation'].includes(task);
       if (thinking && preferences.quality !== 'standard') ref.generation = { ...ref.generation,
         reasoningEffort: preferences.quality === 'maximum' ? 'high' : 'medium' };

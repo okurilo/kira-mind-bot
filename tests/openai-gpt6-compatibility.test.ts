@@ -35,7 +35,7 @@ test('Sol uses low instead of unsupported none and removes incompatible sampling
 
 test('reasoning Chat Completions rejects native tools before dispatch while the JSON planner remains compatible', async t => {
     const network = t.mock.method(openaiProviderAdapter.client.chat.completions, 'create', async () => { throw new Error('Must not send an unsupported request'); });
-    for (const model of ['gpt-6.1-sol', 'gpt-6-luna']) {
+    for (const model of ['gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6-luna']) {
         await assert.rejects(openaiProviderAdapter.createChatCompletion(model, { messages, tools, reasoning_effort: 'low' }), /Responses API/);
     }
     assert.equal(network.mock.callCount(), 0);
@@ -91,7 +91,21 @@ test('Responses receives task-specific reasoning for both cloud models', async t
     t.mock.method(openaiProviderAdapter.client.responses, 'create', async (body: any) => { calls.push(body); return { output: [] } as any; });
     await runWithChannelPreset('gpt-balanced', () => createResponseForTask('webSearchReasoning', { input: 'Synthetic', tools: [{ type: 'web_search_preview' }], max_output_tokens: 2048 }));
     await runWithChannelPreset('gpt-max', () => createResponseForTask('webSearchReasoning', { input: 'Synthetic', tools: [{ type: 'web_search_preview' }], max_output_tokens: 2048, temperature: 0.7 }));
-    assert.deepEqual(calls.map(body => [body.model, body.reasoning?.effort, body.max_output_tokens]), [['gpt-6-luna', 'none', 2048], ['gpt-6.1-sol', 'low', 2048]]);
+    assert.deepEqual(calls.map(body => [body.model, body.reasoning?.effort, body.max_output_tokens]), [['gpt-6-luna', 'none', 2048], ['gpt-6.2-sol', 'low', 2048]]);
     assert.ok(calls.every(body => body.tools[0].type === 'web_search_preview'));
     assert.equal(calls[1].temperature, undefined);
+});
+
+test('maximum profile normalizes Sol 6.2 chat requests and respects smaller caller limits', async t => {
+    t.mock.method(usage, 'logAiUsage', async () => {});
+    const calls: any[] = [];
+    t.mock.method(openaiProviderAdapter.client.chat.completions, 'create', async (body: any) => {
+        calls.push(body);
+        return { choices: [{ message: { content: 'Synthetic answer' } }] } as any;
+    });
+    await runWithChannelPreset('gpt-max', () => createChatCompletionForTask('conversation', {
+        messages, temperature: 0.7, max_tokens: 1024,
+    }));
+    assert.deepEqual(calls.map(body => [body.model, body.reasoning_effort, body.max_completion_tokens, body.max_tokens, body.temperature]),
+        [['gpt-6.2-sol', 'low', 1024, undefined, undefined]]);
 });

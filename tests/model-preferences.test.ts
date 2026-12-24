@@ -21,7 +21,7 @@ test('three quality levels increase model capacity and ceilings while keeping th
     const plans = ['standard', 'high', 'maximum'].map(quality => buildModelPlan({ quality }, resources()));
     for (const [index, plan] of plans.entries()) {
         assert.equal(plan.version, 4);
-        assert.equal(plan.models.complexReasoning.model, index === 0 ? 'gpt-6-luna' : 'gpt-6.1-sol');
+        assert.equal(plan.models.complexReasoning.model, ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol'][index]);
         assert.equal(plan.models.complexReasoning.generation?.reasoningEffort, ['low', 'medium', 'high'][index]);
         assert.equal(plan.models.fastDialogue.model, 'gpt-6-luna');
         assert.equal(plan.models.fastDialogue.generation?.reasoningEffort, 'none');
@@ -274,4 +274,11 @@ test('Custom uses exactly one declared provider and rejects models from other pr
     for (const task of TEXT_TASKS) legacy.models[task].allowFallback = false;
     legacy.models.conversation = { provider: 'gemini', model: 'gemini-3.6-flash', allowFallback: false };
     assert.deepEqual(parseModelPolicy(legacy), legacy);
+});
+
+test('stored maximum policies preserve Sol 6.1 when fresh maximum plans move to Sol 6.2', () => {
+    const plan = buildModelPlan({ quality: 'maximum' }, resources());
+    const previous = JSON.stringify(plan).split('gpt-6.2-sol').join('gpt-6.1-sol');
+    assert.equal(parseModelPolicy(previous)?.models.conversation.model, 'gpt-6.1-sol');
+    assert.equal(plan.models.conversation.model, 'gpt-6.2-sol');
 });

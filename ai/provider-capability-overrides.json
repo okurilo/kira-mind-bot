@@ -41,6 +41,11 @@
       "supportsEmbedding": false,
       "supportsTranscription": false
     },
+    "gpt-6.2-sol": {
+      "supportsReasoningEffort": true,
+      "supportsEmbedding": false,
+      "supportsTranscription": false
+    },
     "gpt-6.1-sol": {
       "supportsReasoningEffort": true,
       "supportsEmbedding": false,
