@@ -643,6 +643,8 @@ async function runProactiveCycle(bot: Bot<BotContext>): Promise<void> {
     }
 
     const chatId = await getProactiveChatId();
+    // Generation and attribution review can span a settings change or the quiet-hours boundary.
+    if (!await isBackgroundFeatureEnabled('kiraLife') || inQuietHours(new Date())) return;
     const sent = await (await import('./productAnalytics')).sendProactiveWithAnalytics(bot, chatId, proactive.message, 'conversation');
 
     lastSentAt = Date.now();

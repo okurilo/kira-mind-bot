@@ -55,13 +55,25 @@ async function update<T>(owner: number, mutate: (queue: Queue) => T): Promise<T>
     });
 }
 
+function trimPending(queue: Queue) {
+    // Drop the oldest item in the lowest available tier. Eviction is not delivery.
+    while (queue.pending.length > 128) {
+        const index = ['evening', 'important', 'urgent']
+            .map(priority => queue.pending.findIndex(event => event.priority === priority))
+            .find(i => i >= 0) ?? 0;
+        const [removed] = queue.pending.splice(index, 1);
+        const id = token(removed);
+        queue.seen = queue.seen.filter(item => item.token !== id);
+    }
+}
+
 export async function enqueueGroupEvent(owner: number, event: GroupEvent): Promise<void> {
     await update(owner, queue => {
         const id = token(event);
         if (queue.seen.some(item => item.token === id) || queue.pending.some(item => token(item) === id)) return;
         queue.pending.push(event);
-        queue.pending = queue.pending.slice(-128);
         queue.seen.push({ token: id, at: event.at, signals: event.signals });
+        trimPending(queue);
         queue.seen = queue.seen.slice(-512);
     });
 }
@@ -109,16 +121,28 @@ function claim(queue: Queue, now: number, quiet: boolean, hour: number, liveIds?
 
 export async function flushGroupEvents(bot: Bot<BotContext>, owner: number, now: number,
     allowed: (event: GroupEvent) => Promise<boolean>, current: () => boolean = () => true,
-    liveIds?: ReadonlySet<number>): Promise<void> {
+    liveIds?: ReadonlySet<number>): Promise<GroupEvent['priority'] | undefined> {
     const { hour } = getZonedDateTimeParts(new Date(now));
     const quiet = quietHour(hour);
-    const batch = await update(owner, queue => claim(queue, now, quiet, hour, liveIds));
+    const { batch, previous } = await update(owner, queue => {
+        const { lastSent, lastImportant, lastEvening } = queue;
+        return { batch: claim(queue, now, quiet, hour, liveIds), previous: { lastSent, lastImportant, lastEvening } };
+    });
+    function release(queue: Queue) {
+        // Preserve the previous real delivery and any newer concurrent claim.
+        if (queue.lastSent === now) queue.lastSent = previous.lastSent;
+        if (batch[0].priority === 'important' && queue.lastImportant === now) queue.lastImportant = previous.lastImportant;
+        if (batch[0].priority === 'evening' && queue.lastEvening === now) queue.lastEvening = previous.lastEvening;
+    }
     if (!batch.length) return;
     let attempted = false;
+    const approved: GroupEvent[] = [];
     try {
-        const approved: GroupEvent[] = [];
         for (const event of batch) if (await allowed(event)) approved.push(event);
-        if (!approved.length || owner !== config.allowedUserId || !current()) return;
+        if (!approved.length || owner !== config.allowedUserId || !current()) {
+            await update(owner, release);
+            return;
+        }
         const blocks: RichBlock[] = [heading(labels[approved[0].priority], 2)];
         const keyboard = new InlineKeyboard();
         approved.forEach((event, index) => {
@@ -134,17 +158,17 @@ export async function flushGroupEvents(bot: Bot<BotContext>, owner: number, now:
         await sendStructured(bot.api, owner, blocks, {
             fallbackOnlyOnRejection: true, replyMarkup: keyboard, disableNotification: quiet,
         });
+        return approved[0].priority;
     } catch (error) {
         // Telegram may have delivered an ambiguous transport failure. Only retry a
         // pre-send failure or an explicit rate limit, and re-check consent then.
         const api = error as { error_code?: number; parameters?: { retry_after?: number } };
         if (!attempted || api?.error_code === 429) {
             await update(owner, queue => {
-                queue.pending.unshift(...batch);
+                queue.pending.unshift(...(attempted ? approved : batch));
+                trimPending(queue);
+                release(queue);
                 queue.retryAfter = now + Math.max(60, api?.parameters?.retry_after ?? 0) * 1000;
-                if (queue.lastSent === now) delete queue.lastSent;
-                if (batch[0].priority === 'important' && queue.lastImportant === now) delete queue.lastImportant;
-                if (batch[0].priority === 'evening' && queue.lastEvening === now) delete queue.lastEvening;
             });
         }
         throw error;

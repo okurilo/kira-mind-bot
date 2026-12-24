@@ -291,6 +291,24 @@ test('Plaud browser consent is session-bound and enables only real read tools wi
     assert.deepEqual(tools.tools.map(tool => tool.name), ['get_transcript']);
     assert.equal(refreshes, 1);
     assert.equal(JSON.parse(await readFile(tokenFile, 'utf8')).refresh, 'synthetic-refresh-rotated');
+    // A competing process finishes rotation precisely when the waiter checks the lock.
+    const lockFile = path.join(directory, grant, 'refresh.lock');
+    const rotated = await readFile(tokenFile, 'utf8');
+    await writeFile(tokenFile, JSON.stringify({ ...token, expiresAt: 0 }));
+    await writeFile(lockFile, '');
+    const fs = require('node:fs/promises');
+    const realStat = fs.stat;
+    const lockCheck = t.mock.method(fs, 'stat', async (filePath: string, ...args: unknown[]) => {
+        if (filePath === lockFile) {
+            await writeFile(tokenFile, rotated);
+            await rm(lockFile);
+        }
+        return realStat(filePath, ...args);
+    });
+    try {
+        assert.deepEqual((await runtime.listTools('plaud')).tools.map(tool => tool.name), ['get_transcript']);
+        assert.equal(refreshes, 1);
+    } finally { lockCheck.mock.restore(); }
     await assert.rejects(() => runtime.callTool('plaud', 'delete_file', {}, 'external'));
     const reconnected = await request('finish', await start(unrelated.revision));
     assert.equal(reconnected.status, 200);

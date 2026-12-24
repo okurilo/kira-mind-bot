@@ -282,10 +282,7 @@ async function review(bot: Bot<BotContext>, now: number, live?: number[]) {
                 text: result.notificationText, reason: result.reason, priority: result.priority,
             });
             cursor.seen = latest;
-            if (result.priority === 'urgent') {
-                nextDelivery = now + DELIVERY_INTERVAL_MS;
-                break;
-            }
+            if (result.priority === 'urgent') break;
         } catch {
             console.warn('[chatGroupTracker] Group review unavailable');
         }
@@ -294,12 +291,13 @@ async function review(bot: Bot<BotContext>, now: number, live?: number[]) {
     await saveGroupCursors(owner, {
         at: now, epoch: settings.epoch, selectionEpoch: settings.selectionEpoch, entries: [...cursors],
     });
-    await flushGroupEvents(bot, owner, now, async event => {
+    const delivered = await flushGroupEvents(bot, owner, now, async event => {
         if (event.epoch !== settings.epoch || revision !== selectionRevision) return false;
         if (!selected.has(event.id) || (readThrough.get(event.id) ?? 0) >= event.messageId) return false;
         if (!await verifySize(event.id)) return false;
         return await stillSelected(owner, event.id, event.title, event.groupId) && revision === selectionRevision;
     }, () => revision === selectionRevision, live ? selected : undefined);
+    if (delivered === 'urgent' && revision === selectionRevision) nextDelivery = now + DELIVERY_INTERVAL_MS;
 }
 
 function scheduleNext(): void {

@@ -458,3 +458,61 @@ test('недоступные диалоги не вытесняют свежее
     const next = await f.prepare([]);
     assert.deepEqual(next?.entries.map(e => e.chatId), [item().chatId]);
 });
+
+test('таймаут без квитанции допускает повтор после проверки на следующий день и блокирует старую клавиатуру', async t => {
+    const f = fixture(t);
+    const report = await f.prepare([item()]);
+    assert.ok(report);
+    f.failSend();
+    await assert.rejects(sendInbox(f.api, report));
+    assert.equal(await f.prepare([item()]), undefined);
+    f.onDay(6);
+    const replacement = await f.prepare([]);
+    assert.equal(replacement?.entries[0].openAction, item().openAction);
+    assert.notEqual(replacement?.id, report.id);
+    const [old] = f.sent;
+    await f.click(old, button(old, /Закрыть/), { original: true });
+    assert.match(JSON.stringify(f.answers.at(-1)), /Уже обработано/);
+    assert.equal(await f.prepare([item()]), undefined);
+});
+
+test('изменение переписки не погашает отложенное дело общей мыслью до подтверждения нового действия', async t => {
+    const f = fixture(t);
+    const old = await f.send([item({ anchorId: 101 })]);
+    await f.click(old, button(old, /Отложить/));
+    f.onDay(6);
+    f.addMessage(103);
+    assert.equal(await f.prepare([item({ anchorId: 101, openAction: undefined })]), undefined);
+    f.onDay(7);
+    const replacement = await f.prepare([item({ anchorId: 101, openAction: 'Новое действие', reviewedIds: [101, 102, 103] })]);
+    assert.ok(replacement);
+    assert.equal(replacement.entries[0].openAction, 'Новое действие');
+    await assert.rejects(sendInbox(undefined, replacement));
+    f.onDay(8);
+    assert.equal((await f.prepare([]))?.entries[0].openAction, 'Новое действие');
+});
+
+test('без подтверждения изменившегося дела появляется только безопасная проверка с закрытием', async t => {
+    const f = fixture(t);
+    const old = await f.send([item()]);
+    await f.click(old, button(old, /Отложить/));
+    f.onDay(6);
+    f.addMessage(103);
+    assert.equal(await f.prepare([]), undefined);
+    assert.equal(await f.prepare([]), undefined);
+    f.onDay(7);
+    const check = await f.send([]);
+    const html = rich.renderRichHtml(check.blocks);
+    assert.match(html, /Переписка изменилась. Проверь актуальность/);
+    assert.doesNotMatch(html, /макет|часы работы/);
+    assert.equal(check.buttons.length, 1);
+    const done = button(check, /Закрыть/);
+    await f.click(check, done.replace(/:done$/, ':time'));
+    assert.equal(f.saved.size, 0);
+    assert.deepEqual(f.edits.at(-1)?.buttons, check.buttons);
+    assert.match(JSON.stringify(f.answers.at(-1)), /Проверь актуальность/);
+    await f.click(check, done);
+    assert.match(rich.renderRichHtml(f.edits.at(-1)!.blocks), /Закрыто/);
+    f.onDay(8);
+    assert.equal(await f.prepare([item()]), undefined);
+});

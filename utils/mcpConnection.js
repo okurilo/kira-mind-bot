@@ -61,9 +61,14 @@ async function plaudHeaders(config, signal) {
             if (error.code !== 'EEXIST') throw error;
             // Another process may be rotating the same refresh token. Never reuse it.
             for (let wait = 0; wait < 50; wait++) {
+                // The writer renames tokens.json before removing the lock. Read after
+                // checking the lock so its disappearance cannot hide a completed refresh.
+                const locked = await fs.stat(lockPath).catch(error => {
+                    if (error.code !== 'ENOENT') throw error;
+                });
                 const updated = await read();
                 if (updated.expiresAt > Date.now() && (updated.access !== saved.access || updated.expiresAt !== saved.expiresAt)) return headers(updated);
-                if (!await fs.stat(lockPath).catch(() => undefined)) break;
+                if (!locked) break;
                 await pause(200, undefined, { signal });
             }
             throw new Error('Plaud refresh did not complete');
