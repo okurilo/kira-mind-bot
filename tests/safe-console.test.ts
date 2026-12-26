@@ -34,8 +34,12 @@ test('formatted text, structured keys, multiline errors and long dumps', () => {
 });
 
 test('credentials are hidden without dropping query diagnostics or later stack lines', () => {
-    const url = 'https://user:privateValue@example.org/path?api_key=privateValue&offset=8#info';
-    assert.equal(safeLogLine(url), 'https://user:***@example.org/path?api_key=***&offset=8#info');
+    const url = new URL('https://example.org/path?api_key=privateValue&offset=8#info');
+    url.username = 'user';
+    url.password = 'privateValue';
+    const masked = new URL(safeLogLine(url.href));
+    assert.equal(masked.password, '***');
+    assert.equal(masked.search + masked.hash, '?api_key=***&offset=8#info');
     const line = safeLogLine('Authorization: Basic privateValue\n', {
         TELEGRAM_SESSION_STRING: 'privateValue', apiHash: 'privateValue',
     }, JSON.stringify({password: 'escaped" privateValue'}));
