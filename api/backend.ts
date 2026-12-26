@@ -74,6 +74,8 @@ export class BotApiBackend implements ApiBackend {
         this.actions = new ApiActionTokens(options.token, options.ownerId);
         this.botInfo = bot.botInfo;
         this.dispatcher = new Bot<BotContext>(config.botToken, { botInfo: this.botInfo });
+        // Some reminder callbacks use the dispatcher directly instead of ctx.api.
+        this.dispatcher.api.config.use(...bot.api.config.installedTransformers());
         registerProductAnalytics(this.dispatcher);
         registerDialogueLifecycle(this.dispatcher);
         registerCallback(this.dispatcher);

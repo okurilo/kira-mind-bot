@@ -1,3 +1,4 @@
+import { ownerOnlyEnabled } from "../services/telegramCommunication";
 import { Api, TelegramClient } from "telegram";
 import { NewMessage, type NewMessageEvent, Raw } from "telegram/events";
 import { MessageHistory } from "../types";
@@ -17,7 +18,7 @@ import {
 import { config } from "../config";
 import { getBotGenderedText, getBotPersona, getCommunicationStyle } from "../persona";
 import { createChatCompletionForTask } from "../ai/chatCompletion";
-import { sendMessage as sendTelegramMessage } from "../services/telegram";
+import { deliverUserMessage, sendMessage as sendTelegramMessage } from "../services/telegram";
 import { InlineKeyboard } from "grammy";
 import { studyChatAndSaveFacts } from "../utils/studyChatPipeline";
 import {
@@ -452,7 +453,7 @@ async function processIncomingTelegramMessage(job: IncomingTelegramQueueJob<Tele
         trackedMessageId: number
     ): Promise<boolean> => {
         const session = NegotiationStore.get(originalChatId, contactId);
-        if (!session) return false;
+        if (!session || await ownerOnlyEnabled()) return false;
         session.history.push({ role: "contact", text: storedMessage.text, at: new Date() });
         const handled = await tryGenerateReplyOrAskUser(
             originalChatId,
@@ -543,31 +544,21 @@ async function forwardReplyToOwner(
         // Формируем заголовок сообщения
         const header = `📬 Получен ответ от ${senderName}${senderUsername ? ` (@${senderUsername})` : ''}:\n\n`;
 
-        // Отправляем уведомление
-        await client.sendMessage(originalChatId, {
-            message: header + text
-        });
-
-        // Если в сообщении есть медиа-контент, пробуем его переслать
+        if (!await deliverUserMessage(client, originalChatId, { kind: "text", body: header + text })) return;
         if (originalMessage.media) {
             try {
-                await client.forwardMessages(originalChatId, {
-                    messages: [originalMessage.id],
-                    fromPeer: originalMessage.peerId
+                await deliverUserMessage(client, originalChatId, {
+                    kind: "forward", sourceId: originalMessage.id, fromPeer: originalMessage.peerId,
                 });
-                devLog("Медиа-контент успешно переслан");
-            } catch (mediaError) {
-                console.error("Ошибка при пересылке медиа-контента:", mediaError);
-                // Отправляем уведомление о медиа-контенте, если не удалось переслать
-                await client.sendMessage(originalChatId, {
-                    message: "⚠️ Сообщение содержит медиа-контент, который не удалось переслать."
+            } catch {
+                console.error("Ошибка при пересылке медиа-контента.");
+                await deliverUserMessage(client, originalChatId, {
+                    kind: "text", body: "⚠️ Сообщение содержит медиа-контент, который не удалось переслать."
                 });
             }
         }
-
-        devLog(`Ответ успешно переслан владельцу бота (chatId: ${originalChatId})`);
-    } catch (error) {
-        console.error("Ошибка при пересылке ответа владельцу:", error);
+    } catch {
+        console.error("Ошибка при пересылке ответа владельцу.");
     }
 }
 

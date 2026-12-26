@@ -3,6 +3,7 @@ installSafeConsole();
 import { queueUiNotification } from "./services/uiNotifications";
 import { startOverdueReminderScheduler } from "./services/overdueReminders";
 import { restoreReminderAfterRestart, setBotRef } from "./reminder";
+import { initializeTelegramAudit } from './services/telegramCommunication';
 import { setBotApi } from "./services/telegram";
 import { createBot } from "./bot";
 import { registerCommandHandlers } from "./handlers/commands";
@@ -113,6 +114,7 @@ async function startBot() {
 
         console.log("🗄️  Инициализация базы данных...");
         await AppDataSource.initialize();
+        if (!isApiOnlyRuntime()) await initializeTelegramAudit(bot.api);
         if (!process.env.KIRA_TENANT_ID && process.env.KIRA_DATABASE_SYNC !== 'false') await AppDataSource.transaction(ensureWorkoutSchema);
         await (await import('./services/productAnalytics')).initializeProductAnalytics();
         console.log("✅ База данных подключена");

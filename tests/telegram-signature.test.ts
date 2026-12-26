@@ -1,9 +1,12 @@
+import * as communication from "../services/telegramCommunication";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { config } from '../config';
 import { sendMessageToChat } from '../services/telegram';
 
-test('Telegram signature uses the configured name and omits an unknown username', async () => {
+test('Telegram signature uses the configured name and omits an unknown username', async t => {
+    t.mock.method(communication, 'ownerOnlyEnabled', async () => false);
+    t.mock.method(communication, 'recordTelegramDelivery', () => {});
     const originalName = config.characterName;
     const originalUsername = config.botUsername;
     const sent: string[] = [];

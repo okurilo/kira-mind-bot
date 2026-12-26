@@ -1,3 +1,4 @@
+import { canSendTelegram, ownerOnlyEnabled, TelegramCommunicationBlocked } from "./services/telegramCommunication";
 import { isApiOnlyRuntime } from './utils/runtimeIdentity';
 import { isBackgroundFeatureEnabled } from './services/backgroundFeatureService';
 import { eligibleForOverdueDigest } from './services/overdueReminders';
@@ -206,6 +207,10 @@ async function sendReminder(bot: Bot<BotContext>, reminder: Reminder): Promise<v
     remindersBeingSent.add(reminder.id);
 
     try {
+        if (!await canSendTelegram(reminder.chatId)) {
+            await skipRestrictedReminder(bot, reminder);
+            return;
+        }
         // Используем готовый текст для отображения, если есть
         let messageText = reminder.displayText;
 
@@ -246,20 +251,25 @@ async function sendReminder(bot: Bot<BotContext>, reminder: Reminder): Promise<v
         let targetLabel: string | null = null;
 
         // Адресату отправляем только после явного согласия владельца при создании напоминания.
-        if (reminder.targetChat && reminder.targetChatNotifyStatus === "enabled") {
+        if (reminder.targetChat && reminder.targetChatNotifyStatus === "enabled" && await ownerOnlyEnabled()) {
+            prefix = "⏰ Напоминание только для тебя. Оповещение адресата запрещено настройками общения.";
+        } else if (reminder.targetChat && reminder.targetChatNotifyStatus === "enabled") {
             const resolved = await resolveTargetChat(reminder.targetChat);
             if (resolved) {
                 const client = await initTelegramClient();
                 if (client) {
                     const textToSend = reminder.targetDisplayText || buildDefaultTargetReminderMessage(reminder.text);
-                    if (reminder.targetChat.type === "group") {
-                        await sendMessageToChat(client, resolved.chatId, textToSend);
+                    const delivery = reminder.targetChat.type === "group"
+                        ? await sendMessageToChat(client, resolved.chatId, textToSend, resolved.label)
+                        : await sendMessage(client, resolved.chatId, textToSend, false, null);
+                    if (delivery.success) {
+                        targetLabel = resolved.label;
+                        prefix = `⏰ Напоминание отправлено тебе и адресату «${resolved.label}»:`;
                     } else {
-                        await sendMessage(client, resolved.chatId, textToSend, false, null);
+                        prefix = `⚠️ Доставка адресату «${resolved.label}» не подтверждена.`;
                     }
-                    targetLabel = resolved.label;
-                    prefix = `⏰ Напоминание отправлено тебе и адресату «${resolved.label}»:`;
-                    devLog(`Reminder sent to target chat "${resolved.label}" (${resolved.chatId})`);
+                } else {
+                    prefix = "⚠️ Нет связи с Telegram. Адресату напоминание не отправлено.";
                 }
             } else {
                 const targetDesc = reminder.targetChat.type === "group"
@@ -281,12 +291,20 @@ async function sendReminder(bot: Bot<BotContext>, reminder: Reminder): Promise<v
         if (prefix) blocks.push({ type: "paragraph", text: esc(prefix) });
         blocks.push(blockquote(esc(messageText)));
 
-        const sentMessage = await sendStructured(
-            bot.api as any,
-            reminder.chatId,
-            blocks,
-            keyboard ? { replyMarkup: keyboard } : {},
-        );
+        let sentMessage: unknown;
+        try {
+            sentMessage = await sendStructured(
+                bot.api as any,
+                reminder.chatId,
+                blocks,
+                keyboard ? { replyMarkup: keyboard } : {},
+            );
+        } catch (error) {
+            // The owner can change the setting after the initial check.
+            if (!(error instanceof TelegramCommunicationBlocked)) throw error;
+            await skipRestrictedReminder(bot, reminder);
+            return;
+        }
 
         // Сохраняем ID сообщения для последующих обновлений
         reminder.messageId = (sentMessage as { message_id?: number })?.message_id;
@@ -301,43 +319,55 @@ async function sendReminder(bot: Bot<BotContext>, reminder: Reminder): Promise<v
         // Устанавливаем таймер для проверки истечения срока напоминания
         scheduleExpiryCheck(bot, reminder);
 
-        // Если задано повторение — сразу создаём и планируем следующее
-        if (reminder.recurrence) {
-            const nextDue = getNextReminderOccurrence(
-                new Date(reminder.dueDate),
-                reminder.recurrence,
-                new Date(),
-            );
-            if (!nextDue) {
-                console.error(
-                    `[reminder] invalid recurrence suppressed id=${reminder.id} `
-                    + `type=${reminder.recurrence.type} interval=${reminder.recurrence.interval}`,
-                );
-            } else {
-                const nextReminder: Reminder = {
-                    ...reminder,
-                    id: `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`,
-                    dueDate: nextDue,
-                    status: ReminderStatus.Pending,
-                    messageId: undefined,
-                    remindAgainAt: undefined,
-                    createdAt: new Date(),
-                };
-                await ReminderRepository.save(nextReminder);
-                ReminderRegistry.getInstance().add(nextReminder);
-                scheduleReminder(bot, nextReminder);
-                createOrRefreshReminderMemoryForUserId(String(config.allowedUserId), nextReminder)
-                    .catch((e) => console.error('[reminder] memory sync failed on recurrence:', e));
-                logReminderEvent("scheduled_next_recurrence", nextReminder);
-            }
-        }
+        await scheduleNextOccurrence(bot, reminder);
 
         devLog(`Reminder sent: "${reminder.text}" with message ID ${reminder.messageId}` + (targetLabel ? ` (also in "${targetLabel}")` : ""));
         logReminderEvent("sent", reminder);
-    } catch (error) {
-        console.error("Error sending reminder:", error);
+    } catch {
+        console.error("Error sending reminder");
     } finally {
         remindersBeingSent.delete(reminder.id);
+    }
+}
+
+// Do not replay a missed group delivery when privacy is disabled or the bot restarts.
+async function skipRestrictedReminder(bot: Bot<BotContext>, reminder: Reminder): Promise<void> {
+    reminder.status = ReminderStatus.Expired;
+    await ReminderRepository.update(reminder);
+    logReminderEvent("restricted", reminder);
+    await scheduleNextOccurrence(bot, reminder);
+}
+
+async function scheduleNextOccurrence(bot: Bot<BotContext>, reminder: Reminder): Promise<void> {
+    // Если задано повторение — сразу создаём и планируем следующее
+    if (reminder.recurrence) {
+        const nextDue = getNextReminderOccurrence(
+            new Date(reminder.dueDate),
+            reminder.recurrence,
+            new Date(),
+        );
+        if (!nextDue) {
+            console.error(
+                `[reminder] invalid recurrence suppressed id=${reminder.id} `
+                + `type=${reminder.recurrence.type} interval=${reminder.recurrence.interval}`,
+            );
+        } else {
+            const nextReminder: Reminder = {
+                ...reminder,
+                id: `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`,
+                dueDate: nextDue,
+                status: ReminderStatus.Pending,
+                messageId: undefined,
+                remindAgainAt: undefined,
+                createdAt: new Date(),
+            };
+            await ReminderRepository.save(nextReminder);
+            ReminderRegistry.getInstance().add(nextReminder);
+            scheduleReminder(bot, nextReminder);
+            createOrRefreshReminderMemoryForUserId(String(config.allowedUserId), nextReminder)
+                .catch(() => console.error('[reminder] memory sync failed on recurrence'));
+            logReminderEvent("scheduled_next_recurrence", nextReminder);
+        }
     }
 }
 

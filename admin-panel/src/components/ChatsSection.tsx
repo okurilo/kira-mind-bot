@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react';
 import {
   Box,
+  Stack,
+  Tabs,
+  Tab,
   Typography,
   CircularProgress,
   Alert,
@@ -23,6 +26,7 @@ import {
   TextField,
   Button,
 } from '@mui/material';
+import { OutboundAudit } from './TelegramCommunication';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
 import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp';
@@ -272,7 +276,28 @@ function DomainRow({ chat, onUpdate, assistantName }: { chat: ChatInfo; onUpdate
   );
 }
 
-export function ChatsSection({ assistantName }: { assistantName: string }) {
+export function ChatsSection({ assistantName, onSettings }: { assistantName: string; onSettings: () => void }) {
+  const [tab, setTab] = useState('chats');
+  return (
+    <Box>
+      <Stack direction={{ xs: 'column', sm: 'row' }} alignItems={{ xs: 'start', sm: 'center' }} justifyContent="space-between" gap={1} mb={2}>
+        <Tabs value={tab} onChange={(_, value) => setTab(value)} aria-label="Разделы чатов" sx={{ maxWidth: '100%' }} variant="scrollable">
+          <Tab id="chat-list-tab" value="chats" label="Чаты" aria-controls="chat-list-panel" />
+          <Tab id="chat-audit-tab" value="audit" label="Журнал отправок" aria-controls="chat-audit-panel" />
+        </Tabs>
+        <Button onClick={onSettings} aria-haspopup="dialog" variant="outlined">Общение в Telegram</Button>
+      </Stack>
+      <Box hidden={tab !== 'chats'} id="chat-list-panel" role="tabpanel" aria-labelledby="chat-list-tab">
+        <ChatList assistantName={assistantName} />
+      </Box>
+      <Box hidden={tab !== 'audit'} id="chat-audit-panel" role="tabpanel" aria-labelledby="chat-audit-tab">
+        {tab === 'audit' && <OutboundAudit assistantName={assistantName} />}
+      </Box>
+    </Box>
+  );
+}
+
+function ChatList({ assistantName }: { assistantName: string }) {
   const [chats, setChats] = useState<ChatInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');

@@ -1,3 +1,4 @@
+import { ownerOnlyEnabled } from "../services/telegramCommunication";
 import { Bot, InlineKeyboard } from "grammy";
 import { handleLiveBrowserCallback } from '../services/liveBrowserTelegram';
 import { InputFile } from "grammy/types";
@@ -398,6 +399,10 @@ export function registerCallback(bot: Bot<BotContext>): void {
                     await ctx.answerCallbackQuery({ text: "Предложение истекло. Запроси переговоры заново." });
                     return;
                 }
+                if (await ownerOnlyEnabled()) {
+                    await ctx.answerCallbackQuery({ text: "В режиме «Общаться только со мной» переговоры недоступны.", show_alert: true });
+                    return;
+                }
                 const client = await initTelegramClient();
                 if (!client) {
                     await ctx.answerCallbackQuery({ text: "Нет связи с Telegram. Попробуй позже." });
@@ -723,6 +728,10 @@ export function registerCallback(bot: Bot<BotContext>): void {
                     return;
                 }
 
+                if (action === "enable" && await ownerOnlyEnabled()) {
+                    await ctx.answerCallbackQuery({ text: "В режиме «Общаться только со мной» напоминания приходят только тебе.", show_alert: true });
+                    return;
+                }
                 reminder.targetChatNotifyStatus = action === "enable" ? "enabled" : "disabled";
                 if (action === "enable" && !reminder.targetDisplayText) {
                     reminder.targetDisplayText = buildDefaultTargetReminderMessage(reminder.text);

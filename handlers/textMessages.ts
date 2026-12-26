@@ -1,3 +1,4 @@
+import { ownerOnlyEnabled } from "../services/telegramCommunication";
 import {bindAccountAiOperation} from '../ai/accountPolicy';
 import { Bot, InlineKeyboard } from "grammy";
 import { Chat, User } from "grammy/types";
@@ -324,7 +325,10 @@ export function registerTextMessageHandler(bot: Bot<BotContext>, options: { imme
 
             // Ожидаем ответ пользователя для активной сессии переговоров (бот вёл переписку от его имени)
             const negotiationSession = NegotiationStore.getByChatId(ctx.chat!.id);
-            if (negotiationSession?.waitingForUserReply) {
+            if (negotiationSession?.waitingForUserReply && await ownerOnlyEnabled()) {
+                // A stale request for a reply must not capture the owner's next private message.
+                NegotiationStore.delete(negotiationSession.originalChatId, negotiationSession.contactId);
+            } else if (negotiationSession?.waitingForUserReply) {
                 const trimmed = message.trim().toLowerCase();
                 if (trimmed === "отмена" || trimmed === "отмена переговоров") {
                     const { summaryChatId, summaryMessageId, contactName } = negotiationSession;

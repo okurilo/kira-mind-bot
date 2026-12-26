@@ -35,6 +35,7 @@ import { HealthSection } from './HealthSection';
 import { MemorySection } from './MemorySection';
 import { MonitoringSection } from './MonitoringSection';
 import { ProductAnalyticsSection } from './ProductAnalyticsSection';
+import { TelegramCommunicationDialog } from './TelegramCommunication';
 import { RecurringTasksSection } from './RecurringTasksSection';
 import { AccountsSection } from './AccountsSection';
 import { McpSettingsSection, type McpSettingsHandle } from './McpSettingsSection';
@@ -49,7 +50,7 @@ const NAVIGATION = [
   { id: 'settings', label: 'Настройки', icon: <TuneIcon />, caption: 'Модели, самостоятельность и подключения бота.' },
   { id: 'accounts', label: 'Аккаунты и боты', icon: <GroupOutlinedIcon />, caption: 'Отдельные Киры и Telegram-боты на одном инстансе.' },
   { id: 'personality', label: 'Личность', icon: <PersonOutlineIcon />, caption: 'Характер, история и внешность персонажа.' },
-  { id: 'chats', label: 'Чаты', icon: <ForumOutlinedIcon />, caption: 'Группы, публичный режим и доступ к памяти.' },
+  { id: 'chats', label: 'Чаты', icon: <ForumOutlinedIcon />, caption: 'Публичный режим, доступ к памяти и журнал отправок.' },
   { id: 'memory', label: 'Память', icon: <PsychologyOutlinedIcon />, caption: 'Сохранённые факты, связи и поиск.' },
   { id: 'tasks', label: 'Задачи', icon: <EventRepeatIcon />, caption: 'Регулярные запросы и расписание запусков.' },
   { id: 'health', label: 'Здоровье', icon: <FavoriteBorderIcon />, caption: 'Дневник наблюдений и экспорт записей.' },
@@ -323,6 +324,14 @@ export function Dashboard({ config, onLogout, onConfigUpdate, accounts, selected
                     ref={element => { sectionRefs.current[section.id] = element; }} section={section} config={config} onUpdate={onConfigUpdate} onToast={showToast} onDirtyChange={markDirty} />)}
                 </Stack>}
                 {(item.id === 'system') && <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))', xl: 'repeat(3, minmax(0, 1fr))' }, gap: 2 }}>
+                  {!instanceOnly && <ListItemButton onClick={() => setConfigDialog('telegram-communication')} aria-haspopup="dialog"
+                    sx={{ p: 2.5, border: '1px solid', borderColor: 'divider', bgcolor: 'background.paper', gap: 2, alignItems: 'center', minHeight: 100 }}>
+                    <Box sx={{ flex: 1 }}>
+                      <Typography variant="body2" fontWeight={600}>Общение в Telegram</Typography>
+                      <Typography variant="caption" color="text.secondary">Режим «Общаться только со мной» и отчёты об отправках</Typography>
+                    </Box>
+                    <EditOutlinedIcon sx={{ fontSize: 19, color: 'text.secondary' }} />
+                  </ListItemButton>}
                   {CONFIG_SCHEMA.filter(section => section.fields.some(field => config[field.key] && !config[field.key].readOnly)).map(section => (
                     <ListItemButton key={section.id} onClick={() => openConfig(section.id)} aria-haspopup="dialog" sx={{ p: 2.5, border: '1px solid', borderColor: 'divider', bgcolor: 'background.paper', gap: 2, alignItems: 'center', minHeight: 100 }}>
                       <Box sx={{ flex: 1, minWidth: 0 }}>
@@ -346,7 +355,10 @@ export function Dashboard({ config, onLogout, onConfigUpdate, accounts, selected
           onDirtyChange={markDirty} open={configDialog === section.id} onClose={() => setConfigDialog(null)}
         />)}
         {page === 'personality' && <PersonalitySection onToast={showToast} onSavedName={setAssistantName} />}
-        {page === 'chats' && <ChatsSection assistantName={assistantName || 'Бот'} />}
+        {!instanceOnly && configDialog === 'telegram-communication' && <TelegramCommunicationDialog
+          onClose={() => setConfigDialog(null)}
+          onSaved={() => { setConfigDialog(null); showToast('Настройки общения сохранены', 'success'); }} />}
+        {page === 'chats' && <ChatsSection assistantName={assistantName || 'Бот'} onSettings={() => setConfigDialog('telegram-communication')} />}
         {page === 'health' && <HealthSection />}
         {page === 'memory' && <MemorySection onToast={showToast} assistantName={assistantName || 'Бот'} />}
         {page === 'monitoring' && <>

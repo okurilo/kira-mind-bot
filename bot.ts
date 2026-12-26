@@ -1,3 +1,4 @@
+import { installTelegramInbox, installTelegramTransport } from './services/telegramCommunication';
 import { handleTelegramPhotoControl } from './services/liveBrowserTelegram';
 import { Bot, session } from "grammy";
 import { TypeORMSessionStorage } from "./services/SessionStorage";
@@ -186,9 +187,41 @@ export function createBot() {
   return bot;
 }
 
+async function captureGroupContext(ctx: BotContext, text: string, botUsername: string) {
+  // Сохраняем групповые сообщения только если явно включён групповой контекст.
+  const groupChatContextEnabled = await isGroupChatContextEnabled();
+  const senderUsername = ctx.from?.username?.toLowerCase();
+  const isOwnBotMessage = Boolean(ctx.from?.is_bot && senderUsername && senderUsername === botUsername);
+  if (text && ctx.from && !isOwnBotMessage) {
+    const groupMessage = {
+      senderName: ctx.from.first_name || ctx.from.username || 'Участник',
+      text,
+      date: new Date((ctx.message?.date ?? 0) * 1000),
+      messageId: ctx.message?.message_id,
+      senderId: ctx.from.id,
+      isBot: ctx.from.is_bot,
+    };
+    if (groupChatContextEnabled) {
+      pushGroupChatMessage(ctx.chat!.id, groupMessage);
+      GroupChatMessageRepository.save(ctx.chat!.id, groupMessage).catch((error) => {
+        console.error('[group-context] persist message failed:', error);
+      });
+    }
+  }
+}
+
 function setupBot(bot: Bot<BotContext>, config: any) {
   bot.use((ctx,next)=>withAccountAiOperation({id:`telegram:${ctx.update.update_id}`,background:false},next));
-  if (!isApiOnlyRuntime()) registerTelegramChatMigration(bot);
+  if (!isApiOnlyRuntime()) {
+    installTelegramTransport(bot.api, config.allowedUserId);
+    registerTelegramChatMigration(bot);
+    installTelegramInbox(bot, config.allowedUserId, async ctx => {
+      // Preserve opt-in observation without running any reply or command handlers.
+      const text = ctx.message?.text || ctx.message?.caption || '';
+      if (!text || text.startsWith('/') || getForwardedMessageInfo(ctx.message).isForwarded) return;
+      await captureGroupContext(ctx, text, (ctx.me?.username || config.botUsername || '').toLowerCase());
+    });
+  }
   bot.use(async (ctx, next) => { if (!await handleTelegramPhotoControl(ctx)) await next(); });
   registerTelegramWidgetBridge(bot);
   // Без собственного error handler grammY останавливает long polling после
@@ -242,27 +275,7 @@ function setupBot(bot: Bot<BotContext>, config: any) {
 
       const botUsername = (ctx.me?.username || config.botUsername || '').toLowerCase();
 
-      // Сохраняем групповые сообщения только если явно включён групповой контекст.
-      const groupChatContextEnabled = await isGroupChatContextEnabled();
-      const senderUsername = ctx.from?.username?.toLowerCase();
-      const isOwnBotMessage = Boolean(ctx.from?.is_bot && senderUsername && senderUsername === botUsername);
-      if (text && ctx.from && !isOwnBotMessage) {
-        const groupMessage = {
-          senderName: ctx.from.first_name || ctx.from.username || 'Участник',
-          text,
-          date: new Date((ctx.message?.date ?? 0) * 1000),
-          messageId: ctx.message?.message_id,
-          senderId: ctx.from.id,
-          isBot: ctx.from.is_bot,
-        };
-        if (groupChatContextEnabled) {
-          pushGroupChatMessage(ctx.chat!.id, groupMessage);
-          GroupChatMessageRepository.save(ctx.chat!.id, groupMessage).catch((error) => {
-            console.error('[group-context] persist message failed:', error);
-          });
-        }
-
-      }
+      await captureGroupContext(ctx, text, botUsername);
 
       const isMentioned = isBotMentioned(ctx, text, botUsername);
       const isReplyToBot = await isGroupReplyToBotEnabled() && isMessageReplyToBot(ctx, botUsername);

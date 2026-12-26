@@ -1,4 +1,4 @@
-import { LessThanOrEqual } from "typeorm";
+import { And, IsNull, LessThan, LessThanOrEqual, MoreThanOrEqual, Not } from "typeorm";
 import { AppDataSource } from "../data-source";
 import { RecurringTaskEntity } from "../entity/RecurringTaskEntity";
 import type { RecurringTask, RecurringTaskStatus } from "../types/recurringTaskTypes";
@@ -73,6 +73,16 @@ export const RecurringTaskRepository = {
         }
         const result = await builder.execute();
         return result.affected ? this.findById(id, chatId) : undefined;
+    },
+
+    async skipRun(task: RecurringTask, nextRunAt: Date): Promise<void> {
+        // Only release the claimed occurrence. Preserve prior outcomes and counters.
+        await repo().update({
+            id: task.id, profile: getActiveBotProfile(), chatId: task.chatId,
+            status: "active", lockedAt: Not(IsNull()),
+            // Admin "run now" stores PostgreSQL microseconds, JS Dates retain only milliseconds.
+            nextRunAt: And(MoreThanOrEqual(task.nextRunAt), LessThan(new Date(task.nextRunAt.getTime() + 1))),
+        }, { nextRunAt, lockedAt: null as any });
     },
 
     async completeRun(id: string, values: {

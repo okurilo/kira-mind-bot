@@ -1,3 +1,4 @@
+import { ensureTelegramAuditSchema } from '../services/telegramAuditStore';
 import { DataSource } from 'typeorm';
 import { tenantName } from './store';
 
@@ -8,6 +9,8 @@ export async function provisionTenantAnalytics(admin: DataSource, accountId: str
     const role = tenantName(accountId);
     const db = await open({ ...admin.options, database, entities: [], synchronize: false, logging: false });
     try {
+        // Imported workers have no schema privileges. Audit failure must not stop their startup.
+        await ensureTelegramAuditSchema(db, role).catch(() => console.warn('[telegram-audit] Не удалось подготовить журнал аккаунта.'));
         await require('../admin-panel/productAnalyticsStore').ensureProductAnalyticsSchema(db);
         await db.query(`GRANT SELECT,INSERT,UPDATE ON product_analytics_tasks,product_analytics_assessments,product_analytics_meta,product_analytics_preferences TO "${role}"`);
     } finally { await db.destroy(); }

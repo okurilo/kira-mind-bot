@@ -27,6 +27,7 @@ import { domainTools } from '../orchestration/runtime/domainTools';
 import { mergeRuntimeResults, runKiraRuntime } from '../orchestration/runtime/kernel';
 import { extractAndSaveFactsFromConversation } from '../utils/enhancedFactExtraction';
 import { FactExtractionService, type DialoguePair } from '../services/FactExtractionService';
+import * as communication from '../services/telegramCommunication';
 import { executeRecurringTask } from '../services/recurringTaskScheduler';
 import { RecurringTaskRepository } from '../services/RecurringTaskRepository';
 import { AppDataSource } from '../data-source';
@@ -769,6 +770,7 @@ test('image-only history cannot become an episode or working-memory facts', asyn
 });
 
 test('recurring runs persist both generated photos and browser photos without replacing live history', async t => {
+    t.mock.method(communication, 'canSendTelegram', async () => true);
     const persisted: any[] = [];
     const contexts: any[] = [];
     t.mock.method(storage.TypeORMSessionStorage.prototype, 'read', async () => session());

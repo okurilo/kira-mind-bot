@@ -4,6 +4,7 @@ import { Bot } from 'grammy';
 import type { BotContext, SessionData } from '../types';
 import type { RecurringTask } from '../types/recurringTaskTypes';
 import type { RuntimeSessionState } from '../orchestration/runtime/types';
+import * as communication from '../services/telegramCommunication';
 import { executeRecurringTask } from '../services/recurringTaskScheduler';
 import { RecurringTaskRepository } from '../services/RecurringTaskRepository';
 import * as persistence from '../services/SessionStorage';
@@ -43,6 +44,7 @@ test('background write-ahead and domain persistence cannot overwrite the interac
 });
 
 test('scheduler respects typed failures, pauses unknown/waiting outcomes immediately and retains partial artifacts', async t => {
+    t.mock.method(communication, 'canSendTelegram', async () => true);
     const active = state('interactive'); const oldRun = state('previous-task-run'); const calls: string[] = [];
     const savedImages: string[] = [];
     t.mock.method(persistence, 'appendPersistedHistory', async (...[_id, _role, text, options]: Parameters<typeof persistence.appendPersistedHistory>) => { assert.equal(options?.kind, 'image'); savedImages.push(text); });
@@ -67,6 +69,7 @@ test('scheduler respects typed failures, pauses unknown/waiting outcomes immedia
 });
 
 test('successful scheduled compound output delivers every artifact before acknowledging completion', async t => {
+    t.mock.method(communication, 'canSendTelegram', async () => true);
     const calls: string[] = [];
     t.mock.method(persistence.TypeORMSessionStorage.prototype, 'read', async () => undefined);
     t.mock.method(persistence, 'mergePersistedBackgroundContinuation', async () => {});
@@ -111,6 +114,7 @@ test('background identity clarification is persisted with its runtime and cannot
 });
 
 test('a background clarification conflict pauses immediately and still delivers partial artifacts', async t => {
+    t.mock.method(communication, 'canSendTelegram', async () => true);
     t.mock.method(persistence, 'appendPersistedHistory', async () => {});
     t.mock.method(persistence, 'appendPersistedSentMessageContext', async () => {});
     const calls: string[] = [];

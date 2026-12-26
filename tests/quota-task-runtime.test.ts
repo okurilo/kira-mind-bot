@@ -27,6 +27,7 @@ import type { BotContext } from '../types';
 import { runKiraRuntime, continueConfirmedRuntime } from '../orchestration/runtime/kernel';
 import { ToolRegistry, objectSchema } from '../orchestration/runtime/registry';
 import * as session from '../services/SessionStorage';
+import * as telegramCommunication from '../services/telegramCommunication';
 import { executeRecurringTask } from '../services/recurringTaskScheduler';
 import { RecurringTaskRepository } from '../services/RecurringTaskRepository';
 
@@ -110,6 +111,7 @@ test('a persisted confirmation continues the original foreground operation, not 
 });
 
 test('a scheduled task with no background budget is unlocked and deferred, without failure or permanent pause', async t => {
+    t.mock.method(telegramCommunication, 'canSendTelegram', async () => true);
     t.mock.method(policy, 'withBackgroundAiTask', async function<T>(): Promise<T> { throw new ApiError(429, 'background_quota_exhausted', 'Synthetic'); });
     let patch: any;
     t.mock.method(RecurringTaskRepository, 'update', async (_id: string, value: any) => { patch = value; return true; });

@@ -1,3 +1,4 @@
+import { ownerOnlyEnabled } from "../services/telegramCommunication";
 import { MessageHistory } from "../types";
 import { ProcessingResult } from "../orchestrator";
 import { InlineKeyboard } from "grammy";
@@ -109,7 +110,7 @@ async function sendVoiceDraft(draft: MessageDraft): Promise<{ success: boolean, 
 
     return withTelegramVoiceFile(speechText, async (voice) => {
         if (draft.isGroup) {
-            return await sendVoiceMessageToChat(client, draft.contactId, voice.filePath);
+            return await sendVoiceMessageToChat(client, draft.contactId, voice.filePath, speechText, draft.groupTitle);
         }
 
         return await sendVoiceMessage(
@@ -117,7 +118,8 @@ async function sendVoiceDraft(draft: MessageDraft): Promise<{ success: boolean, 
             draft.contactId,
             voice.filePath,
             draft.notifyOnReply,
-            draft.originalChatId
+            draft.originalChatId,
+            speechText
         );
     });
 }
@@ -359,6 +361,9 @@ export async function sendMessageFromDraftDetailed(chatId: number, draftKey: num
             return { success: false, deliveryMode: "text", errorMessage: "Черновик сообщения не найден или устарел." };
         }
 
+        if (await ownerOnlyEnabled()) {
+            return { success: false, deliveryMode: draft.deliveryMode, errorMessage: "Включён режим «Общаться только со мной». Черновик не отправлен." };
+        }
         if (draft.deliveryMode === "voice") {
             try {
                 const voiceResult = await sendVoiceDraft(draft);
@@ -370,8 +375,8 @@ export async function sendMessageFromDraftDetailed(chatId: number, draftKey: num
                     deliveryMode: "voice",
                     errorMessage: voiceResult.errorMessage,
                 };
-            } catch (error) {
-                console.error("Ошибка при отправке голосового сообщения из черновика:", error);
+            } catch {
+                console.error("Ошибка при отправке голосового сообщения из черновика.");
                 return {
                     success: false,
                     deliveryMode: "voice",
@@ -388,7 +393,7 @@ export async function sendMessageFromDraftDetailed(chatId: number, draftKey: num
         let success: boolean;
 
         if (draft.isGroup) {
-            const sendResult = await sendMessageToChat(client, draft.contactId, draft.text);
+            const sendResult = await sendMessageToChat(client, draft.contactId, draft.text, draft.groupTitle);
             success = sendResult.success;
         } else if (draft.scheduledTime && draft.scheduledTime > new Date()) {
             const scheduledId = scheduleMessageSend(
@@ -412,8 +417,8 @@ export async function sendMessageFromDraftDetailed(chatId: number, draftKey: num
 
         messageDrafts.delete(draftKey);
         return { success, deliveryMode: "text" };
-    } catch (error) {
-        console.error("Ошибка при отправке сообщения из черновика:", error);
+    } catch {
+        console.error("Ошибка при отправке сообщения из черновика.");
         return { success: false, deliveryMode: "text", errorMessage: "Произошла техническая ошибка при отправке сообщения." };
     }
 }

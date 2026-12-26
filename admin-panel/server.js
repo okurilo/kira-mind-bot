@@ -587,6 +587,8 @@ async function analyticsSources() {
 
 registerProductAnalyticsRoutes(app, { requireAuth, createDbPool, ensureBotSettingsTable, analyticsSources });
 
+require('./telegramCommunication').registerTelegramCommunication(app, { requireAuth, createDbPool });
+
 app.get('/api/chats', requireAuth, async (_req, res) => {
   const pool = createDbPool();
   try {

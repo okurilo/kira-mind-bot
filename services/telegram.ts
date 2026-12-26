@@ -1,3 +1,4 @@
+import { ownerOnlyEnabled, recordTelegramDelivery, TelegramCommunicationBlocked } from "./telegramCommunication";
 import { Api, TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions";
 import { Raw } from "telegram/events";
@@ -423,6 +424,41 @@ export async function initTelegramClient(options: TelegramClientInitOptions = {}
     }
 }
 
+type UserDelivery =
+    | { kind: "text"; body: string }
+    | { kind: "voice"; body?: string; file: string }
+    | { kind: "forward"; sourceId: number; fromPeer: Parameters<TelegramClient["forwardMessages"]>[1]["fromPeer"] };
+
+function cachedRecipientName(recipientId: number, message: Api.Message): string | undefined {
+    const chat = message.chat;
+    if (chat && "title" in chat && chat.title) return chat.title;
+    const person = chat && "firstName" in chat ? chat : ContactsStore.getInstance().getContact(recipientId);
+    if (!person) return;
+    return [person.firstName, person.lastName, person.username && `@${person.username}`].filter(Boolean).join(" ") || undefined;
+}
+
+/** All MTProto sends, including reply tracking, pass here. Never observe manual account activity. */
+export async function deliverUserMessage(client: TelegramClient, recipientId: number, item: UserDelivery, recipientName?: string) {
+    if (await ownerOnlyEnabled()) return null;
+    const sent = item.kind === "text"
+        ? await client.sendMessage(recipientId, { message: item.body })
+        : item.kind === "voice"
+            ? await client.sendFile(recipientId, { file: item.file, voiceNote: true })
+            : (await client.forwardMessages(recipientId, { messages: [item.sourceId], fromPeer: item.fromPeer }))[0];
+    if (!sent) return null;
+    try {
+        recordTelegramDelivery({
+            sender: "user", recipientId, recipientName: recipientName || cachedRecipientName(recipientId, sent),
+            kind: item.kind, messageId: sent.id,
+            body: item.kind === "voice" ? item.body : sent.message || (item.kind === "text" ? item.body : undefined),
+        });
+    } catch {
+        // A missing label or audit failure must never turn a delivered message into a retry.
+        console.warn("[telegram] Не удалось зафиксировать отправку через личный аккаунт.");
+    }
+    return sent;
+}
+
 /**
  * Отправляет сообщение указанному контакту с элегантной подписью
  * @param client Клиент Telegram
@@ -449,7 +485,8 @@ export async function sendMessage(
         const messageWithSignature = message + signature;
 
         // Отправляем сообщение с подписью
-        const sentMessage = await client.sendMessage(contactId, { message: messageWithSignature });
+        const sentMessage = await deliverUserMessage(client, contactId, { kind: "text", body: messageWithSignature });
+        if (!sentMessage) return { success: false, messageId: null };
         const messageId = sentMessage.id;
         devLog(`Сообщение отправлено контакту ${contactId}, ID сообщения: ${messageId}`);
 
@@ -467,8 +504,8 @@ export async function sendMessage(
         }
 
         return { success: true, messageId };
-    } catch (error) {
-        console.error(`Ошибка при отправке сообщения контакту ${contactId}:`, error);
+    } catch {
+        console.error("Ошибка при отправке сообщения контакту.");
         return { success: false, messageId: null };
     }
 }
@@ -482,13 +519,12 @@ export async function sendVoiceMessage(
     contactId: number,
     voiceFilePath: string,
     notifyOnReply: boolean = false,
-    originalChatId: number | null = null
+    originalChatId: number | null = null,
+    speechText?: string
 ): Promise<{ success: boolean, messageId: number | null }> {
     try {
-        const sentMessage = await client.sendFile(contactId, {
-            file: voiceFilePath,
-            voiceNote: true,
-        });
+        const sentMessage = await deliverUserMessage(client, contactId, { kind: "voice", file: voiceFilePath, body: speechText });
+        if (!sentMessage) return { success: false, messageId: null };
         const messageId = sentMessage.id;
         devLog(`Голосовое сообщение отправлено контакту ${contactId}, ID сообщения: ${messageId}`);
 
@@ -501,8 +537,8 @@ export async function sendVoiceMessage(
         }
 
         return { success: true, messageId };
-    } catch (error) {
-        console.error(`Ошибка при отправке голосового сообщения контакту ${contactId}:`, error);
+    } catch {
+        console.error("Ошибка при отправке голосового сообщения контакту.");
         return { success: false, messageId: null };
     }
 }
@@ -629,7 +665,8 @@ export async function searchGroupByTitle(
 export async function sendMessageToChat(
     client: TelegramClient,
     chatId: number,
-    message: string
+    message: string,
+    groupTitle?: string
 ): Promise<{ success: boolean, messageId: number | null }> {
     try {
         const botName = config.characterName;
@@ -639,22 +676,25 @@ export async function sendMessageToChat(
 
         // Пробуем отправить через Bot API, если бот является участником этой группы
         if (botApi) {
+            if (await ownerOnlyEnabled()) return { success: false, messageId: null };
             try {
                 const sent = await botApi.sendMessage(chatId, messageWithSignature);
                 devLog(`Сообщение отправлено в чат ${chatId} через Bot API, ID сообщения: ${sent.message_id}`);
                 return { success: true, messageId: sent.message_id };
-            } catch (botApiError: any) {
-                devLog(`Bot API не смог отправить в чат ${chatId} (бот не в группе?): ${botApiError?.message}. Отправляю через личный аккаунт...`);
+            } catch (botApiError) {
+                if (botApiError instanceof TelegramCommunicationBlocked) return { success: false, messageId: null };
+                devLog("Bot API не смог отправить сообщение в чат. Проверяю доступность личного аккаунта.");
             }
         }
 
         // Fallback: отправляем через личный аккаунт пользователя (MTProto)
-        const sentMessage = await client.sendMessage(chatId, { message: messageWithSignature });
+        const sentMessage = await deliverUserMessage(client, chatId, { kind: "text", body: messageWithSignature }, groupTitle);
+        if (!sentMessage) return { success: false, messageId: null };
         const messageId = sentMessage.id;
         devLog(`Сообщение отправлено в чат ${chatId} через MTProto, ID сообщения: ${messageId}`);
         return { success: true, messageId };
-    } catch (error) {
-        console.error(`Ошибка при отправке сообщения в чат ${chatId}:`, error);
+    } catch {
+        console.error("Ошибка при отправке сообщения в чат.");
         return { success: false, messageId: null };
     }
 }
@@ -666,18 +706,18 @@ export async function sendMessageToChat(
 export async function sendVoiceMessageToChat(
     client: TelegramClient,
     chatId: number,
-    voiceFilePath: string
+    voiceFilePath: string,
+    speechText?: string,
+    groupTitle?: string
 ): Promise<{ success: boolean, messageId: number | null }> {
     try {
-        const sentMessage = await client.sendFile(chatId, {
-            file: voiceFilePath,
-            voiceNote: true,
-        });
+        const sentMessage = await deliverUserMessage(client, chatId, { kind: "voice", file: voiceFilePath, body: speechText }, groupTitle);
+        if (!sentMessage) return { success: false, messageId: null };
         const messageId = sentMessage.id;
         devLog(`Голосовое сообщение отправлено в чат ${chatId} через MTProto, ID сообщения: ${messageId}`);
         return { success: true, messageId };
-    } catch (error) {
-        console.error(`Ошибка при отправке голосового сообщения в чат ${chatId}:`, error);
+    } catch {
+        console.error("Ошибка при отправке голосового сообщения в чат.");
         return { success: false, messageId: null };
     }
 }
@@ -763,6 +803,11 @@ export async function sendScheduledMessage(messageId: number): Promise<boolean> 
             return false;
         }
 
+        // Never replay an occurrence suppressed by a later privacy setting.
+        if (await ownerOnlyEnabled()) {
+            contactsStore.updateMessageStatus(messageId, 'failed');
+            return false;
+        }
         // Инициализируем клиент Telegram
         const client = await initTelegramClient();
         if (!client) {
@@ -791,8 +836,8 @@ export async function sendScheduledMessage(messageId: number): Promise<boolean> 
         }
 
         return sendResult.success;
-    } catch (error) {
-        console.error(`Ошибка при отправке запланированного сообщения #${messageId}:`, error);
+    } catch {
+        console.error(`Ошибка при отправке запланированного сообщения #${messageId}.`);
         // Получаем хранилище контактов и обновляем статус сообщения
         const contactsStore = ContactsStore.getInstance();
         contactsStore.updateMessageStatus(messageId, 'failed');

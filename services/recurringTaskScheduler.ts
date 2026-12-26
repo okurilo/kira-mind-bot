@@ -6,6 +6,7 @@ import { Bot, InputFile } from "grammy";
 import type { BotContext, SentMessageContext, SessionData } from "../types";
 import type { RecurringTask } from "../types/recurringTaskTypes";
 import { processMessage } from "../orchestrator";
+import { canSendTelegram, TelegramCommunicationBlocked } from "./telegramCommunication";
 import { RecurringTaskRepository } from "./RecurringTaskRepository";
 import {
     TypeORMSessionStorage,
@@ -257,6 +258,9 @@ export async function executeRecurringTask(
     task: RecurringTask,
 ): Promise<void> {
     const scheduledFor = new Date(task.nextRunAt);
+    const skipRun = () => RecurringTaskRepository.skipRun(task,
+        computeFollowingRecurringRun(task.schedule, scheduledFor, new Date(), task.timezone));
+    if (!await canSendTelegram(task.chatId)) return skipRun();
     const startedAt = Date.now();
     const heartbeat = setInterval(() => {
         void RecurringTaskRepository.refreshLock(task.id).catch((error) => {
@@ -318,6 +322,8 @@ export async function executeRecurringTask(
         console.info(`[recurring-task] event=completed id=${task.id} next=${nextRunAt.toISOString()}`);
         });
     } catch (cause) {
+        // A restriction enabled during execution is not a task failure.
+        if (cause instanceof TelegramCommunicationBlocked) return skipRun();
         if (backgroundQuotaError(cause)) {
             const now = new Date();
             await RecurringTaskRepository.update(task.id, { lockedAt: null as any,

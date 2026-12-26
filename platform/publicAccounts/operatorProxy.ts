@@ -6,10 +6,10 @@ import type { PublicWebConfig } from './webConfig';
 import { publicClientAddress } from './limits';
 import type { PublicLimits } from './limits';
 
-const GET = new Set(['auth/context','config','ai-preset','chats','recurring-tasks','memory','memory/graph','health/logs','health/export',
+const GET = new Set(['telegram-communication','telegram-communication/audit','auth/context','config','ai-preset','chats','recurring-tasks','memory','memory/graph','health/logs','health/export',
     'status','monitoring/health','ai-usage/summary','ai-usage/traces','personality','local-models','mcp/servers','image-recognition',
     'image-generation','image-generation/connection','image-generation/reference','budget-mode','background-features','account-quota','accounts','product-analytics','model-preferences']);
-const POST = new Set(['login','logout','config','ai-preset','personality','local-models','image-recognition','image-generation',
+const POST = new Set(['telegram-communication','login','logout','config','ai-preset','personality','local-models','image-recognition','image-generation',
     'image-generation/reference','budget-mode','background-features','accounts','product-analytics/review','memory','operator/link-account','operator/unlink-account','operator/login-account',
     'mcp/plaud/start','mcp/plaud/finish']);
 const PUT = new Set(['model-preferences','product-analytics/targets']);
