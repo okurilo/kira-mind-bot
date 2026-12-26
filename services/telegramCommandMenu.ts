@@ -1,3 +1,5 @@
+import { HttpError } from 'grammy';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Bot } from 'grammy';
 import type { BotContext } from '../types';
 import { getTelegramMenuCommands } from '../capabilities';
@@ -40,7 +42,16 @@ export function registerTelegramCommandMenu(bot: Bot<BotContext>) {
 
     return async () => {
         // Replace the former shared owner menu before installing any overrides.
-        await bot.api.setMyCommands(getTelegramMenuCommands());
+        for (let attempt = 1; ; attempt++) {
+            try {
+                await bot.api.setMyCommands(getTelegramMenuCommands());
+                break;
+            } catch (error) {
+                if (!(error instanceof HttpError) || attempt >= 3) throw error;
+                console.warn('[telegram] Повтор публикации меню', error);
+                await delay(attempt * 1000);
+            }
+        }
         await bot.init();
         const key = `telegram:command-menu-owner:${bot.botInfo.id}`;
         const repo = AppDataSource.getRepository(BotSettingEntity);

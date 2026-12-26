@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Bot } from 'grammy';
+import { Bot, HttpError } from 'grammy';
 import { BOT_COMMANDS, getCapabilitiesKnowledgeBase, getTelegramMenuCommands } from '../capabilities';
 import { config } from '../config';
 import { AppDataSource } from '../data-source';
@@ -103,4 +103,22 @@ test('the menu catalog covers command handlers without duplicating aliases and s
     names.add('cancel_deep');
     names.add('cancel_photo');
     assert.deepEqual(new Set(BOT_COMMANDS.map(item => item.command)), names);
+});
+
+test('startup retries a transient default menu failure and propagates permanent errors', async t => {
+    const bot = new Bot<BotContext>('123:synthetic', {
+        botInfo:{id:789,is_bot:true,first_name:'Test',username:'test_bot'} as any,
+    });
+    const repo = { findOneBy: async () => ({value:String(config.allowedUserId)}) };
+    t.mock.method(AppDataSource, 'getRepository', () => repo as any);
+    let attempts = 0;
+    bot.api.config.use(async (_prev, _method, payload: any) => {
+        if (!payload.scope && ++attempts === 1) throw new HttpError('setMyCommands', new Error('reset'));
+        return {ok:true,result:true} as any;
+    });
+    const publish = registerTelegramCommandMenu(bot);
+    await publish();
+    assert.equal(attempts, 2);
+    t.mock.method(bot.api, 'setMyCommands', async () => { throw Error('unauthorized'); });
+    await assert.rejects(publish(), /unauthorized/);
 });
