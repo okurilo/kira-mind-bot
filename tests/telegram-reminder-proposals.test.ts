@@ -575,8 +575,10 @@ test('manual confirmation keeps advice controls and respects rejection, expiry a
     assert.equal((await f.service.respond(other, p.id, 'manual')).status, 'unavailable');
     assert.equal((await f.service.respond(c, p.id, false)).status, 'rejected');
     assert.equal((await f.service.respond(c, p.id, 'manual')).status, 'rejected');
+    f.newer(false);
     f.time(16 * 60_000);
     await f.offer(20, 'Вернуть учебную книгу');
+    f.newer(true);
     const next = f.store.state.proposals[1];
     assert.equal((await f.service.respond(f.ctx(), next.id, true)).status, 'changed');
     f.time(86400_000);
