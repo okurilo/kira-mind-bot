@@ -529,3 +529,32 @@ test('a failed feedback read cannot erase working voting buttons after reminder 
     assert.equal(c.reply.mock.callCount(), 1);
     assert.match(await instance.feedback(c, button(0, 'tgadv:mute')), /30 дней/);
 });
+
+test('stale cards offer explicit manual consent in place, without duplicate chat messages', async t => {
+    const f = fixture(t);
+    await f.offer();
+    const p = f.store.state.proposals[0];
+    const c = f.ctx();
+    const alerts: any[] = [];
+    c.answerCallbackQuery = async (alert: any) => { alerts.push(alert); };
+    let buttons: any;
+    c.api = { editMessageReplyMarkup: async (chat: number, message: number, extra: any) => {
+        assert.equal(chat, owner);
+        assert.equal(message, p.messageId);
+        buttons = extra.reply_markup.inline_keyboard;
+    }, editMessageText: async () => true };
+    assert.equal((await f.service.respond(c, p.id, 'manual')).status, 'unavailable');
+    f.fresh(false);
+    for (let i = 0; i < 2; i++) await handleTelegramReminderProposalCallback(c, 'tgrem:y:' + p.id, f.service);
+    assert.equal(f.saved.size, 0);
+    assert.ok(alerts.every(a => a.show_alert && a.text.includes('не создано')));
+    assert.equal(buttons[1][0].callback_data, 'tgrem:n:' + p.id);
+    const manual = buttons[0][0].callback_data;
+    assert.equal(manual, 'tgrem:m:' + p.id);
+    f.restart();
+    await handleTelegramReminderProposalCallback(c, manual, f.service);
+    await handleTelegramReminderProposalCallback(c, manual, f.service);
+    assert.equal(f.scheduled.length, 1);
+    assert.equal(f.saved.get(p.id)!.text, p.text);
+    assert.equal(f.saved.get(p.id)!.dueDate.toISOString(), p.remindAt);
+});

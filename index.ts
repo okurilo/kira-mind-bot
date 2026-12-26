@@ -1,3 +1,5 @@
+import { installSafeConsole } from "./utils/safeConsole";
+installSafeConsole();
 import { queueUiNotification } from "./services/uiNotifications";
 import { startOverdueReminderScheduler } from "./services/overdueReminders";
 import { restoreReminderAfterRestart, setBotRef } from "./reminder";
@@ -173,9 +175,6 @@ async function startBot() {
         console.log("📡 Бот ожидает сообщения...");
     } catch (error) {
         console.error("❌ Критическая ошибка при запуске бота:", error);
-        if (error instanceof Error) {
-            console.error("Stack trace:", error.stack);
-        }
         process.exit(1);
     }
 }

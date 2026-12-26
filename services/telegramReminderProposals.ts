@@ -37,6 +37,7 @@ export interface TelegramReminderProposal {
     status: Status;
     ownerId: number;
     messageId?: number;
+    manualOffered?: boolean;
 }
 export interface TelegramReminderProposalState { version: 1; proposals: TelegramReminderProposal[]; sentAt: number[]; advice?: AdviceReceipt[] }
 export interface TelegramReminderProposalStore {
@@ -252,12 +253,12 @@ export class TelegramReminderProposals {
     private async mark(id: string, status: Status) {
         await this.store.update(state => { const p = state.proposals.find(item => item.id === id); if (p) p.status = status; });
     }
-    async respond(ctx: BotContext, id: string, accept: boolean): Promise<ProposalResolution> {
+    async respond(ctx: BotContext, id: string, accept: boolean | 'manual'): Promise<ProposalResolution> {
         const snapshot = (await this.store.read()).proposals.find(p => p.id === id);
         if (!snapshot || ctx.from?.id !== snapshot.ownerId || ctx.chat?.id !== snapshot.ownerId || ctx.chat.type !== 'private'
             || snapshot.ownerId !== config.allowedUserId || ctx.callbackQuery?.message?.message_id !== snapshot.messageId) return { status: 'unavailable' };
         // Verify edits/deletions and missed updates after a restart before accepting.
-        const fresh = !accept || snapshot.status !== 'pending' || await this.deps.verifyFresh(snapshot).catch(() => false);
+        const fresh = accept !== true || snapshot.status !== 'pending' || await this.deps.verifyFresh(snapshot).catch(() => false);
         const claim = await this.store.update(state => {
             const p = state.proposals.find(item => item.id === id);
             if (!p || ctx.from?.id !== p.ownerId || ctx.chat?.id !== p.ownerId || ctx.chat.type !== 'private'
@@ -270,7 +271,12 @@ export class TelegramReminderProposals {
                 return { status: 'expired' as const, proposal: { ...p } };
             }
             if (!accept) { p.status = 'rejected'; return { status: 'rejected' as const, proposal: { ...p } }; }
-            if (!fresh || this.deps.newerMessages(p.chatId, p.reviewedThroughId)) return { status: 'changed' as const, proposal: { ...p } };
+            // Manual consent applies only to the immutable task and time on this card.
+            if (accept === 'manual' && p.manualOffered !== true) return { status: 'unavailable' as const };
+            if (accept === true && (!fresh || this.deps.newerMessages(p.chatId, p.reviewedThroughId))) {
+                p.manualOffered = true;
+                return { status: 'changed' as const, proposal: { ...p } };
+            }
             p.status = 'creating';
             return { status: 'create' as const, proposal: { ...p } };
         });
@@ -305,15 +311,39 @@ export async function handleTelegramReminderProposalCallback(ctx: BotContext, da
     if (ctx.from?.id !== config.allowedUserId || ctx.chat?.id !== config.allowedUserId || ctx.chat.type !== 'private') {
         await ctx.answerCallbackQuery({ text: 'Предложение доступно только владельцу в личном чате.' }); return true;
     }
-    const match = data.match(/^tgrem:([yn]):([a-f0-9-]{36})$/);
+    const match = data.match(/^tgrem:([ynm]):([a-f0-9-]{36})$/);
     if (!match || !uuid.test(match[2])) { await ctx.answerCallbackQuery({ text: 'Предложение недоступно.' }); return true; }
-    await ctx.answerCallbackQuery();
+    const action = match[1] === 'm' ? 'manual' : match[1] === 'y';
+    if (action !== true) await ctx.answerCallbackQuery();
     let result: ProposalResolution;
-    try { result = await service.respond(ctx, match[2], match[1] === 'y'); }
-    catch { await ctx.reply('Не удалось проверить предложение. Попробуй ещё раз позже.'); return true; }
-    if (result.status === 'changed' || result.status === 'unknown' || result.status === 'unavailable') {
-        await ctx.reply(result.status === 'changed' ? 'В переписке появились новые сообщения. Сначала нужно проверить, не изменилась ли договорённость.'
-            : result.status === 'unknown' ? 'Не удалось подтвердить создание напоминания. Проверь список напоминаний: автоматически повторять создание не буду.' : 'Это предложение недоступно.');
+    try { result = await service.respond(ctx, match[2], action); }
+    catch {
+        if (action === true) await ctx.answerCallbackQuery().catch(() => {});
+        await ctx.reply('Не удалось проверить предложение. Попробуй ещё раз позже.');
+        return true;
+    }
+    if (result.status === 'changed') {
+        const p = result.proposal!;
+        const keyboard = new InlineKeyboard()
+            .text('⏰ Создать по данным карточки', `tgrem:m:${p.id}`).row()
+            .text('Не нужно', `tgrem:n:${p.id}`);
+        const advice = await service.unvotedAdvice(p.messageId!).catch(() => undefined);
+        let notice = 'Не удалось подтвердить, что договорённость в силе. Напоминание не создано. Если задача и время подходят, нажми «Создать по данным карточки».';
+        try {
+            await ctx.api.editMessageReplyMarkup(p.ownerId, p.messageId!, {
+                reply_markup: advice ? feedbackButtons(advice, keyboard) : keyboard,
+            });
+        } catch (error) {
+            if (!(error instanceof Error && error.message.includes('message is not modified'))) {
+                notice = 'Напоминание не создано. Не удалось обновить кнопки. Попробуй ещё раз или напиши мне задачу и время.';
+            }
+        }
+        await ctx.answerCallbackQuery({ text: notice, show_alert: true }).catch(() => {});
+        return true;
+    }
+    if (action === true) await ctx.answerCallbackQuery().catch(() => {});
+    if (result.status === 'unknown' || result.status === 'unavailable') {
+        await ctx.reply(result.status === 'unknown' ? 'Не удалось подтвердить создание напоминания. Проверь список напоминаний: автоматически повторять создание не буду.' : 'Это предложение недоступно.');
         return true;
     }
     const p = result.proposal;
