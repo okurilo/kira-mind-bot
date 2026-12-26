@@ -413,7 +413,9 @@ test("evening report reads personal history after restart without dmReport and r
         return { choices: [{ message: { content: JSON.stringify({ items }) } }] };
     });
     const deliveries: number[] = [];
+    let rejection = 0;
     t.mock.method(rich, 'sendStructured', async (_api: any, recipient: number, blocks: unknown, options: rich.SendStructuredOptions) => {
+        if (rejection) throw Object.assign(new Error('Rejected'), { error_code: rejection, parameters: { retry_after: 90 } });
         assert.match(JSON.stringify(blocks), /Требует внимания.*Контакт.*Ты обещал прислать документ.*Прислать документ/);
         assert.doesNotMatch(JSON.stringify(blocks), /чекбокс|хвост|Проверить файл/);
         assert.match(JSON.stringify(options.replyMarkup), /Закрыть.*Отложить.*Напомнить/);
@@ -442,6 +444,28 @@ test("evening report reads personal history after restart without dmReport and r
     assert.ok(sawCancellation, "The verifier must see a cancellation already shown during the day");
     assert.deepEqual(deliveries, [config.allowedUserId], 'A rejected action cannot be delivered as a task');
     assert.deepEqual(MessageStore.getInstance().getMessages("42"), []);
+
+    // A definite Telegram rejection allows a retry, but only after retry_after.
+    data.clear();
+    rejectAction = false;
+    rejection = 429;
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    await runGuardian(bot);
+    assert.equal(analyses, 4);
+    rejection = 0;
+    t.mock.timers.tick(89_000);
+    await runGuardian(bot);
+    assert.equal(analyses, 4);
+    t.mock.timers.tick(1_000);
+    await runGuardian(bot);
+    await runGuardian(bot);
+    assert.equal(analyses, 5);
+    data.clear();
+    rejection = 403;
+    await runGuardian(bot);
+    await runGuardian(bot);
+    assert.equal(analyses, 6, 'permanent refusal must not keep consuming the AI budget');
+    assert.deepEqual(deliveries, [config.allowedUserId, config.allowedUserId]);
 });
 
 test("Guardian retries after downtime only within the configured local hour", t => {

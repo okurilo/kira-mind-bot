@@ -607,6 +607,10 @@ export async function sendDaytimeReflection(
     return true;
 }
 
+function guardianReserved(value: string | undefined, dateKey: string): boolean {
+    return value === dateKey || (!!value?.startsWith('retry:') && Number(value.slice(6)) > Date.now());
+}
+
 export async function runGuardian(bot: Bot<BotContext>): Promise<void> {
     if (isRunning) return;
     isRunning = true;
@@ -616,7 +620,7 @@ export async function runGuardian(bot: Bot<BotContext>): Promise<void> {
         const dateKey = todayDateKey();
         const key = scopedBotKey(LAST_RUN_SETTING_KEY);
         const previous = await AppDataSource.getRepository(BotSettingEntity).findOneBy({ key });
-        if (previous?.value === dateKey) return;
+        if (guardianReserved(previous?.value, dateKey)) return;
 
         if (!isValidRuntimeOwnerId(config.allowedUserId)) return;
         const items = await withBackgroundAiTask('inbox-guardian', dateKey, async () => {
@@ -637,12 +641,12 @@ export async function runGuardian(bot: Bot<BotContext>): Promise<void> {
         const report = await AppDataSource.transaction(async manager => {
             await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
             const settings = manager.getRepository(BotSettingEntity);
-            if ((await settings.findOneBy({ key }))?.value === dateKey) return;
+            if (todayDateKey() !== dateKey || guardianReserved((await settings.findOneBy({ key }))?.value, dateKey)) return;
             await settings.upsert({ key, value: dateKey }, ['key']);
             return reserveInbox(manager, items, deferred);
         });
         if (!report) return;
-        await sendInbox(isValidRuntimeOwnerId(config.allowedUserId) && await isBackgroundFeatureEnabled('inboxGuardian') ? bot.api : undefined, report);
+        await sendInbox(isValidRuntimeOwnerId(config.allowedUserId) && await isBackgroundFeatureEnabled('inboxGuardian') ? bot.api : undefined, report, { key, dateKey });
         console.info(`[inbox-guardian] sent ${report.entries.length} item(s)`);
     } catch (error) {
         console.error("[inbox-guardian] cycle failed");

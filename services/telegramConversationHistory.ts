@@ -208,6 +208,11 @@ export async function readTelegramConversation(args: Record<string, unknown>, si
     return { ...range, chatId, items, cursor: args.cursor ?? null, complete, ...(next ? { nextCursor: encode(next) } : {}) };
 }
 
+// Keep Telegram text offsets in UTF-16 units without splitting a supplementary character.
+function textPrefix(text: string, limit: number) {
+    return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, '');
+}
+
 function historyMessage(m: Api.Message, fullText = false) {
     const original = String(m.message ?? '');
     const reply = m.replyTo && 'replyToMsgId' in m.replyTo ? m.replyTo : undefined;
@@ -215,7 +220,7 @@ function historyMessage(m: Api.Message, fullText = false) {
     return { messageId: m.id, at: new Date(m.date * 1000).toISOString(), isOwn: Boolean(m.out),
         senderId: m.fromId && 'userId' in m.fromId && m.fromId.userId != null ? String(m.fromId.userId) : undefined,
         isForwarded: Boolean(m.fwdFrom), ...(m.fwdFrom ? { forwardSource: getGramJsForwardSource(m.fwdFrom) } : {}),
-        text: fullText ? original : original.slice(0, 1000), ...(!fullText && original.length > 1000 ? { textTruncated: true } : {}),
+        text: fullText ? original : textPrefix(original, 1000), ...(!fullText && original.length > 1000 ? { textTruncated: true } : {}),
         ...(m.media ? { mediaType: String(m.media.className ?? 'media').slice(0, 80) } : {}),
         ...(localReply ? { replyToMessageId: reply.replyToMsgId } : {}) };
 }
@@ -259,7 +264,7 @@ type OverviewPage = Omit<Awaited<ReturnType<typeof readTelegramConversation>>, '
 type DialogHistory = { page: OverviewPage; peer: Api.TypeInputPeer | string; next?: Cursor };
 
 function trimOverviewMessage(item: OverviewPage['items'][number], limit: number) {
-    return item.text.length <= limit ? item : { ...item, text: item.text.slice(0, limit), textTruncated: true };
+    return item.text.length <= limit ? item : { ...item, text: textPrefix(item.text, limit), textTruncated: true };
 }
 
 function overviewChatTitle(title: string | undefined) {
@@ -272,14 +277,17 @@ function packOverviewPages(histories: readonly OverviewPage[]) {
     const itemSize = (item: OverviewPage['items'][number]) => JSON.stringify(item).length;
     // Reserve room for the first two adjacent messages across chats, including
     // their identity and direction. Smaller histories leave room for their neighbors.
-    const priority = histories.flatMap(history => history.items.slice(0, 2));
-    const commas = priority.length - histories.filter(history => history.items.length).length;
-    const requiredSize = (limit: number) => priority.reduce((total, item) => total + itemSize(trimOverviewMessage(item, limit)), size + commas);
-    let min = requiredSize(1000) <= PRIVATE_OVERVIEW_CHARS ? 1000 : 0;
+    const requiredSize = (depth: number, limit: number) => histories.reduce((total, history) =>
+        history.items.slice(0, depth).reduce((sum, item, index) =>
+            sum + itemSize(trimOverviewMessage(item, limit)) + Number(index > 0), total), size);
+    // Long titles and attribution can consume the whole budget before a single
+    // word fits. Prefer one usable excerpt per chat over pairs of empty strings.
+    const depth = requiredSize(2, 16) <= PRIVATE_OVERVIEW_CHARS ? 2 : 1;
+    let min = requiredSize(depth, 1000) <= PRIVATE_OVERVIEW_CHARS ? 1000 : 16;
     let max = 1000;
     while (min < max) {
         const limit = Math.ceil((min + max) / 2);
-        if (requiredSize(limit) <= PRIVATE_OVERVIEW_CHARS) min = limit;
+        if (requiredSize(depth, limit) <= PRIVATE_OVERVIEW_CHARS) min = limit;
         else max = limit - 1;
     }
 
@@ -289,7 +297,7 @@ function packOverviewPages(histories: readonly OverviewPage[]) {
             const page = pages[chat];
             const message = history.items[index];
             if (!message || page.items.length !== index) continue;
-            const item = index < 2 ? trimOverviewMessage(message, min) : message;
+            const item = index < depth ? trimOverviewMessage(message, min) : message;
             const added = itemSize(item) + Number(index > 0);
             if (size + added > PRIVATE_OVERVIEW_CHARS) continue;
             page.items.push(item);

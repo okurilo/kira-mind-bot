@@ -5,7 +5,7 @@ type Effort = NonNullable<AiModelRef['generation']>['reasoningEffort'];
 
 export function gpt6Family(model: string): 'luna' | 'sol' | undefined {
     if (model === 'gpt-6-luna' || model.startsWith('gpt-6-luna-')) return 'luna';
-    if (model === 'gpt-6.1-sol' || model.startsWith('gpt-6.1-sol-')) return 'sol';
+    if (/^gpt-6\.[12]-sol(?:-|$)/.test(model)) return 'sol';
     return undefined;
 }
 

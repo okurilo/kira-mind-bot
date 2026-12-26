@@ -20,11 +20,11 @@ const LIMIT = 3;
 
 // Read current data first. Only a non-empty, deliverable batch consumes the day.
 // Keep other repository calls outside the transaction to avoid exhausting the tenant pool.
-async function prepareDigest(owner: number, now: Date, day: string, ids: string[]): Promise<string[]> {
+async function prepareDigest(owner: number, now: Date, day: string, ids: string[]) {
     const key = scopedBotKey(`overdue-reminders:v1:${owner}`);
     const row = await AppDataSource.getRepository(BotSettingEntity).findOneBy({ key });
     const previous = row && JSON.parse(row.value);
-    if (previous?.day >= day) return [];
+    if (previous?.day >= day || previous?.retryAfter > now.getTime()) return;
     const start = (ids.indexOf(previous?.last) + 1) % ids.length;
     const ordered = [...ids.slice(start), ...ids.slice(0, start)];
     const registry = ReminderRegistry.getInstance();
@@ -40,23 +40,24 @@ async function prepareDigest(owner: number, now: Date, day: string, ids: string[
         }
         if (candidates.filter(stillEligible).length >= LIMIT) break;
     }
-    if (!candidates.length || !await isBackgroundFeatureEnabled('overdueReminders')) return [];
+    if (!candidates.length || !await isBackgroundFeatureEnabled('overdueReminders')) return;
 
     return AppDataSource.transaction(async manager => {
         await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
         const settings = manager.getRepository(BotSettingEntity);
         const current = await settings.findOneBy({ key });
-        if (current?.value !== row?.value) return []; // A concurrent poll already advanced the cursor.
+        if (current?.value !== row?.value) return; // A concurrent poll already advanced the cursor.
         const batch = candidates.filter(stillEligible).slice(0, LIMIT);
-        if (!batch.length) return [];
+        if (!batch.length) return;
         const lines = batch.map(reminder => {
             const due = reminder.dueDate.toLocaleDateString('ru-RU', { timeZone: USER_TIMEZONE, day: 'numeric', month: 'short' });
             const text = (reminder.displayText || reminder.text).replace(/\s+/g, ' ').trim();
             const chars = Array.from(text);
             return `${due} · ${chars.length > 180 ? chars.slice(0, 179).join('') + '…' : text}`;
         });
-        await settings.upsert({ key, value: JSON.stringify({ day, last: batch[batch.length - 1].id }) }, ['key']);
-        return lines;
+        const value = JSON.stringify({ day, last: batch[batch.length - 1].id });
+        await settings.upsert({ key, value }, ['key']);
+        return { lines, key, value, previous };
     });
 }
 
@@ -77,15 +78,31 @@ export async function runOverdueReminderDigest(bot: Bot<BotContext>, notify: typ
         .filter(r => eligibleForOverdueDigest(r, owner, now.getTime()))
         .map(r => r.id);
     if (!ids.length) return false;
-    const lines = await prepareDigest(owner, now, day, ids);
-    if (!lines.length) return false;
+    const digest = await prepareDigest(owner, now, day, ids);
+    if (!digest) return false;
+    const { lines, key, value, previous } = digest;
 
     const title = '⏳ Просроченные напоминания';
     const prompt = 'Что уже можно закрыть, а что перенесём?';
     const keyboard = new InlineKeyboard().text('Открыть личные напоминания', `reminder_chat_${owner}`);
-    await sendStructured(bot.api as any, owner, [
-        heading(title, 3), list(lines.map(esc)), paragraph(prompt),
-    ], { replyMarkup: keyboard, fallbackOnlyOnRejection: true });
+    try {
+        await sendStructured(bot.api as any, owner, [
+            heading(title, 3), list(lines.map(esc)), paragraph(prompt),
+        ], { replyMarkup: keyboard, fallbackOnlyOnRejection: true });
+    } catch (error) {
+        // Only a definitive rate limit can release the reservation. An ambiguous timeout may have delivered.
+        const api = error as { error_code?: number; parameters?: { retry_after?: number } };
+        if (api?.error_code === 429) {
+            const retryAfter = now.getTime() + Math.max(60, api.parameters?.retry_after ?? 0) * 1000;
+            await AppDataSource.transaction(async manager => {
+                await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [key]);
+                const settings = manager.getRepository(BotSettingEntity);
+                if ((await settings.findOneBy({ key }))?.value !== value) return;
+                await settings.upsert({ key, value: JSON.stringify({ ...previous, retryAfter }) }, ['key']);
+            });
+        }
+        throw error;
+    }
     notify(owner, [title, ...lines, prompt].join('\n'), `overdue:${day}`);
     return true;
 }

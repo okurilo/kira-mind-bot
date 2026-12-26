@@ -173,3 +173,19 @@ test('a definitive Telegram rejection still allows HTML delivery', async t => {
     assert.equal(sent.length, 1);
     assert.equal(sent[0].options.parse_mode, 'HTML');
 });
+
+test('a Telegram rate limit preserves rotation and delays retries without consuming the day', async t => {
+    const { add, tick, bot, sent, notify } = fixture(t);
+    add('a'); add('b'); add('c'); add('d');
+    assert.equal(await tick(at(6)), true);
+    const send = bot.api.sendRichMessage;
+    bot.api.sendRichMessage = async () => { throw { error_code: 429, parameters: { retry_after: 7200 } }; };
+    await assert.rejects(tick(at(7)), { error_code: 429 });
+    bot.api.sendRichMessage = send;
+    assert.equal(await tick(at(7, 11)), false);
+    assert.equal(await tick(at(7, 12)), true);
+    assert.equal(await tick(at(7, 13)), false);
+    assert.equal(notify.mock.callCount(), 2);
+    assert.equal(sent.length, 2);
+    assert.match(sent[1].text, /&lt;d&gt;[\s\S]*&lt;a&gt;[\s\S]*&lt;b&gt;/);
+});

@@ -153,3 +153,46 @@ test('live fast path only claims urgent peers whose metadata was refreshed', asy
     await flush(clock(10, 30));
     assert.match(JSON.stringify(sent.mock.calls[2].arguments[2]), /group -6/);
 });
+
+test('overflow preserves urgent items and permits replay of evicted items only', async t => {
+    const { add, flush, sent, data } = setup(t);
+    await add(-1, clock(10), 'urgent');
+    for (let i = 2; i <= 129; i++) await add(-i, clock(10), 'evening');
+    const pending = () => JSON.parse([...data.values()][0]).pending.map((e: GroupEvent) => e.id);
+    assert.equal(pending().length, 128);
+    assert.ok(!pending().includes(-2));
+    await flush(clock(10));
+    assert.match(JSON.stringify(sent.mock.calls[0].arguments[2]), /group -1/);
+    await add(-1, clock(11), 'urgent');
+    await add(-2, clock(11), 'evening');
+    assert.ok(pending().includes(-2));
+    assert.ok(!pending().includes(-1));
+});
+
+test('discarded batches do not consume evening or urgent delivery windows', async t => {
+    const { add, flush, sent } = setup(t);
+    await add(-1, clock(20), 'evening');
+    await flush(clock(21), async () => false);
+    await add(-2, clock(21, 1), 'evening');
+    await flush(clock(21, 1));
+    assert.equal(sent.mock.callCount(), 1);
+    await add(-3, clock(21, 6), 'urgent');
+    await flush(clock(21, 6), async () => false);
+    await add(-4, clock(21, 7), 'urgent');
+    await flush(clock(21, 7));
+    assert.equal(sent.mock.callCount(), 2);
+    assert.match(JSON.stringify(sent.mock.calls[1].arguments[2]), /group -4/);
+});
+
+test('rate limit never requeues an already read event in a mixed batch', async t => {
+    const { add, flush, sent } = setup(t);
+    await add(-1, clock(10), 'urgent');
+    await add(-2, clock(10), 'urgent');
+    sent.mock.mockImplementationOnce(async () => { throw { error_code: 429 }; });
+    await assert.rejects(flush(clock(10), async event => event.id === -2));
+    await flush(clock(10, 1));
+    assert.equal(sent.mock.callCount(), 2);
+    const retry = JSON.stringify(sent.mock.calls[1].arguments[2]);
+    assert.match(retry, /group -2/);
+    assert.doesNotMatch(retry, /group -1/);
+});

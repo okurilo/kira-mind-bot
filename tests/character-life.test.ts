@@ -575,20 +575,31 @@ test("a rejected background action cannot reenter memory via its summary", { tim
   assert.deepEqual((await getRecentKiraSelfEvents()).map(e => e.description), [scene]);
 });
 
-for (const replay of [false, true]) test(replay
-  ? "a duplicate summary consumes the proactive interval without a send, retry or memory write"
-  : "proactive cycle shares the new event without feeding the previous story back into the message",
+const proactiveCases = {
+  fresh: "proactive cycle shares the new event without feeding the previous story back into the message",
+  replay: "a duplicate summary consumes the proactive interval without a send, retry or memory write",
+  disabled: "disabling proactive messages while a message is prepared suppresses delivery",
+  quiet: "a proactive message prepared across the quiet-hours boundary waits for a new cycle",
+};
+for (const [scenario, name] of Object.entries(proactiveCases)) test(name,
 { timeout: 10000 }, async t => {
   const { startKiraLifeScheduler, addKiraSelfEvent, getRecentKiraSelfEvents, web } = await setup(t);
   t.mock.timers.enable({ apis: ["Date"], now: start });
+  const replay = scenario === "replay";
+  let enabled = true;
   const old = "Подбираю ткань для занавесок.";
   const fresh = "В сквере впервые услышала соловья.";
   await addKiraSelfEvent({ description: old, characterScene: old }, new Date(+start - 4 * 3600000));
-  t.mock.method(require("../services/backgroundFeatureService"), "isBackgroundFeatureEnabled", async (key: string) => key === "kiraLife");
+  t.mock.method(require("../services/backgroundFeatureService"), "isBackgroundFeatureEnabled", async (key: string) => enabled && key === "kiraLife");
   const settings = require("../services/botSettingsService");
   t.mock.method(settings, "getSetting", async () => "1");
   const saved = t.mock.method(settings, "setSetting", async () => { if (replay) finish(); });
-  t.mock.method(require("../utils/allowedUserChatStore"), "getProactiveChatId", async () => 123);
+  t.mock.method(require("../utils/allowedUserChatStore"), "getProactiveChatId", async () => {
+    if (scenario === "disabled") enabled = false;
+    if (scenario === "quiet") t.mock.timers.setTime(Date.parse("2026-03-15T21:15:00Z"));
+    if (!enabled || scenario === "quiet") setImmediate(() => finish());
+    return 123;
+  });
   const send = t.mock.method(require("../services/productAnalytics"), "sendProactiveWithAnalytics", async () => ({ message_id: 7 }));
   const storage = require("../services/SessionStorage");
   t.mock.method(storage, "appendPersistedHistory", async () => {});
@@ -622,6 +633,11 @@ for (const replay of [false, true]) test(replay
   assert.ok(prompts[1].includes(fresh));
   assert.ok(!prompts[1].includes(old));
   assert.equal(web.mock.callCount(), 0);
+  if (scenario === "disabled" || scenario === "quiet") {
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(saved.mock.callCount(), 0);
+    return;
+  }
   assert.equal(send.mock.callCount(), 1);
   assert.equal(send.mock.calls[0].arguments[2], fresh);
 });

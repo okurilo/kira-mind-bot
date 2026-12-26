@@ -364,10 +364,16 @@ test('live review requests only the approved peer and rechecks Telegram membersh
     await pollTrackedGroups({} as any,now+60000,[-42,-999]);
     assert.equal(client.getMessages.mock.callCount(),0);
     active = true;
-    await pollTrackedGroups({} as any,now+120000,[-42,-999]);
+    sent.mock.mockImplementationOnce(async () => { throw { error_code: 429, parameters: { retry_after: 60 } }; });
+    await assert.rejects(pollTrackedGroups({} as any,now+120000,[-42,-999]), { error_code: 429 });
     assert.equal(client.getDialogs.mock.callCount(),1);
     assert.equal(client.getInputEntity.mock.callCount(),2);
     assert.equal(client.getMessages.mock.callCount(),1);
     assert.equal(sent.mock.callCount(),1);
     assert.match(JSON.stringify(sent.mock.calls[0].arguments),/Срочно из групп/);
+    await pollTrackedGroups({} as any, now + 180000);
+    assert.equal(sent.mock.callCount(), 2, 'a rejected live send must not suspend scheduled delivery');
+    assert.equal(client.getMessages.mock.callCount(), 1);
+    await pollTrackedGroups({} as any, now + 240000);
+    assert.equal(client.getDialogs.mock.callCount(), 2, 'cooldown starts after the successful retry');
 });

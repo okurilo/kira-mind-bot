@@ -832,3 +832,26 @@ test('planner guesses cannot authorize a mass group, forum or broadcast without 
     assert.equal(await find(dialogs[2].title), 0);
     assert.equal(await find(dialogs[2].title, { ...value, continuationAnswer: dialogs[2].title }), 1);
 });
+
+test('private overview keeps usable text instead of empty pairs when attribution exhausts the budget', async t => {
+    t.mock.method(telegram, 'initTelegramClient', async () => ({
+        async *iterDialogs() {
+            for (let id = 301; id <= 312; id++) yield dialog(id, {
+                title: 'Длинное имя '.repeat(15), entity: new Api.User({ id: bigInt(id) }),
+            });
+        },
+        async getMessages() {
+            return [2, 1].map(id => message(id, {
+                message: '📌'.repeat(600), fwdFrom: { fromName: 'Автор '.repeat(20) },
+            }));
+        },
+    }) as any);
+    const result = await readTelegramPrivateOverview(range, new AbortController().signal);
+    assert.equal(result.reason, 'text_limit');
+    assert.equal(result.pages.length, 12);
+    assert.ok(JSON.stringify(result.pages).length <= 9_000);
+    for (const page of result.pages) {
+        assert.match(page.items[0].text, /^(?:📌)+$/u);
+        assert.equal(page.items[0].textTruncated, true);
+    }
+});
