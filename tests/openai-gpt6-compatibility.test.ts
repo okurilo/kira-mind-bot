@@ -82,7 +82,7 @@ test('selected Sol and fallback Luna each receive their own reasoning settings a
     });
     await runWithChannelPreset('gpt-balanced', () => createChatCompletionForTask('complexReasoning', { messages, temperature: 0.7 }));
     assert.deepEqual(calls.map(body => [body.model, body.reasoning_effort, body.max_completion_tokens, body.temperature]),
-        [['gpt-6.1-sol', 'low', 8192, undefined], ['gpt-6-luna', 'low', 8192, undefined]]);
+        [['gpt-6.2-sol', 'low', 8192, undefined], ['gpt-6-luna', 'low', 8192, undefined]]);
 });
 
 test('Responses receives task-specific reasoning for both cloud models', async t => {

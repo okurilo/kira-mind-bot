@@ -21,7 +21,7 @@ test('three quality levels increase model capacity and ceilings while keeping th
     const plans = ['standard', 'high', 'maximum'].map(quality => buildModelPlan({ quality }, resources()));
     for (const [index, plan] of plans.entries()) {
         assert.equal(plan.version, 4);
-        assert.equal(plan.models.complexReasoning.model, ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol'][index]);
+        assert.equal(plan.models.complexReasoning.model, ['gpt-6-luna', 'gpt-6.2-sol', 'gpt-6.2-sol'][index]);
         assert.equal(plan.models.complexReasoning.generation?.reasoningEffort, ['low', 'medium', 'high'][index]);
         assert.equal(plan.models.fastDialogue.model, 'gpt-6-luna');
         assert.equal(plan.models.fastDialogue.generation?.reasoningEffort, 'none');
@@ -281,4 +281,13 @@ test('stored maximum policies preserve Sol 6.1 when fresh maximum plans move to 
     const previous = JSON.stringify(plan).split('gpt-6.2-sol').join('gpt-6.1-sol');
     assert.equal(parseModelPolicy(previous)?.models.conversation.model, 'gpt-6.1-sol');
     assert.equal(plan.models.conversation.model, 'gpt-6.2-sol');
+});
+
+test('Custom can resave an existing Sol 6.1 route without downgrading fresh plans', () => {
+    const { buildCustomPlan } = require('../ai/modelPreferences');
+    const request = customRequest();
+    assert.equal(request.routes.complexReasoning.model, 'gpt-6.2-sol');
+    request.routes.complexReasoning.model = 'gpt-6.1-sol';
+    assert.equal(buildCustomPlan(request, resources()).models.complexReasoning.model, 'gpt-6.1-sol');
+    assert.equal(customRequest().routes.complexReasoning.model, 'gpt-6.2-sol');
 });

@@ -21,7 +21,10 @@ test('economy uses Luna; balance reserves Sol for complex synthesis, with no Ast
     for (const name of ['gpt-balanced', 'gpt-lean', 'hybrid-openrouter-gpt', 'hybrid-lmstudio-gpt', 'glm-balanced'] as const) {
         assert.equal(aiPresets[name].models.runtimePlanning.model, 'gpt-6-luna', name);
     }
-    assert.equal(aiPresets['gpt-balanced'].models.complexReasoning.model, 'gpt-6.1-sol');
+    for (const name of ['gpt-balanced', 'hybrid-openrouter-gpt', 'hybrid-lmstudio-gpt'] as const) {
+        assert.equal(aiPresets[name].models.complexReasoning.model, 'gpt-6.2-sol');
+    }
+    assert.equal(aiPresets['gpt-balanced'].models.conversation.model, 'gpt-6-luna');
     assert.equal(aiPresets['gpt-max'].models.conversation.model, 'gpt-6.2-sol');
     for (const name of ['gpt-max', 'gpt-balanced', 'gpt-lean'] as const) {
         assert.equal(aiPresets[name].models.memoryExtraction.model, 'gpt-6-luna');

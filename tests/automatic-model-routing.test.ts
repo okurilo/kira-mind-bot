@@ -53,7 +53,7 @@ test('automatic compilation mixes task roles, respects quality and snapshots a b
             assert.equal(plan.models.fastDialogue.provider, 'openai');
             assert.equal(plan.models.runtimePlanning.provider, 'zai');
             assert.equal(plan.models.conversation.provider, 'openrouter');
-            assert.equal(plan.models.complexReasoning.model, 'gpt-6.1-sol');
+            assert.equal(plan.models.complexReasoning.model, 'gpt-6.2-sol');
         }
     }
 });
@@ -338,11 +338,11 @@ test('an automatic account with one cloud provider can degrade a heavy model wit
     const calls: string[] = [];
     t.mock.method(openaiProviderAdapter.client.chat.completions, 'create', async (body: any) => {
         calls.push(body.model);
-        if (body.model === 'gpt-6.1-sol') throw Object.assign(new Error('Synthetic model outage'), { status: 503 });
+        if (body.model === 'gpt-6.2-sol') throw Object.assign(new Error('Synthetic model outage'), { status: 503 });
         assert.equal(body.reasoning_effort, 'low'); assert.equal(body.max_completion_tokens, 4096);
         return completion('Recovered with a lighter model');
     });
     const result = await runWithModelPolicy(plan, () => createChatCompletionForTask('complexReasoning', { messages }));
     assert.equal(result.choices[0].message.content, 'Recovered with a lighter model');
-    assert.deepEqual(calls, ['gpt-6.1-sol', 'gpt-6-luna']);
+    assert.deepEqual(calls, ['gpt-6.2-sol', 'gpt-6-luna']);
 });
