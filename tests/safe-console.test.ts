@@ -32,3 +32,14 @@ test('formatted text, structured keys, multiline errors and long dumps', () => {
     assert.equal(safeLogLine(long), long);
     assert.equal(safeLogLine(long + ' password=privateValue END'), long + ' password=*** END');
 });
+
+test('credentials are hidden without dropping query diagnostics or later stack lines', () => {
+    const url = 'https://user:privateValue@example.org/path?api_key=privateValue&offset=8#info';
+    assert.equal(safeLogLine(url), 'https://user:***@example.org/path?api_key=***&offset=8#info');
+    const line = safeLogLine('Authorization: Basic privateValue\n', {
+        TELEGRAM_SESSION_STRING: 'privateValue', apiHash: 'privateValue',
+    }, JSON.stringify({password: 'escaped" privateValue'}));
+    assert.doesNotMatch(line, /privateValue/);
+    assert.match(line, /TELEGRAM_SESSION_STRING/);
+    assert.equal(safeLogLine('token:\n    at handler.ts:42'), 'token:\n    at handler.ts:42');
+});

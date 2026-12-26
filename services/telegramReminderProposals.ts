@@ -104,7 +104,7 @@ const defaults: TelegramReminderProposalDependencies = {
     create: (ctx, p) => reminderService.createReminder(ctx, { id: p.id, text: p.text, reminderMessage: p.text, dueDate: new Date(p.remindAt) }),
     find: id => ReminderRepository.findById(id),
 };
-export type ProposalResolution = { status: 'created' | 'already_created' | 'rejected' | 'expired' | 'changed' | 'unavailable' | 'unknown'; proposal?: TelegramReminderProposal };
+export type ProposalResolution = { status: 'created' | 'already_created' | 'rejected' | 'expired' | 'changed' | 'unavailable' | 'unknown'; proposal?: TelegramReminderProposal; adviceId?: string };
 
 export class TelegramReminderProposals {
     private readonly deps: TelegramReminderProposalDependencies;
@@ -275,7 +275,9 @@ export class TelegramReminderProposals {
             if (accept === 'manual' && p.manualOffered !== true) return { status: 'unavailable' as const };
             if (accept === true && (!fresh || this.deps.newerMessages(p.chatId, p.reviewedThroughId))) {
                 p.manualOffered = true;
-                return { status: 'changed' as const, proposal: { ...p } };
+                // Keep voting buttons from the same receipt, even if a subsequent DB read fails.
+                const adviceId = openAdvice(state, p.ownerId, p.messageId!, this.deps.now())?.id;
+                return { status: 'changed' as const, proposal: { ...p }, adviceId };
             }
             p.status = 'creating';
             return { status: 'create' as const, proposal: { ...p } };
@@ -327,7 +329,7 @@ export async function handleTelegramReminderProposalCallback(ctx: BotContext, da
         const keyboard = new InlineKeyboard()
             .text('⏰ Создать по данным карточки', `tgrem:m:${p.id}`).row()
             .text('Не нужно', `tgrem:n:${p.id}`);
-        const advice = await service.unvotedAdvice(p.messageId!).catch(() => undefined);
+        const advice = result.adviceId;
         let notice = 'Не удалось подтвердить, что договорённость в силе. Напоминание не создано. Если задача и время подходят, нажми «Создать по данным карточки».';
         try {
             await ctx.api.editMessageReplyMarkup(p.ownerId, p.messageId!, {

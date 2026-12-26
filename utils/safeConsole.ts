@@ -5,8 +5,15 @@ export function safeLogLine(...args: unknown[]): string {
         return format(...args)
             .replace(/(\/bot)\d+(?::|%3a)[\w-]+/gi, '$1***')
             .replace(/\b\d{5,}(?::|%3a)[\w-]{15,}/gi, '[hidden]')
-            .replace(/\bBearer\s+[^\s"',}]+/gi, 'Bearer ***')
-            .replace(/(["']?[\w-]{0,64}(?:token|api[_-]?key|password|secret|authorization)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}]+)/gi, '$1***')
+            .replace(/\b(Bearer|Basic)[ \t]+[^\s"',}&]+/gi, '$1 ***')
+            .replace(/(\b[a-z][\w+.-]{0,31}:\/\/[^\s\/@:]+:)[^\s\/@]+@/gi, '$1***@')
+            // Query parameters must not swallow the rest of the URL or stack.
+            .replace(/([?&][\w-]*(?:token|api[_-]?(?:key|hash)|password|secret|authorization|session[_-]?string)=)[^&\s#"'<>]*/gi, '$1***')
+            .replace(/(?<![?&\w-])([\w-]*(?:token|api[_-]?(?:key|hash)|password|secret|authorization|session[_-]?string)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s,}]+)/gi,
+                (value, prefix: string) => {
+                    const quote = value[prefix.length];
+                    return prefix + (/["'`]/.test(quote) ? quote + '***' + quote : '***');
+                })
             .replace(/\bsk-[\w-]{12,}/g, '[hidden]');
     } catch {
         return '[log] Ошибка форматирования';
